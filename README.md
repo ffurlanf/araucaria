@@ -65,7 +65,7 @@ Windows executables cannot be cross-compiled from macOS or Linux — build nativ
 ## Authors
 
 - **Prof. Fabio Furlan Ferreira** — Center for Natural and Human Sciences (CCNH), Federal University of ABC (UFABC)
-- **Dr. Fabiano Rafael Praxedes** — postdoctoral researcher, involved in the project's early development
+- **Dr. Fabiano Rafael Praxedes** — postdoctoral researcher
 
 ## Data sources & acknowledgments
 
