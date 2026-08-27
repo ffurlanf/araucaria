@@ -35,9 +35,12 @@ Several commercial search-match tools ship with a COD mirror that is only update
 
 Both builds are produced automatically by GitHub Actions (see `.github/workflows/build.yml`) from this repository's source, so you can always verify what went into them.
 
-### Building a local database
+### Getting a database
 
-XRD Pro does not ship with a pre-built COD database (it would be several gigabytes). On first run, load or create an empty database from the **Phase ID & Quant** tab, then click **Incremental Update from COD** to start pulling entries. This can be left running unattended; it is safe to stop and resume at any time, and it automatically retries entries that failed to download or compile.
+XRD Pro needs a local, COD-derived SQLite database to search against. It is not bundled with the app itself (it is several gigabytes), so pick one of two ways to get one:
+
+- **Start from scratch.** On first run, create an empty database from the **Phase ID & Quant** tab, then click **Incremental Update from COD**. It downloads and compiles XRPD patterns directly from COD, entry by entry. This can be left running unattended for hours; it is safe to stop and resume at any time (it checkpoints its progress), and it automatically retries entries that failed to download or compile.
+- **Start from a pre-built database.** Download the current, ready-to-use database (updated periodically, ~520,000+ entries) from Zenodo: **[XRD Pro COD database — DOI: TODO](TODO)**. Point the app at the downloaded `.sqlite` file from the **Phase ID & Quant** tab, and optionally run **Incremental Update from COD** afterward to pick up anything deposited since the snapshot was taken.
 
 ## Building from source
 
