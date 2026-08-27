@@ -62,6 +62,11 @@ This produces `dist/XRD_Pro.app` (macOS) or `dist/XRD_Pro/XRD_Pro.exe` (Windows)
 
 Windows executables cannot be cross-compiled from macOS or Linux — build natively on Windows, or use the GitHub Actions workflow, which builds both platforms automatically.
 
+## Authors
+
+- **Prof. Fabio Furlan Ferreira** — Center for Natural and Human Sciences (CCNH), Federal University of ABC (UFABC)
+- **Dr. Fabiano Rafael Praxedes** — postdoctoral researcher, involved in the project's early development
+
 ## Data sources & acknowledgments
 
 - **[Crystallography Open Database (COD)](https://www.crystallography.net/)** — the primary structural data source, including entries mirrored from the **American Mineralogist Crystal Structure Database (AMCSD)**. COD is an open-access project; please cite it in publications that used data retrieved through this tool (see the [COD citation guidelines](https://wiki.crystallography.net/howtocite/)).
