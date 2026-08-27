@@ -33,7 +33,15 @@ Several commercial search-match tools ship with a COD mirror that is only update
 2. Unzip anywhere (e.g. `C:\Program Files\XRD_Pro\`) and run `XRD_Pro.exe`.
 3. Windows SmartScreen may warn about an unrecognized publisher the first time — choose "More info" → "Run anyway".
 
-Both builds are produced automatically by GitHub Actions (see `.github/workflows/build.yml`) from this repository's source, so you can always verify what went into them.
+> **Testing inside a Parallels Desktop VM:** a Qt window-geometry warning (`QWindowsWindow::setGeometry: Unable to set geometry ...`) and an unresponsive "Update Options" dialog have been observed specifically inside a Parallels Windows 11 VM, tied to how its virtualized display reports DPI scaling. The same build ran without issue on physical Windows hardware. If you only have a Parallels VM to test with and hit this, try it on a real machine before assuming it's a bug in the app.
+
+### Linux
+
+1. Download the latest `XRD_Pro-Linux.zip` from [Releases](../../releases).
+2. Unzip anywhere and run `./XRD_Pro/XRD_Pro`.
+3. Qt's `xcb` platform plugin needs a few X11 libraries that a minimal install may not have: `sudo apt install libxcb-cursor0 libxkbcommon-x11-0 libegl1` (Debian/Ubuntu; use your distro's equivalent packages otherwise).
+
+All three builds are produced automatically by GitHub Actions (see `.github/workflows/build.yml`) from this repository's source, so you can always verify what went into them.
 
 ### Getting a database
 
@@ -61,9 +69,9 @@ python xrd_pro.py
 python build.py
 ```
 
-This produces `dist/XRD_Pro.app` (macOS) or `dist/XRD_Pro/XRD_Pro.exe` (Windows) via PyInstaller. See the comments in `build.py` and `xrd_pro.spec` for details — in particular, build from a **clean virtual environment** matching `requirements.txt` exactly; unrelated packages installed alongside it (Jupyter, scikit-learn, etc.) get bundled into the executable and can bloat it dramatically.
+This produces `dist/XRD_Pro.app` (macOS), `dist/XRD_Pro/XRD_Pro.exe` (Windows), or `dist/XRD_Pro/XRD_Pro` (Linux) via PyInstaller. See the comments in `build.py` and `xrd_pro.spec` for details — in particular, build from a **clean virtual environment** matching `requirements.txt` exactly; unrelated packages installed alongside it (Jupyter, scikit-learn, etc.) get bundled into the executable and can bloat it dramatically.
 
-Windows executables cannot be cross-compiled from macOS or Linux — build natively on Windows, or use the GitHub Actions workflow, which builds both platforms automatically.
+None of the three platforms can be cross-compiled from another — build natively on each, or use the GitHub Actions workflow, which builds all three automatically.
 
 ## Authors
 

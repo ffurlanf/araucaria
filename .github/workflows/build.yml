@@ -1,8 +1,9 @@
 name: Build
 
-# Builds standalone XRD Pro executables for macOS and Windows via PyInstaller.
-# Windows cannot be cross-compiled from macOS/Linux, which is why this runs on
-# native windows-latest and macos-latest runners instead of a single job.
+# Builds standalone XRD Pro executables for macOS, Windows, and Linux via
+# PyInstaller. Windows and Linux binaries cannot be cross-compiled from
+# macOS (or each other), which is why this runs on native runners for each
+# platform instead of a single job.
 on:
   push:
     branches: [main]
@@ -26,6 +27,8 @@ jobs:
             artifact_name: XRD_Pro-macOS
           - os: windows-latest
             artifact_name: XRD_Pro-Windows
+          - os: ubuntu-latest
+            artifact_name: XRD_Pro-Linux
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -35,6 +38,19 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+
+      # PyQt6's "xcb" platform plugin needs a handful of X11 shared libraries
+      # present at runtime that a minimal Linux (including this CI runner)
+      # does not ship by default. Installing them here doesn't change what
+      # gets bundled by PyInstaller (Qt itself comes from the PyQt6 wheel),
+      # but a build produced without them present isn't representative --
+      # and end users on a similarly minimal Linux install will need the
+      # same packages, which is called out in the README.
+      - name: Install Qt runtime dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-cursor0 libxkbcommon-x11-0 libegl1
 
       - name: Install dependencies
         run: |
@@ -56,6 +72,11 @@ jobs:
         shell: pwsh
         run: |
           Compress-Archive -Path dist/XRD_Pro/* -DestinationPath dist/${{ matrix.artifact_name }}.zip
+
+      - name: Package Linux build
+        if: runner.os == 'Linux'
+        run: |
+          cd dist && zip -r ${{ matrix.artifact_name }}.zip XRD_Pro
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

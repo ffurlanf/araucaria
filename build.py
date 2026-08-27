@@ -122,6 +122,13 @@ def print_next_steps():
         target = os.path.join('dist', 'XRD_Pro')
         print(f"App folder: {target}\\XRD_Pro.exe")
         print(f"Copy starter_db.sqlite into {target}\\ (same folder as XRD_Pro.exe).")
+    elif system == 'Linux':
+        target = os.path.join('dist', 'XRD_Pro')
+        print(f"App folder: {target}/XRD_Pro")
+        print(f"Copy starter_db.sqlite into {target}/ (same folder as the XRD_Pro binary).")
+        print("Runtime dependencies (Qt's xcb platform plugin): on a minimal install,")
+        print("`sudo apt install libxcb-cursor0 libxkbcommon-x11-0 libegl1` (Debian/Ubuntu)")
+        print("or the equivalent packages for your distro.")
     else:
         print(f"Unsupported platform for running the built app: {system}")
     print()
