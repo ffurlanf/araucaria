@@ -1,0 +1,215 @@
+# XRD Pro — User Manual
+
+This manual describes every tab, control, and interaction available in XRD Pro. It follows the same left-to-right, top-to-bottom order you'll encounter in the application.
+
+The main window is a single split view: a **7-tab control panel** on the left, and a **4-tab plot panel** on the right, separated by a draggable divider. A status bar at the bottom shows short-lived messages (progress, zoom range, confirmations). There is no menu bar — every action lives in one of the 7 tabs below.
+
+You can drag and drop files onto the window at any time: diffraction data files behave like using "Add Files" (Tab 1), and molecule files (`.mol`/`.xyz`/`.pdb`) behave like "Load 3D Molecule" (Tab 7).
+
+---
+
+## Tab 1 — Data & Physics
+
+This is where you load your diffraction data and tell the app what radiation was used to collect it.
+
+### Files, Legends, and Colors
+
+- **File table** — one row per loaded dataset, with columns:
+  - **Vis** — a checkbox that shows/hides that dataset on the plot. Clicking the column header selects every row at once.
+  - **File** — the file name.
+  - **Legend** — editable text shown in the plot legend.
+  - **Color** — click the button in this column to open a color picker and recolor that dataset's plotted line.
+- **Add Files (or Drag & Drop)** — opens a file picker for `.xyd`, `.xy`, `.xye`, `.txt`, `.csv`, `.dat`, `.raw`. If files share a numeric suffix pattern (e.g. `sample_001.xy`, `sample_002.xy`), the rest of the series in the same folder is picked up automatically. The very first time you load data into an empty workspace, a **Confirm Radiation** dialog appears first (same controls as below) — cancel it to abort the load. STOE `.raw`/`.xyd` files automatically set the Kα2/Kα1 ratio (Tab 2) to 0.
+- **Remove Selected** — removes the selected dataset and any peaks/fits/RIR rows tied to it. If it was the last dataset, the whole workspace resets.
+
+### Physical Parameters
+
+- **Radiation** — Cu Kα1 (1.54056 Å), Mo Kα1 (0.70930 Å), Co Kα1 (1.78896 Å), Ag Kα1 (0.55941 Å), or User Defined. Selecting a named source auto-fills the wavelength below and locks it; choose **User Defined** to type your own.
+- **λ (Å)** — wavelength, 0.01–10.0 Å. Editable only when Radiation is "User Defined". Changing it recomputes every d-spacing/1/Q value on the plot.
+- **X-Axis Mode** — plot the pattern against **2θ**, **d-spacing**, or **1/Q**.
+
+---
+
+## Tab 2 — Analysis Tools
+
+Signal treatment, background subtraction, and peak detection — everything you do before search-match.
+
+### 1. Signal Treatment
+
+- **Window / Poly** + **Apply Savitzky-Golay Smoothing** — smooths every visible dataset with a Savitzky–Golay filter. Window must be odd and larger than the polynomial order.
+- **Kα2/Kα1 Ratio** + **Strip Kα2 (Rachinger Method)** — removes the Kα2 contribution using the Rachinger method. Only works for the four named radiations (Cu/Mo/Co/Ag); this becomes the new baseline for further processing.
+- **Crop Data (2θ) Min/Max** + **Crop Data Range** — permanently trims all datasets (and any peaks/fits/background points outside the range) to the given 2θ window.
+- **Restore Original Raw Data** — reverts visible datasets to exactly what was loaded from disk, discarding smoothing/stripping/cropping and clearing background points.
+
+### 2. Background Subtraction
+
+- **SNIP Window** + **Apply SNIP Background** — automatically estimates a background curve using the SNIP algorithm, switches the fit method to Cubic Spline, and turns on "Apply Subtraction to Plot".
+- **Fit Method** — Cubic Spline, Polynomial, or Linear Spline, used to turn your background anchor points into a continuous curve.
+- **Poly Degree** — degree of the polynomial fit (only used when Fit Method is Polynomial).
+- **Auto BG Anchors** — places one background point per ~20 windows across the spectrum, at each window's local minimum.
+- **Clear All BG Anchors** — removes every background point and turns off subtraction.
+- **Manual BG Edit (OFF/ON)** — while ON, click the plot to add/drag a background point, right-click to remove one. Turns off Manual Peak Edit and Interactive Peak Fitting while active.
+- **Apply Subtraction to Plot** — switches the displayed pattern between raw and background-subtracted. This also affects peak finding, RIR intensities, and what gets exported to TOPAS.
+- **Calculate Crystallinity (%)** — integrates total area vs. background area for each visible dataset that already has a fitted background, and reports the percentage.
+
+### 3. Peak Detection
+
+- **Sensitivity** — the prominence threshold used to auto-detect peaks; lowering it finds more (weaker) peaks.
+- **Range (2θ) Min/Max** — restricts automatic peak search to this window.
+- **Show on Plot: Crosses (x) / Values (2θ)** — toggle the peak markers and their numeric 2θ labels independently.
+- **Find Peaks Automatically** — runs peak detection (on background-subtracted data if that option is active) within the given range, for all visible datasets.
+- **Clear All Peaks** — removes every detected/manual peak.
+- **Manual Peak Edit (OFF/ON)** — while ON, click the plot to snap a peak marker onto the nearest data point, right-click to remove the nearest one. Mutually exclusive with BG edit and Peak Fitting mode.
+
+---
+
+## Tab 3 — Phase ID & Quant
+
+The core of XRD Pro: turning peaks into identified phases, managing your reference database, and semi-quantitative analysis.
+
+### 1. Extracted Peaks
+
+- **Extract Peaks** — pulls the confirmed peaks of the dataset selected under "Target Dataset" (Search-Match Controls, below) into the table (2θ, d-spacing, intensity, relative intensity %).
+- The banner underneath shows whether peaks are ready for search-match.
+- **Confirm extracted peaks for Search-Match** — an informational confirmation only; it does not change any data.
+
+### 2. Quick DB Viewer
+
+A fast, simple lookup separate from full search-match — useful when you already know roughly what you're looking for.
+
+- **Search Phase** (text) — searches formula/name across all loaded databases (up to 100 results).
+- **Search Database** — runs the lookup, filling the results table (Formula, Name, COD ID).
+- Selecting a result row overlays its reference stick pattern (purple lines) on the plot.
+- **Add Selected to Confirmed** — adds the selected phase straight to Confirmed Phases, bypassing search-match scoring.
+
+*Note: the "# Elements" spinner next to the search box is not currently wired up to the search — it has no effect yet.*
+
+### 3. Search-Match Controls
+
+- **Run Search (All Peaks)** — compares the target dataset's extracted peaks against every loaded database within the 2θ tolerance, honoring the include/exclude element filters, and fills the Possible Matches table with scored candidates. Runs in the background; the button shows live progress.
+- **Target Dataset** — which loaded dataset's peaks to search with.
+- **2θ Tolerance (°)** — matching window, default 0.03°.
+- **Include / Exclude Elements** — comma-separated element symbols to require or forbid in candidate phases.
+
+**Database controls** (in the order you'll normally use them):
+
+- **Incremental Update from COD** — the main way to build and grow your local reference database. If nothing is loaded yet, offers to create a new empty database first. Opens an **Update Options** dialog showing your current sync checkpoint (so you can see it's resuming, not starting over) plus:
+  - **Entry limit** (0 = unlimited) — how many new/retry entries to process this run.
+  - **Batch size** — how many entries are grouped per download/compile cycle.
+  - **Parallel workers** — how many entries to process concurrently (caps out around your CPU's core count).
+
+  This can run for hours unattended. It is safe to stop (**Abort**) and resume later — progress is checkpointed, and entries that fail to download or compile are automatically retried on the next run (up to 5 attempts each).
+- **Add Database (.sq, .db)** — load one or more existing SQLite databases to search against.
+- **Clear DBs** — unloads all databases.
+- **Enrich Current DB with XRPD Patterns** — for entries *already* in a loaded database that don't yet have a computed diffraction pattern (e.g. imported from CIFs without one), computes and stores it. Does not fetch anything new from COD.
+- **Build DB from Local CIF Folder (CSD/ICSD)** — compiles a folder of your own `.cif` files (e.g. from a commercial database export) into a new, searchable XRD Pro database.
+- **Check Sync Status** — shows total entries, last processed COD ID, and last sync date for the loaded database.
+- **Reset Sync Checkpoint** — ⚠️ *not* a routine step. Forces the next Incremental Update to re-scan the entire COD ID range from the beginning, which can take many hours. Only use it if you suspect the checkpoint itself is wrong.
+- **Abort** — stops whatever database operation (sync, build, or enrich) is currently running. Enabled only while one is active.
+
+### 4. Search-Match Results and Confirmed Phases
+
+- **Possible Matches** table — candidate phases with a match score; selecting one overlays its reference pattern on the plot.
+- **Confirm Selected Phase** — moves the selected candidate into Confirmed Phases and removes visually redundant near-duplicates from the results.
+- **Skip/Ignore Selected Phase** — discards the selected candidate (and near-duplicates) without confirming it.
+- **Confirmed Phases** list — your accepted phases for this dataset; double-click an entry to rename it.
+- **Clear Confirmed Phases** — clears just the selected entries, or everything if none are selected.
+- **EXPORT TO TOPAS (.inp)** — builds a ready-to-run TOPAS-Academic refinement file (Fundamental Parameters approach) from every confirmed phase plus the current dataset. Prompts for an output folder.
+
+### 5. Semi-Quantitative Analysis (RIR)
+
+- **Load Confirmed Phases for RIR Quant** — fills the table with one row per confirmed phase, auto-estimating each phase's experimental intensity from its strongest matching peak (default RIR = 1.00).
+- **RIR table** — edit **Exp. Intensity** or **RIR Value** for any row; **Weight (Wt%)** recalculates automatically for every row so the set sums to 100%.
+- **Export Microstructure Data (.csv)** — *(see Tab 5; the RIR table itself is exported as part of the full PDF report in Tab 4, not separately.)*
+
+---
+
+## Tab 4 — Export
+
+Controls for how the plot looks when displayed and when exported, plus the two export actions.
+
+**Plot Settings**
+- **Y-Axis Transform** — Linear, Log10, or Square Root intensity scaling.
+- **Vertical Offset** — stacks datasets vertically by this amount × their index (a waterfall look) — set to 0 to overlay them all at the same baseline.
+- **Line Width / Axis Line Width** — plot line and axis border thickness.
+- **X Range / Y Range** — type `min, max` and press Enter/click away to manually fix the plotted axis limits.
+
+**Dimensions (mm)** — used only for the exported graphic, not the on-screen plot: **Width**, **Height**, **Axis Font** size, **Ticks Font** size, and **Enable Minor Ticks**.
+
+**Legend Controls** — **Font Size**, **Font Style** (normal/bold/italic), **Legend Mode** (Auto / Inset Right / Inset Left / Top Outside / Hidden), **Anchor X/Y**, **Inset Width**, **Columns**, **Legend Frame**, and **Enable Draggable Legend** (lets you reposition the legend by dragging it on the plot).
+
+**Export actions**
+- **EXPORT GRAPHIC (600 DPI)** — saves the current main plot as PNG, PDF, or SVG at the dimensions set above.
+- **GENERATE FULL PDF REPORT** — a multi-page PDF with every populated plot (Main pattern, W-H, In-Situ map, Kinetics), the RIR table, and the microstructure table, with a date/radiation header.
+
+---
+
+## Tab 5 — Microstructure
+
+Peak profile fitting and Williamson-Hall crystallite size/strain analysis.
+
+### 1. Peak Profiling (Pseudo-Voigt)
+
+- **Interactive Peak Fitting (OFF/ON)** — while ON, click a peak on the main plot to fit a local pseudo-Voigt profile (accounting for up to 3 nearby overlapping peaks) and add it to the fits table; right-click removes the nearest fit. Mutually exclusive with the BG/Peak edit modes from Tab 2.
+- **Fits table** — one row per fitted peak (2θ, FWHM, Area, Lorentzian fraction η, Scherrer size, Phase, hkl direction, source file). **Phase** and **hkl Dir** are editable dropdowns right in the table — Phase auto-guesses from your confirmed phases, hkl Dir lets you group peaks as Isotropic, `[00l]` (c-axis), or `[hk0]` (ab-plane) for anisotropic analysis.
+- **Recalculate Scherrer Size** — reapplies the current K/λ/instrumental-broadening settings to existing fits without re-fitting from scratch.
+- **Clear Fits** — removes selected rows, or all of them if none are selected.
+
+### 2. Multiphase W-H Analysis
+
+- **Dataset** — which dataset's fitted peaks to analyze (fit peaks first, in section 1).
+- **Shape Factor (K)** — the Scherrer shape constant, default 0.9.
+- **Inst. IRF (U, V, W)** — Caglioti instrumental resolution parameters, used to subtract your instrument's own peak broadening before computing size/strain.
+- **Subtraction Model** — Lorentzian (`B_obs − B_inst`) or Gaussian (`√(B_obs² − B_inst²)`) broadening subtraction.
+- **Calculate Size & Strain** — groups fitted peaks by phase and hkl direction, draws the Williamson–Hall plot (with a regression line per group where there are enough points), and reports crystallite size (nm) and microstrain (%) per phase.
+- **Export Microstructure Data (.csv)** — saves the underlying per-peak W-H table (Phase, 2θ, corrected FWHM, β·cos θ, 4·sin θ).
+
+---
+
+## Tab 6 — In-Situ
+
+For series of scans collected over time or temperature (e.g. in-situ heating experiments).
+
+**Map Controls**
+- **Plot Type** — 2D Color Map, 3D Waterfall, or 3D Surface.
+- **Color Map** — viridis, plasma, inferno, jet, or turbo.
+- **Normalize Intensity** — scales each scan to its own maximum before mapping, so relative peak intensities are easier to compare across scans of very different absolute intensity.
+- **Plot Map** — stacks every visible dataset (ordered by scan index, or by a temperature parsed from filenames like `...300K...` or `...25C...`) into the chosen map type.
+
+**Kinetic / Thermal Extraction**
+- **Target 1/2/3 (2θ)** — up to three peak positions to track across the whole series, each with its own checkbox and 2θ value. You can also just click directly on the In-Situ/3D Maps plot to fill in the next unset target.
+- **Search Window (±2θ)** — how far around each target position to look when fitting/measuring per scan.
+- **Extract Peak Evolution** — fits (or measures) each enabled target across every visible scan and plots peak position + integrated area vs. temperature/scan index.
+- **Export Kinetics Data (.csv)** — saves the extracted position/area series.
+
+---
+
+## Tab 7 — Rigid Body Importer
+
+Converts a 3D molecule file into TOPAS rigid-body syntax, for refining molecular/organic structures.
+
+- **Load 3D Molecule (.xyz, .pdb)** — parses the file (also accepts `.mol`), builds a Z-matrix (bond distances, angles, dihedrals) plus a TOPAS `rigid`/`Translate`/`Rotate` block, and displays the generated syntax in the text box below. You can also just drag a molecule file onto the main window from anywhere.
+- **Max Bond Distance Cutoff (Å)** — *currently has no effect; reserved for a future bond-detection refinement.*
+
+---
+
+## The Plot Panel (right side)
+
+Four sub-tabs, each with its own standard matplotlib toolbar (pan, zoom, save, and a Home button reset to the full data range):
+
+1. **Main XRD Pattern** — your primary diffraction plot. Mouse behavior depends on which edit mode (if any) is active:
+   - No edit mode: left-drag or middle-drag pans; scroll wheel zooms in/out around the cursor.
+   - Manual BG Edit ON (Tab 2): left-click adds/drags a background point, right-click removes one.
+   - Manual Peak Edit ON (Tab 2): left-click snaps a peak marker to the nearest point, right-click removes one.
+   - Interactive Peak Fitting ON (Tab 5): left-click fits a peak near the cursor, right-click removes the nearest fit.
+2. **W-H Plot** — displays the Williamson-Hall analysis from Tab 5.
+3. **In-Situ / 3D Maps** — displays the map from Tab 6; left-clicking it (outside pan/zoom mode) also feeds a 2θ value into Tab 6's next empty kinetics target.
+4. **Kinetic Evolution** — displays the peak-position/area-vs-temperature plot from Tab 6.
+
+---
+
+## Tips
+
+- **Database growth is incremental, not instant.** A brand-new database will start with nothing and grow as "Incremental Update from COD" runs — this is by design, so you can start using the app immediately with a small sample and let coverage grow in the background.
+- **Element filters and 2θ tolerance matter a lot for search-match quality.** If you're getting too many or too few candidates, adjust the tolerance and include/exclude filters before assuming the database is missing your phase.
+- **Reset Sync Checkpoint is rarely what you want.** If a sync seems stuck or incomplete, check "Check Sync Status" first — the app resumes automatically on its own.

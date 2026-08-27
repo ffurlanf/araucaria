@@ -13,7 +13,9 @@ It was built as an open alternative for labs that rely on COD-backed phase searc
 - **Semi-quantitative analysis (RIR)** — reference intensity ratio quantification from confirmed phases.
 - **TOPAS-Academic export** — generates a ready-to-run `.inp` file (Fundamental Parameters approach) from your confirmed phases, including axial divergence and slit-width setup.
 - **Microstructure & kinetics tools**, **in-situ / 3D map view**, and **rigid-body importer** for molecular structures.
-- Runs on **macOS** and **Windows**; no license fees, no vendor lock-in.
+- Runs on **macOS**, **Windows**, and **Linux**; no license fees, no vendor lock-in.
+
+See [docs/MANUAL.md](docs/MANUAL.md) for a complete description of every tab and control.
 
 ## Why this exists
 
