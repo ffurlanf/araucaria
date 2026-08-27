@@ -1,0 +1,77 @@
+# XRD Pro
+
+**Advanced Phase Identification & Microstructure Analysis for X-Ray Diffraction**
+
+XRD Pro is a free, open-source desktop application for powder X-ray diffraction (XRPD) analysis: phase identification via search-match against the [Crystallography Open Database](https://www.crystallography.net/) (COD), semi-quantitative analysis (RIR), microstructure/kinetics tools, and direct export to [TOPAS-Academic](http://www.topas-academic.net/) `.inp` files for Rietveld refinement.
+
+It was built as an open alternative for labs that rely on COD-backed phase search but do not have (or want to depend on) a commercial search-match package. Unlike closed tools whose COD mirror can go stale, XRD Pro syncs directly against COD's own servers, incrementally, and keeps the sync resumable and fault-tolerant so it can run unattended on a lab machine.
+
+## Features
+
+- **Phase ID & Search-Match** — peak extraction, background subtraction, and search-match against a local, COD-derived SQLite database, with element include/exclude filters and configurable 2θ tolerance.
+- **Incremental COD sync** — downloads and compiles XRPD patterns for COD entries directly from [crystallography.net](https://www.crystallography.net/), with a resumable checkpoint (safe to stop and resume, even mid-download), automatic retry tracking for transient failures, and a mirror fallback.
+- **Semi-quantitative analysis (RIR)** — reference intensity ratio quantification from confirmed phases.
+- **TOPAS-Academic export** — generates a ready-to-run `.inp` file (Fundamental Parameters approach) from your confirmed phases, including axial divergence and slit-width setup.
+- **Microstructure & kinetics tools**, **in-situ / 3D map view**, and **rigid-body importer** for molecular structures.
+- Runs on **macOS** and **Windows**; no license fees, no vendor lock-in.
+
+## Why this exists
+
+Several commercial search-match tools ship with a COD mirror that is only updated with new program releases. XRD Pro instead builds and maintains its own local copy of COD, synced on demand directly from the source, so phase coverage keeps growing as COD grows — you are not limited to whatever snapshot shipped with your software's release date.
+
+## Installation
+
+### macOS
+
+1. Download the latest `XRD_Pro-macOS.zip` from [Releases](../../releases).
+2. Unzip and drag `XRD_Pro.app` to `/Applications`.
+3. On first launch, right-click the app and choose "Open" (it is not notarized by Apple, so Gatekeeper will otherwise block it).
+
+### Windows
+
+1. Download the latest `XRD_Pro-Windows.zip` from [Releases](../../releases).
+2. Unzip anywhere (e.g. `C:\Program Files\XRD_Pro\`) and run `XRD_Pro.exe`.
+3. Windows SmartScreen may warn about an unrecognized publisher the first time — choose "More info" → "Run anyway".
+
+Both builds are produced automatically by GitHub Actions (see `.github/workflows/build.yml`) from this repository's source, so you can always verify what went into them.
+
+### Building a local database
+
+XRD Pro does not ship with a pre-built COD database (it would be several gigabytes). On first run, load or create an empty database from the **Phase ID & Quant** tab, then click **Incremental Update from COD** to start pulling entries. This can be left running unattended; it is safe to stop and resume at any time, and it automatically retries entries that failed to download or compile.
+
+## Building from source
+
+Requires Python 3.11+ (developed and tested on 3.13).
+
+```bash
+git clone https://github.com/<your-username>/xrd-pro.git
+cd xrd-pro
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python xrd_pro.py
+```
+
+### Building a standalone executable
+
+```bash
+python build.py
+```
+
+This produces `dist/XRD_Pro.app` (macOS) or `dist/XRD_Pro/XRD_Pro.exe` (Windows) via PyInstaller. See the comments in `build.py` and `xrd_pro.spec` for details — in particular, build from a **clean virtual environment** matching `requirements.txt` exactly; unrelated packages installed alongside it (Jupyter, scikit-learn, etc.) get bundled into the executable and can bloat it dramatically.
+
+Windows executables cannot be cross-compiled from macOS or Linux — build natively on Windows, or use the GitHub Actions workflow, which builds both platforms automatically.
+
+## Data sources & acknowledgments
+
+- **[Crystallography Open Database (COD)](https://www.crystallography.net/)** — the primary structural data source, including entries mirrored from the **American Mineralogist Crystal Structure Database (AMCSD)**. COD is an open-access project; please cite it in publications that used data retrieved through this tool (see the [COD citation guidelines](https://wiki.crystallography.net/howtocite/)).
+- **[pymatgen](https://pymatgen.org/)** — used to compute simulated XRPD patterns from CIF structures.
+- **[TOPAS-Academic](http://www.topas-academic.net/)** (Alan Coelho) — the `.inp` export format targets TOPAS-Academic's Rietveld refinement engine; TOPAS itself is separate, independently licensed software and is not bundled with or required to build XRD Pro.
+
+## License
+
+Released under the [MIT License](LICENSE).
+
+## Contributing
+
+Issues and pull requests are welcome. This is a young project under active development — expect rough edges, and please include reproduction steps for any bug report.

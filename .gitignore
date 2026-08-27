@@ -1,0 +1,29 @@
+# Databases -- never commit these, they are multi-GB research data, not code
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sq
+*.db
+cod_ids.txt
+debug_cifs/
+
+# Build artifacts
+build/
+dist/
+*.spec.bak
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Logs
+*.log
+
+# OS / editor cruft
+.DS_Store
+.idea/
+.vscode/

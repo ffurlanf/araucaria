@@ -1,0 +1,7675 @@
+"""
+XRD Pro - Advanced Phase & Microstructure Analysis
+Full version with compact BLOB storage, fast search-match, incremental COD update, and TOPAS .str support.
+"""
+import sys
+import os
+import traceback
+import multiprocessing
+import threading
+
+
+# Add this at the very beginning to catch errors
+def setup_error_logging():
+    """Setup error logging to file.
+
+    Skipped in multiprocessing worker processes (e.g. the Pool workers used for
+    XRPD pattern compilation in DBPatternEnricherWorker and
+    CODIncrementalUpdaterWorker): every spawned child re-imports this module, so
+    without this guard each worker would reopen/truncate the same log files and
+    steal sys.stdout/sys.stderr from the main process, racing with it and with
+    every other worker.
+    """
+    if multiprocessing.current_process().name != 'MainProcess':
+        return
+    try:
+        # Get the directory where the executable is located
+        if getattr(sys, 'frozen', False):
+            # Running as compiled executable
+            base_dir = os.path.dirname(sys.executable)
+        else:
+            # Running as script
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+
+        log_file = os.path.join(base_dir, 'xrd_pro_error.log')
+
+        # Redirect stderr to file
+        sys.stderr = open(log_file, 'w')
+        sys.stdout = open(os.path.join(base_dir, 'xrd_pro_output.log'), 'w')
+
+        print(f"XRD Pro starting...")
+        print(f"Python version: {sys.version}")
+        print(f"Executable: {sys.executable}")
+        print(f"Base directory: {base_dir}")
+
+    except Exception as e:
+        # If we can't create log files, at least try to write to a file in /tmp
+        try:
+            with open('/tmp/xrd_pro_error.log', 'w') as f:
+                f.write(f"Error in setup_error_logging: {e}\n")
+        except:
+            pass
+
+
+# Call this at the very beginning
+setup_error_logging()
+
+
+import heapq
+#import os
+import re
+import sys
+import time
+import warnings
+from datetime import datetime as dt, timedelta
+from collections import OrderedDict
+from multiprocessing import Pool, cpu_count
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import matplotlib.pyplot as plt
+import matplotlib.transforms as transforms
+import numpy as np
+import requests
+import sqlite3
+
+from PyQt6.QtCore import Qt, QSettings, QThread, pyqtSignal, QTimer
+from PyQt6.QtGui import QColor, QIcon
+from PyQt6.QtWidgets import *
+
+# PdfPages (matplotlib.backends.backend_pdf) is also deferred to its one call site
+# (export_pdf_report): it pulls in fontTools.subset for PDF font embedding, only
+# relevant when the user actually clicks "Generate Full PDF Report".
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
+from matplotlib.ticker import AutoMinorLocator
+# pymatgen (XRDCalculator, Structure, Lattice) is deliberately NOT imported here.
+# Its import chain alone (pulls in scipy.stats, monty, ruamel.yaml, ...) measured
+# 600ms+ even with a warm disk cache, and several seconds cold -- over half of the
+# app's total import time -- yet it is only actually needed by the handful of
+# functions that parse a CIF or a TOPAS .str file into a Structure (pattern
+# compilation, .str search). Those import it lazily on first use instead, so a
+# normal session (open a file, view a pattern, search-match against the already
+# -compiled database) never pays that cost at all.
+from scipy.interpolate import CubicSpline, interp1d
+from scipy.optimize import curve_fit
+from scipy.signal import find_peaks, savgol_filter
+
+try:
+    from xrd_pro_final_3 import parse_cif_for_topas
+except Exception:
+    # Replace the ENTIRE parse_cif_for_topas function with this complete version
+    def parse_cif_for_topas(cif_txt, phase_id=1):
+        """
+        Convert a CIF text block into a complete TOPAS STR phase definition.
+        Parses CIF text directly to extract atoms, space group, and cell parameters.
+        """
+        import re
+
+        try:
+            # Parse CIF text directly
+            lines = cif_txt.split('\n')
+
+            # Extract space group - try multiple methods
+            sg = "P1"
+
+            # Method 1: Look for _symmetry_space_group_name_H-M
+            for i, line in enumerate(lines):
+                line_lower = line.lower()
+                if '_symmetry_space_group_name_h-m' in line_lower or '_space_group_name_h-m_alt' in line_lower:
+                    # Get the full value - it might span multiple lines or have quotes
+                    parts = line.split()
+                    if len(parts) > 1:
+                        sg_raw = ' '.join(parts[1:]).strip()
+                        # Remove quotes
+                        sg_raw = sg_raw.replace("'", "").replace('"', "")
+                        # If there are multiple parts, join them
+                        sg_raw = sg_raw.replace("  ", " ")
+                        # Clean up space group - remove spaces and fix formatting
+                        sg = sg_raw.replace(" ", "")
+                        # Fix common formatting issues
+                        sg = sg.replace("_", "")
+                        # Handle cases like "R -3 c" -> "R-3c"
+                        sg = re.sub(r'\s*-\s*', '-', sg)
+                        sg = re.sub(r'\s*/\s*', '/', sg)
+                        sg = re.sub(r'\s+', '', sg)
+                        # Handle cases like "F m -3 m" -> "Fm-3m"
+                        if 'm-3m' in sg or 'm-3' in sg:
+                            sg = sg.replace('m-3m', 'm-3m').replace('m-3', 'm-3')
+                        # Handle cases like "P 4_2/m n m" -> "P4_2/mnm"
+                        if '_' in sg:
+                            sg = re.sub(r'(\d+)_(\d+)', r'\1_\2', sg)
+                        # Remove spaces between letters
+                        sg = re.sub(r'([A-Za-z])\s+([A-Za-z])', r'\1\2', sg)
+                        # Fix specific cases
+                        if sg == 'R':
+                            sg = 'R-3c'
+                        elif sg == 'F':
+                            sg = 'Fm-3m'
+                        elif sg == 'P':
+                            # Could be P4_2/mnm or other
+                            # Try to determine from cell parameters
+                            pass
+                        if sg and sg != "?" and sg != ".":
+                            break
+
+            # Method 2: If still P1 or truncated, look for full value
+            if sg in ['P1', 'R', 'F', 'P']:
+                for i, line in enumerate(lines):
+                    line_lower = line.lower()
+                    if '_symmetry_space_group_name_h-m' in line_lower or '_space_group_name_h-m_alt' in line_lower:
+                        # Try to get the full string including quoted parts
+                        full_line = line
+                        # If the line ends with a quote, it might continue
+                        if full_line.count('"') % 2 == 1 or full_line.count("'") % 2 == 1:
+                            # Continue reading next lines
+                            j = i + 1
+                            while j < len(lines):
+                                full_line += ' ' + lines[j].strip()
+                                if full_line.count('"') % 2 == 0 and full_line.count("'") % 2 == 0:
+                                    break
+                                j += 1
+
+                        # Extract the value between quotes
+                        match = re.search(r'["\']([^"\']+)["\']', full_line)
+                        if match:
+                            sg_raw = match.group(1).strip()
+                        else:
+                            parts = full_line.split()
+                            if len(parts) > 1:
+                                sg_raw = ' '.join(parts[1:]).strip()
+                                sg_raw = sg_raw.replace("'", "").replace('"', "")
+
+                        # Clean up
+                        if sg_raw:
+                            sg = sg_raw.replace(" ", "")
+                            sg = re.sub(r'\s*-\s*', '-', sg)
+                            sg = re.sub(r'\s+', '', sg)
+                            # Fix specific cases
+                            if sg == 'R-3c' or 'R-3c' in sg:
+                                sg = 'R-3c'
+                            elif sg == 'Fm-3m' or 'Fm-3m' in sg:
+                                sg = 'Fm-3m'
+                            elif sg == 'P4_2/mnm' or 'P4_2/mnm' in sg:
+                                sg = 'P4_2/mnm'
+                            break
+
+            # Method 3: Try to determine from cell parameters and atoms
+            if sg in ['P1', 'R', 'F', 'P']:
+                # Extract cell parameters
+                a = b = c = 10.0
+                al = be = ga = 90.0
+
+                for line in lines:
+                    line_lower = line.lower()
+                    if '_cell_length_a' in line_lower:
+                        parts = line.split()
+                        if len(parts) > 1:
+                            try:
+                                a = float(parts[1].split('(')[0])
+                            except:
+                                pass
+                    elif '_cell_length_b' in line_lower:
+                        parts = line.split()
+                        if len(parts) > 1:
+                            try:
+                                b = float(parts[1].split('(')[0])
+                            except:
+                                pass
+                    elif '_cell_length_c' in line_lower:
+                        parts = line.split()
+                        if len(parts) > 1:
+                            try:
+                                c = float(parts[1].split('(')[0])
+                            except:
+                                pass
+                    elif '_cell_angle_alpha' in line_lower:
+                        parts = line.split()
+                        if len(parts) > 1:
+                            try:
+                                al = float(parts[1].split('(')[0])
+                            except:
+                                pass
+                    elif '_cell_angle_beta' in line_lower:
+                        parts = line.split()
+                        if len(parts) > 1:
+                            try:
+                                be = float(parts[1].split('(')[0])
+                            except:
+                                pass
+                    elif '_cell_angle_gamma' in line_lower:
+                        parts = line.split()
+                        if len(parts) > 1:
+                            try:
+                                ga = float(parts[1].split('(')[0])
+                            except:
+                                pass
+
+                # Guess space group from lattice parameters
+                if abs(a - b) < 0.001 and abs(b - c) < 0.001:
+                    if abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 90) < 0.001:
+                        sg = 'Fm-3m'  # Default cubic
+                    elif abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 120) < 0.001:
+                        sg = 'R-3c'  # Rhombohedral/Hexagonal
+                elif abs(a - b) < 0.001:
+                    if abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 120) < 0.001:
+                        sg = 'P6_3/mmc'
+                    elif abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 90) < 0.001:
+                        sg = 'P4_2/mnm'
+                elif abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 90) < 0.001:
+                    sg = 'Pnma'
+
+            # Extract cell parameters
+            cell_params = {'a': 10.0, 'b': 10.0, 'c': 10.0, 'alpha': 90.0, 'beta': 90.0, 'gamma': 90.0}
+            for line in lines:
+                line_lower = line.lower()
+                if '_cell_length_a' in line_lower:
+                    parts = line.split()
+                    if len(parts) > 1:
+                        try:
+                            cell_params['a'] = float(parts[1].split('(')[0])
+                        except:
+                            pass
+                elif '_cell_length_b' in line_lower:
+                    parts = line.split()
+                    if len(parts) > 1:
+                        try:
+                            cell_params['b'] = float(parts[1].split('(')[0])
+                        except:
+                            pass
+                elif '_cell_length_c' in line_lower:
+                    parts = line.split()
+                    if len(parts) > 1:
+                        try:
+                            cell_params['c'] = float(parts[1].split('(')[0])
+                        except:
+                            pass
+                elif '_cell_angle_alpha' in line_lower:
+                    parts = line.split()
+                    if len(parts) > 1:
+                        try:
+                            cell_params['alpha'] = float(parts[1].split('(')[0])
+                        except:
+                            pass
+                elif '_cell_angle_beta' in line_lower:
+                    parts = line.split()
+                    if len(parts) > 1:
+                        try:
+                            cell_params['beta'] = float(parts[1].split('(')[0])
+                        except:
+                            pass
+                elif '_cell_angle_gamma' in line_lower:
+                    parts = line.split()
+                    if len(parts) > 1:
+                        try:
+                            cell_params['gamma'] = float(parts[1].split('(')[0])
+                        except:
+                            pass
+
+            # Extract chemical formula - get full formula
+            formula = "Phase"
+            for line in lines:
+                line_lower = line.lower()
+                if '_chemical_formula_sum' in line_lower:
+                    # Get the full value
+                    parts = line.split()
+                    if len(parts) > 1:
+                        formula_raw = ' '.join(parts[1:]).strip()
+                        formula_raw = formula_raw.replace("'", "").replace('"', "")
+                        # Clean up formula - remove spaces and fix formatting
+                        formula = re.sub(r'\s+', '', formula_raw)
+                        # Fix common issues
+                        formula = re.sub(r'([A-Za-z])\s+(\d)', r'\1\2', formula)
+                        formula = re.sub(r'(\d)\s+([A-Z])', r'\1\2', formula)
+                        # If formula is like "Al2O3" keep it
+                        if formula and formula != "?":
+                            break
+                elif '_chemical_name_mineral' in line_lower:
+                    parts = line.split()
+                    if len(parts) > 1:
+                        mineral_name = ' '.join(parts[1:]).strip().replace("'", "").replace('"', "")
+                        if mineral_name and mineral_name != "?":
+                            formula = mineral_name.replace(" ", "")
+                            break
+                elif '_chemical_name_common' in line_lower:
+                    parts = line.split()
+                    if len(parts) > 1:
+                        common_name = ' '.join(parts[1:]).strip().replace("'", "").replace('"', "")
+                        if common_name and common_name != "?":
+                            formula = common_name.replace(" ", "")
+                            break
+
+            # Clean formula for TOPAS
+            formula = re.sub(r'\s+', '', formula)
+            # Remove special characters but keep numbers
+            formula = re.sub(r'[^a-zA-Z0-9]', '', formula)
+            if not formula or formula == "Phase" or formula == "?":
+                formula = f"Phase_{phase_id}"
+
+            # Extract atoms from loop
+            atoms = []
+            in_loop = False
+            loop_headers = []
+
+            for line in lines:
+                line_stripped = line.strip()
+
+                if line_stripped.startswith('loop_'):
+                    in_loop = True
+                    loop_headers = []
+                    continue
+
+                if in_loop and line_stripped.startswith('_'):
+                    loop_headers.append(line_stripped)
+                    continue
+
+                if in_loop and line_stripped and not line_stripped.startswith('_'):
+                    if loop_headers:
+                        has_label = any('_atom_site_label' in h for h in loop_headers)
+                        has_x = any('_atom_site_fract_x' in h for h in loop_headers)
+                        has_y = any('_atom_site_fract_y' in h for h in loop_headers)
+                        has_z = any('_atom_site_fract_z' in h for h in loop_headers)
+
+                        if has_label and has_x and has_y and has_z:
+                            values = []
+                            current = ''
+                            in_quote = False
+                            for char in line_stripped:
+                                if char == '"' or char == "'":
+                                    in_quote = not in_quote
+                                elif char == ' ' and not in_quote:
+                                    if current:
+                                        values.append(current)
+                                        current = ''
+                                    continue
+                                current += char
+                            if current:
+                                values.append(current)
+
+                            atom_data = {}
+                            for i, header in enumerate(loop_headers):
+                                if i < len(values):
+                                    atom_data[header] = values[i]
+
+                            label = atom_data.get('_atom_site_label', '')
+                            if isinstance(label, list):
+                                label = label[0] if label else ''
+
+                            type_symbol = atom_data.get('_atom_site_type_symbol', label)
+                            if isinstance(type_symbol, list):
+                                type_symbol = type_symbol[0] if type_symbol else label
+
+                            x = atom_data.get('_atom_site_fract_x', '0')
+                            if isinstance(x, list):
+                                x = x[0] if x else '0'
+
+                            y = atom_data.get('_atom_site_fract_y', '0')
+                            if isinstance(y, list):
+                                y = y[0] if y else '0'
+
+                            z = atom_data.get('_atom_site_fract_z', '0')
+                            if isinstance(z, list):
+                                z = z[0] if z else '0'
+
+                            occ = atom_data.get('_atom_site_occupancy', '1.0')
+                            if isinstance(occ, list):
+                                occ = occ[0] if occ else '1.0'
+
+                            try:
+                                x_val = float(x.split('(')[0])
+                                y_val = float(y.split('(')[0])
+                                z_val = float(z.split('(')[0])
+                                occ_val = float(occ.split('(')[0]) if occ else 1.0
+
+                                atoms.append({
+                                    'label': str(label).strip(),
+                                    'type': str(type_symbol).strip(),
+                                    'x': x_val,
+                                    'y': y_val,
+                                    'z': z_val,
+                                    'occ': occ_val
+                                })
+                            except:
+                                continue
+
+            # If no atoms found, try alternative parsing
+            if not atoms:
+                atom_pattern = r'([A-Z][a-z0-9]*)\s+([A-Z][a-z0-9]*[+-]*[0-9]*)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)'
+                matches = re.findall(atom_pattern, cif_txt)
+                for match in matches:
+                    if len(match) >= 6:
+                        label, typ, x, y, z, occ = match[:6]
+                        try:
+                            atoms.append({
+                                'label': label,
+                                'type': typ,
+                                'x': float(x.split('(')[0]),
+                                'y': float(y.split('(')[0]),
+                                'z': float(z.split('(')[0]),
+                                'occ': float(occ.split('(')[0]) if occ else 1.0
+                            })
+                        except:
+                            pass
+
+            # Helper functions
+            def is_special_position(value):
+                special_values = [0.0, 0.5, 1.0]
+                for denom in [2, 3, 4, 6, 8, 12]:
+                    for num in range(1, denom):
+                        special_values.append(num / denom)
+                for sp_val in special_values:
+                    if abs(abs(value) - sp_val) < 0.001:
+                        return True
+                return False
+
+            def format_special_coord(value):
+                frac_map = {
+                    0.0: "0", 0.125: "1/8", 0.1666666667: "1/6", 0.25: "1/4",
+                    0.3333333333: "1/3", 0.375: "3/8", 0.5: "1/2", 0.625: "5/8",
+                    0.6666666667: "2/3", 0.75: "3/4", 0.8333333333: "5/6", 0.875: "7/8", 1.0: "1"
+                }
+                for frac_val, frac_str in frac_map.items():
+                    if abs(abs(value) - frac_val) < 0.0001:
+                        if value < 0:
+                            return f"=-{frac_str};" if frac_str != "0" else "=0;"
+                        return f"={frac_str};"
+                for denom in [2, 3, 4, 5, 6, 7, 8, 9, 10, 12]:
+                    for num in range(1, denom):
+                        frac_val = num / denom
+                        if abs(abs(value) - frac_val) < 0.0001:
+                            if value < 0:
+                                return f"=-{num}/{denom};"
+                            return f"={num}/{denom};"
+                if value < 0:
+                    return f"={value:.6f};"
+                return f"={value:.6f};"
+
+            def format_coordinate(value, ref_name):
+                if is_special_position(value):
+                    return format_special_coord(value)
+                else:
+                    for denom in [2, 3, 4, 5, 6, 7, 8, 9, 10, 12]:
+                        for num in range(1, denom):
+                            frac_val = num / denom
+                            if abs(abs(value) - frac_val) < 0.0001:
+                                if value < 0:
+                                    return f"{ref_name} -{num}/{denom}"
+                                return f"{ref_name} {num}/{denom}"
+                    return f"{ref_name} {value:.6f}"
+
+            def extract_element_charge(type_symbol):
+                type_symbol = type_symbol.strip()
+                type_symbol = re.sub(r'\([^)]*\)', '', type_symbol)
+
+                match = re.match(r'^([A-Z][a-z]*)([0-9]*)([+-])([0-9]*)$', type_symbol)
+                if match:
+                    element = match.group(1)
+                    if match.group(2):
+                        charge = f"{match.group(3)}{match.group(2)}"
+                    elif match.group(4):
+                        charge = f"{match.group(3)}{match.group(4)}"
+                    else:
+                        charge = f"{match.group(3)}1"
+                    return element, charge
+
+                match = re.match(r'^([A-Z][a-z]*)([+-])([0-9]+)$', type_symbol)
+                if match:
+                    element = match.group(1)
+                    charge = f"{match.group(2)}{match.group(3)}"
+                    return element, charge
+
+                match = re.match(r'^([A-Z][a-z]*)([0-9]+)([+-])$', type_symbol)
+                if match:
+                    element = match.group(1)
+                    charge = f"{match.group(3)}{match.group(2)}"
+                    return element, charge
+
+                match = re.match(r'^([A-Z][a-z]*)([+-])$', type_symbol)
+                if match:
+                    element = match.group(1)
+                    charge = f"{match.group(2)}1"
+                    return element, charge
+
+                match = re.match(r'^([A-Z][a-z]*)', type_symbol)
+                if match:
+                    return match.group(1), ""
+
+                return type_symbol, ""
+
+            # Build TOPAS output
+            a = cell_params['a']
+            b = cell_params['b']
+            c = cell_params['c']
+            al = cell_params['alpha']
+            be = cell_params['beta']
+            ga = cell_params['gamma']
+
+            # Determine crystal system
+            is_cubic = (abs(a - b) < 0.001 and abs(b - c) < 0.001 and
+                        abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 90) < 0.001)
+            is_tetragonal = (abs(a - b) < 0.001 and abs(c - a) > 0.001 and
+                             abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 90) < 0.001)
+            is_hexagonal = (abs(a - b) < 0.001 and abs(c - a) > 0.001 and
+                            abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 120) < 0.001)
+            is_orthorhombic = (abs(a - b) > 0.001 and abs(b - c) > 0.001 and
+                               abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 90) < 0.001)
+            is_monoclinic = (abs(al - 90) > 0.1 or abs(ga - 90) > 0.1) and abs(be - 90) < 0.1
+
+            # Build output lines
+            lines_out = []
+            lines_out.append(f"STR({sg}, \"{formula}\")")
+
+            if is_cubic:
+                lines_out.append(f"    Cubic(lpa{phase_id} {a:.6f})")
+            elif is_tetragonal:
+                lines_out.append(f"    Tetragonal(lpa{phase_id} {a:.6f}, lpc{phase_id} {c:.6f})")
+            elif is_hexagonal:
+                lines_out.append(f"    Hexagonal(lpa{phase_id} {a:.6f}, lpc{phase_id} {c:.6f})")
+            elif is_orthorhombic:
+                lines_out.append(
+                    f"    Orthorhombic(lpa{phase_id} {a:.6f}, lpb{phase_id} {b:.6f}, lpc{phase_id} {c:.6f})")
+            elif is_monoclinic:
+                lines_out.append(
+                    f"    Monoclinic(lpa{phase_id} {a:.6f}, lpb{phase_id} {b:.6f}, lpc{phase_id} {c:.6f}, lpbe{phase_id} {be:.6f})")
+            else:
+                lines_out.append(
+                    f"    Triclinic(lpa{phase_id} {a:.6f}, lpb{phase_id} {b:.6f}, lpc{phase_id} {c:.6f}, lpal{phase_id} {al:.6f}, lpbe{phase_id} {be:.6f}, lpga{phase_id} {ga:.6f})")
+
+            lines_out.append("    MVW(0, 0, 0)")
+            lines_out.append("")
+            lines_out.append(f"    macro ref{phase_id} {{ }}")
+
+            # Add atoms (only asymmetric unit)
+            if atoms:
+                element_counts = {}
+                unique_atoms = []
+                seen_positions = set()
+
+                for atom in atoms:
+                    pos_key = (round(atom['x'], 4), round(atom['y'], 4), round(atom['z'], 4))
+                    if pos_key in seen_positions:
+                        continue
+                    seen_positions.add(pos_key)
+                    unique_atoms.append(atom)
+
+                for atom in unique_atoms[:5]:
+                    element, charge = extract_element_charge(atom['type'])
+                    if not element:
+                        label_match = re.match(r'^([A-Z][a-z]*)', atom['label'])
+                        if label_match:
+                            element = label_match.group(1)
+                        else:
+                            element = 'X'
+
+                    if charge:
+                        type_symbol = f"{element}{charge}"
+                    else:
+                        type_symbol = element
+
+                    x_str = format_coordinate(atom['x'], f"ref{phase_id}")
+                    y_str = format_coordinate(atom['y'], f"ref{phase_id}")
+                    z_str = format_coordinate(atom['z'], f"ref{phase_id}")
+
+                    if element not in element_counts:
+                        element_counts[element] = 0
+                    element_counts[element] += 1
+                    label = f"{element}{element_counts[element]}"
+
+                    lines_out.append(
+                        f"    site {label:<8} x {x_str:<12} y {y_str:<12} z {z_str:<12} occ {type_symbol} {atom['occ']:.4f} beq 1"
+                    )
+            else:
+                lines_out.append("    site Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1")
+                lines_out.append("    ' WARNING: No atoms could be extracted from CIF")
+
+            return "\n".join(lines_out)
+
+        except Exception as exc:
+            return (
+                f"STR(P1, \"Phase_{phase_id}\")\n"
+                f"    Cubic(lpa{phase_id} 5.000000)\n"
+                "    MVW(0, 0, 0)\n"
+                "\n"
+                f"    macro ref{phase_id} {{ }}\n"
+                "    site Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n"
+                f"    ' CIF conversion failed: {str(exc)[:100]}\n"
+            )
+
+def _parse_peak_string(s, dtype=np.float64):
+    """Parse a comma-separated string of peak values (d-spacings or intensities) into a numpy array."""
+    if not s:
+        return np.array([], dtype=dtype)
+    try:
+        return np.fromstring(s, sep=',', dtype=dtype)
+    except Exception:
+        return np.array([], dtype=dtype)
+
+
+def _peaks_to_blob(d_str, i_str, lam):
+    d_vals = _parse_peak_string(d_str, dtype=np.float32)
+    i_vals = _parse_peak_string(i_str, dtype=np.float32)
+    if d_vals.size != i_vals.size or d_vals.size == 0:
+        return None
+    mask = np.isfinite(d_vals) & np.isfinite(i_vals) & (d_vals > 0) & (i_vals > 0)
+    d_vals = d_vals[mask]
+    i_vals = i_vals[mask]
+    if d_vals.size == 0:
+        return None
+    with np.errstate(invalid='ignore', divide='ignore'):
+        th2_vals = np.degrees(2.0 * np.arcsin(np.clip(float(lam) / (2.0 * d_vals), -1, 1))).astype(np.float32)
+    interleaved = np.empty((d_vals.size, 3), dtype=np.float32)
+    interleaved[:, 0] = d_vals
+    interleaved[:, 1] = i_vals
+    interleaved[:, 2] = th2_vals
+    return interleaved.tobytes()
+
+
+def _blob_to_peak_arrays(blob):
+    if blob is None:
+        return None
+    try:
+        arr = np.frombuffer(blob, dtype=np.float32).reshape(-1, 3)
+    except Exception:
+        return None
+    if arr.size == 0 or arr.shape[1] != 3:
+        return None
+    return arr[:, 0], arr[:, 1], arr[:, 2]
+
+
+def _compile_pattern_job(args):
+    """Compile a CIF into normalized XRPD peak strings and metadata."""
+    cif_txt, wavelength = args
+    try:
+        if wavelength is None or wavelength == "":
+            wavelength = "CuKa"
+
+        # Fast validation: the CIF must have enough content to parse.
+        if not cif_txt or len(cif_txt) < 100:
+            return False, None, None, 0, None
+
+        # Imported lazily: see the note at the top of the file for why.
+        from pymatgen.analysis.diffraction.xrd import XRDCalculator
+        from pymatgen.core import Structure
+
+        # Parse with pymatgen.
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                s = Structure.from_str(cif_txt, fmt="cif")
+        except Exception as e:
+            print(f"CIF parse error: {e}")
+            return False, None, None, 0, None
+
+        # Calculate the diffraction pattern.
+        calc = XRDCalculator(wavelength=wavelength)
+        patt = calc.get_pattern(s)
+
+        xs = np.asarray(patt.x, dtype=float)
+        ys = np.asarray(patt.y, dtype=float)
+
+        # Quality validation.
+        if xs.size < 3 or ys.size < 3:
+            return False, None, None, 0, None
+
+        max_intensity = np.nanmax(ys)
+        if max_intensity <= 0:
+            return False, None, None, 0, None
+
+        # Read the effective wavelength.
+        lam = float(getattr(calc, "wavelength", 1.54056))
+
+        # Calculate d-spacings.
+        with np.errstate(divide='ignore', invalid='ignore'):
+            sin_vals = np.sin(np.radians(xs / 2.0))
+            sin_vals = np.clip(sin_vals, 1e-6, 1.0)
+            ds = lam / (2.0 * sin_vals)
+
+        # Keep valid positive peaks.
+        mask = np.isfinite(ds) & np.isfinite(ys) & (ds > 0) & (ys > 0)
+        ds = ds[mask]
+        ys = ys[mask]
+
+        if ds.size < 3 or ys.size < 3:
+            return False, None, None, 0, None
+
+        # Normalize intensities.
+        ys = ys / np.nanmax(ys) * 1000.0
+
+        # Keep significant peaks only.
+        valid_mask = ys > 15.0
+        ds = ds[valid_mask]
+        ys = ys[valid_mask]
+
+        if ds.size < 3:
+            return False, None, None, 0, None
+
+        # Keep the 200 strongest peaks at most.
+        if ds.size > 200:
+            top_indices = np.argsort(ys)[-200:]
+            ds = ds[top_indices]
+            ys = ys[top_indices]
+
+        # Convert to compact strings for legacy compatibility.
+        d_str = ",".join(f"{v:.5f}" for v in ds)
+        i_str = ",".join(f"{v:.1f}" for v in ys)
+
+        # Read the reduced formula.
+        formula = getattr(s.composition, "reduced_formula", "Unknown")
+
+        return True, d_str, i_str, len(ds), formula
+
+    except Exception as e:
+        print(f"Pattern compilation exception: {e}")
+        return False, None, None, 0, None
+
+
+class LRUDict(OrderedDict):
+    def __init__(self, maxsize=500):
+        super().__init__()
+        self.maxsize = maxsize
+
+    def __setitem__(self, key, value):
+        if key in self:
+            self.move_to_end(key)
+        super().__setitem__(key, value)
+        if len(self) > self.maxsize:
+            self.popitem(last=False)
+
+def pseudo_voigt(x, x0, I0, fwhm, eta, A=0.0):
+    w_left = (fwhm / 2.0) * (1.0 - A)
+    w_right = (fwhm / 2.0) * (1.0 + A)
+    w = np.where(x < x0, w_left, w_right)
+    w = np.maximum(w, 1e-6)
+    g = np.exp(-np.log(2.0) * ((x - x0) / w) ** 2)
+    l = 1.0 / (1.0 + ((x - x0) / w) ** 2)
+    return I0 * (eta * l + (1.0 - eta) * g)
+
+def multi_pseudo_voigt(x, *params):
+    y = np.zeros_like(x)
+    n_peaks = (len(params) - 2) // 5
+    for i in range(n_peaks):
+        p = params[i * 5: (i + 1) * 5]
+        y += pseudo_voigt(x, *p)
+    return y + params[-2] * (x - np.mean(x)) + params[-1]
+
+def _rachinger_vectorized(x_arr, y_arr, lam1, lam2, ratio):
+    y_pure = np.copy(y_arr)
+    sin_vals = (lam1 / lam2) * np.sin(np.radians(x_arr / 2.0))
+    valid = sin_vals <= 1.0
+    x_prev_vals = np.where(valid, np.degrees(2.0 * np.arcsin(np.clip(sin_vals, 0, 1))), 0.0)
+    valid_indices = np.where(valid & (x_prev_vals >= x_arr[0]))[0]
+    for j in valid_indices:
+        y_interp = np.interp(x_prev_vals[j], x_arr[:j], y_pure[:j])
+        y_pure[j] = max(0.0, y_arr[j] - ratio * y_interp)
+    return y_pure
+
+def downsample(x, y, max_points=4000):
+    if len(x) <= max_points:
+        return x, y
+    idx = np.linspace(0, len(x) - 1, max_points).astype(int)
+    return x[idx], y[idx]
+
+class SearchMatchWorker(QThread):
+    progress = pyqtSignal(str)
+    finished = pyqtSignal(list, str)
+    error = pyqtSignal(str)
+
+    def __init__(self, exp_2th, exp_int, db_paths, tol_2th, lam, include_elements=None, exclude_elements=None,
+                 shortlist_limit=200, results_limit=100):
+        super().__init__()
+        self.exp_2th = np.asarray(exp_2th, dtype=float)
+        self.exp_int = np.asarray(exp_int, dtype=float)
+        self.db_paths = db_paths if isinstance(db_paths, list) else [db_paths]
+        self.tol_2th = max(float(tol_2th), 0.01)
+        self.lam = float(lam)
+        self.shortlist_limit = max(100, int(shortlist_limit))
+        self.results_limit = max(10, int(results_limit))
+        self._is_running = True
+        self._serial = 0
+        self.include_re = [re.compile(rf"{re.escape(el)}(?![a-z])") for el in (include_elements or []) if str(el).strip()]
+        self.exclude_re = [re.compile(rf"{re.escape(el)}(?![a-z])") for el in (exclude_elements or []) if str(el).strip()]
+        if self.exp_2th.size != self.exp_int.size or self.exp_2th.size == 0:
+            raise ValueError("Experimental peak arrays are empty or inconsistent.")
+        order = np.argsort(self.exp_2th)
+        self.exp_2th = self.exp_2th[order]
+        self.exp_int = self.exp_int[order]
+        exp_int_max = float(np.max(self.exp_int)) if self.exp_int.size else 0.0
+        if exp_int_max <= 0:
+            self.exp_int_norm = np.ones_like(self.exp_int) * 100.0
+        else:
+            self.exp_int_norm = (self.exp_int / exp_int_max) * 1000.0
+        exp_int_sum = float(np.sum(self.exp_int_norm))
+        self.exp_weights = (self.exp_int_norm / exp_int_sum) if exp_int_sum > 0 else np.full_like(self.exp_int_norm, 1.0 / len(self.exp_int_norm))
+        self.exp_min = float(np.min(self.exp_2th))
+        self.exp_max = float(np.max(self.exp_2th))
+        self.d_min = self.lam / (2.0 * np.sin(np.radians((self.exp_max + 2.0) / 2.0))) if self.exp_max < 180 else 0.001
+        self.d_max = self.lam / (2.0 * np.sin(np.radians((self.exp_min - 2.0) / 2.0))) if self.exp_min > 0 else float('inf')
+        self.resolution = 2000
+        self.max_idx = int(180.0 * self.resolution) + 1
+        self.dist_table = np.full(self.max_idx, 999.0, dtype=float)
+        for p in self.exp_2th:
+            left = max(0, int((p - self.tol_2th) * self.resolution))
+            right = min(self.max_idx, int((p + self.tol_2th) * self.resolution) + 1)
+            if left >= right:
+                continue
+            idx_arr = np.arange(left, right)
+            dists = np.abs(idx_arr / float(self.resolution) - p)
+            self.dist_table[left:right] = np.minimum(self.dist_table[left:right], dists)
+        self.strong_exp_threshold = max(180.0, float(np.max(self.exp_int_norm)) * 0.22)
+        self.match_sigma = max(self.tol_2th / 2.0, 0.03)
+        self._schema_cache = {}
+
+    def stop(self):
+        self._is_running = False
+
+    def _resolve_schema(self, conn, db_path):
+        if db_path in self._schema_cache:
+            return self._schema_cache[db_path]
+        cur = conn.cursor()
+        cur.execute("PRAGMA table_info(id)")
+        db_cols = [r[1] for r in cur.fetchall()]
+        low = {c.lower(): c for c in db_cols}
+        def pick(cands, fallback=None):
+            for c in cands:
+                if c.lower() in low:
+                    return low[c.lower()]
+            return fallback
+        id_col = pick(["id", "codid", "cod_id", "entryid", "entry_id", "cod"], None)
+        schema = {
+            "id": id_col or "rowid",
+            "id_is_rowid": id_col is None,
+            "formula": pick(["chemical_formula", "formula", "chem_formula", "sum_formula", "formula_sum"], None),
+            "name": pick(["mineralname", "mineral_name", "name", "phase_name", "commonname", "common_name"], None),
+            "dvalue": pick(["dvalue", "dvalues", "d_spacing", "dspacing", "d", "peak_d"], None),
+            "intensity": pick(["intensita", "intensity", "intensities", "i", "peak_i"], None),
+            "has_pattern": pick(["has_pattern"], None),
+            "blob": pick(["peaks_blob"], None),
+        }
+        self._schema_cache[db_path] = schema
+        return schema
+
+    def _pattern_where_clause(self, schema, exclude_blob=False):
+        dcol = schema["dvalue"]
+        hcol = schema["has_pattern"]
+        if dcol and hcol:
+            clause = f"{hcol} = 1 AND {dcol} IS NOT NULL AND TRIM({dcol}) != ''"
+        elif dcol:
+            clause = f"{dcol} IS NOT NULL AND TRIM({dcol}) != ''"
+        else:
+            return "0"
+        bcol = schema.get("blob")
+        if exclude_blob and bcol:
+            clause += f" AND {bcol} IS NULL"
+        return clause
+
+    def _formula_allowed(self, formula):
+        if not (self.include_re or self.exclude_re):
+            return True
+        formula = formula or ""
+        for regex in self.include_re:
+            if not regex.search(formula):
+                return False
+        for regex in self.exclude_re:
+            if regex.search(formula):
+                return False
+        return True
+
+    def _prepare_candidate(self, db_d, db_i):
+        if db_d.size < 3 or db_d.size != db_i.size:
+            return None
+        valid = np.isfinite(db_d) & np.isfinite(db_i) & (db_d >= self.d_min) & (db_d <= self.d_max) & (db_d > self.lam / 2.0)
+        if np.count_nonzero(valid) < 3:
+            return None
+        db_d = db_d[valid]
+        db_i = db_i[valid]
+        with np.errstate(invalid='ignore', divide='ignore'):
+            th2 = np.degrees(2.0 * np.arcsin(np.clip(self.lam / (2.0 * db_d), -1, 1)))
+        in_window = np.isfinite(th2) & (th2 >= self.exp_min - 0.75) & (th2 <= self.exp_max + 0.75)
+        if np.count_nonzero(in_window) < 3:
+            return None
+        th2 = th2[in_window]
+        db_i = db_i[in_window]
+        if th2.size < 3 or np.nanmax(db_i) <= 0:
+            return None
+        norm_i = (db_i / np.nanmax(db_i)) * 1000.0
+        top_n = min(24, norm_i.size)
+        top_idx = np.argpartition(norm_i, -top_n)[-top_n:]
+        th2 = th2[top_idx]
+        norm_i = norm_i[top_idx]
+        return th2, norm_i
+
+    def _coarse_score(self, th2, norm_i):
+        top_n = min(8, norm_i.size)
+        top_idx = np.argpartition(norm_i, -top_n)[-top_n:]
+        top_th2 = th2[top_idx]
+        top_i = norm_i[top_idx]
+        table_idx = np.clip(np.rint(top_th2 * self.resolution).astype(int), 0, self.max_idx - 1)
+        dists = self.dist_table[table_idx]
+        matched = dists <= self.tol_2th
+        matched_count = int(np.count_nonzero(matched))
+        if matched_count < 2:
+            return None
+        intensity_term = float(np.sum(top_i[matched] * (1.0 - (dists[matched] / self.tol_2th))))
+        return (matched_count * 1000.0) + intensity_term
+
+    def _final_score(self, th2, norm_i):
+        if th2.size < 2 or norm_i.size < 2:
+            return None
+        pos = np.searchsorted(self.exp_2th, th2)
+        left_idx = np.clip(pos - 1, 0, self.exp_2th.size - 1)
+        right_idx = np.clip(pos, 0, self.exp_2th.size - 1)
+        left_dist = np.abs(th2 - self.exp_2th[left_idx])
+        right_dist = np.abs(th2 - self.exp_2th[right_idx])
+        use_right = right_dist < left_dist
+        best_idx = np.where(use_right, right_idx, left_idx)
+        best_dist = np.where(use_right, right_dist, left_dist)
+        matched = best_dist <= self.tol_2th
+        matched_count = int(np.count_nonzero(matched))
+        if matched_count < 2:
+            return None
+        cand_sum = float(np.sum(norm_i))
+        if cand_sum <= 0:
+            return None
+        cand_weights = norm_i / cand_sum
+        cand_match_strength = np.zeros_like(norm_i, dtype=float)
+        exp_hit_strength = np.zeros_like(self.exp_int_norm, dtype=float)
+        matched_idx = np.where(matched)[0]
+        for idx in matched_idx:
+            exp_idx = int(best_idx[idx])
+            dist_weight = np.exp(-0.5 * (best_dist[idx] / self.match_sigma) ** 2)
+            int_ratio = min(norm_i[idx], self.exp_int_norm[exp_idx]) / max(norm_i[idx], self.exp_int_norm[exp_idx], 1e-9)
+            strength = float(dist_weight * int_ratio)
+            cand_match_strength[idx] = strength
+            if strength > exp_hit_strength[exp_idx]:
+                exp_hit_strength[exp_idx] = strength
+        candidate_coverage = float(np.sum(cand_weights * cand_match_strength))
+        exp_coverage = float(np.sum(self.exp_weights * exp_hit_strength))
+        strong_missing = float(np.sum(cand_weights[(~matched) & (norm_i >= 150.0)]))
+        strong_exp_mask = self.exp_int_norm >= self.strong_exp_threshold
+        unexplained_exp = float(np.sum(self.exp_weights[strong_exp_mask] * (1.0 - exp_hit_strength[strong_exp_mask])))
+        match_balance = min(matched_count / max(min(th2.size, self.exp_2th.size), 1), 1.0)
+        top_cand_idx = int(np.argmax(norm_i))
+        top_exp_idx = int(np.argmax(self.exp_int_norm))
+        top_bonus = 0.0
+        top_dist = abs(th2[top_cand_idx] - self.exp_2th[top_exp_idx])
+        if top_dist <= self.tol_2th:
+            top_int_ratio = min(norm_i[top_cand_idx], self.exp_int_norm[top_exp_idx]) / max(norm_i[top_cand_idx], self.exp_int_norm[top_exp_idx], 1e-9)
+            top_bonus = 0.06 * top_int_ratio
+        score = (0.58 * candidate_coverage + 0.27 * exp_coverage + 0.15 * match_balance - 0.30 * strong_missing - 0.18 * unexplained_exp + top_bonus)
+        return max(0.0, min(score, 1.0)) * 100.0
+
+    def _fast_search_blob(self, conn, db_pfx, exp_peaks):
+        shortlist = []
+        used_names = set()
+        cur = conn.cursor()
+        schema = self._resolve_schema(conn, db_pfx)
+        id_expr = schema['id']
+        formula_expr = schema['formula'] or "''"
+        name_expr = schema['name'] or "''"
+        cur.execute(
+            f"SELECT {id_expr}, {formula_expr}, {name_expr}, peaks_blob "
+            "FROM id WHERE peaks_blob IS NOT NULL"
+        )
+        for step, row in enumerate(cur, start=1):
+            if not self._is_running:
+                break
+            if step % 25000 == 0:
+                self.progress.emit(f"Fast scan {db_pfx}: {step} rows processed, {len(shortlist)} shortlisted")
+            cod_id = row[0]
+            formula = row[1] if row[1] else "Unknown"
+            if not self._formula_allowed(formula):
+                continue
+            mineral = row[2] if row[2] else ""
+            parsed = _blob_to_peak_arrays(row[3])
+            if parsed is None:
+                continue
+            d_vals, i_vals, th2_vals = parsed
+            valid = (
+                np.isfinite(d_vals) &
+                np.isfinite(i_vals) &
+                np.isfinite(th2_vals) &
+                (d_vals >= self.d_min) &
+                (d_vals <= self.d_max) &
+                (th2_vals >= self.exp_min - 0.75) &
+                (th2_vals <= self.exp_max + 0.75)
+            )
+            if np.count_nonzero(valid) < 3:
+                continue
+            d_eval = d_vals[valid]
+            i_eval = i_vals[valid]
+            th2_eval = th2_vals[valid]
+            i_max = float(np.nanmax(i_eval)) if i_eval.size else 0.0
+            if i_max <= 0:
+                continue
+            norm_i = (i_eval / i_max) * 1000.0
+            top_n = min(24, norm_i.size)
+            top_idx = np.argpartition(norm_i, -top_n)[-top_n:]
+            th2_top = th2_eval[top_idx]
+            norm_i_top = norm_i[top_idx]
+            coarse_score = self._coarse_score(th2_top, norm_i_top)
+            if coarse_score is None:
+                continue
+            display_name = f"[{db_pfx}] {mineral} - {formula}" if mineral else f"[{db_pfx}] {formula}"
+            self._serial += 1
+            payload = (coarse_score, self._serial, display_name, cod_id, d_vals.copy(), i_vals.copy(), th2_top, norm_i_top)
+            if len(shortlist) < self.shortlist_limit:
+                heapq.heappush(shortlist, payload)
+            elif coarse_score > shortlist[0][0]:
+                heapq.heapreplace(shortlist, payload)
+        results = []
+        for _, _, display_name, cod_id, db_d, db_i, th2_eval, i_eval in sorted(shortlist, key=lambda item: item[0], reverse=True):
+            final_score = self._final_score(th2_eval, i_eval)
+            if final_score is None or final_score < 12.0:
+                continue
+            unique_name = display_name
+            if unique_name in used_names:
+                unique_name = f"{display_name} [ID {cod_id}]"
+            used_names.add(unique_name)
+            results.append((unique_name, final_score, cod_id, db_d, db_i))
+        return results
+
+    def _legacy_search(self, conn, db_pfx, exclude_blob=False):
+        shortlist = []
+        total_scanned = 0
+        total_shortlisted = 0
+        schema = self._resolve_schema(conn, db_pfx)
+        if not schema['dvalue'] or not schema['intensity']:
+            return []
+        id_expr = schema['id']
+        formula_expr = schema['formula'] or "''"
+        name_expr = schema['name'] or "''"
+        where_pat = self._pattern_where_clause(schema, exclude_blob=exclude_blob)
+        cur = conn.cursor()
+        cur.execute(
+            f"SELECT {id_expr}, {formula_expr}, {name_expr}, {schema['dvalue']}, {schema['intensity']} "
+            f"FROM id WHERE {where_pat}"
+        )
+        for step, row in enumerate(cur, start=1):
+            if not self._is_running:
+                break
+            total_scanned += 1
+            if step % 10000 == 0:
+                self.progress.emit(f"Legacy scan {db_pfx}: {step} rows processed, {len(shortlist)} shortlisted")
+            cod_id = row[0]
+            formula = row[1] if row[1] else "Unknown"
+            if not self._formula_allowed(formula):
+                continue
+            mineral = row[2] or ""
+            db_d = np.fromstring(row[3], sep=',')
+            db_i = np.fromstring(row[4], sep=',')
+            if db_d.size == 0:
+                continue
+            if not np.any((db_d >= self.d_min) & (db_d <= self.d_max)):
+                continue
+            prepared = self._prepare_candidate(db_d, db_i)
+            if prepared is None:
+                continue
+            th2_eval, i_eval = prepared
+            coarse_score = self._coarse_score(th2_eval, i_eval)
+            if coarse_score is None:
+                continue
+            total_shortlisted += 1
+            display_name = f"[{db_pfx}] {mineral} - {formula}" if mineral else f"[{db_pfx}] {formula}"
+            self._serial += 1
+            payload = (coarse_score, self._serial, display_name, cod_id, db_d, db_i, th2_eval, i_eval)
+            if len(shortlist) < self.shortlist_limit:
+                heapq.heappush(shortlist, payload)
+            elif coarse_score > shortlist[0][0]:
+                heapq.heapreplace(shortlist, payload)
+        if not shortlist:
+            return []
+        shortlisted = sorted(shortlist, key=lambda item: item[0], reverse=True)
+        total_shortlisted = len(shortlisted)
+        results = []
+        used_names = set()
+        for idx, (_, _, display_name, cod_id, db_d, db_i, th2_eval, i_eval) in enumerate(shortlisted, start=1):
+            if idx % 50 == 0:
+                self.progress.emit(f"Legacy refine {db_pfx}: {idx}/{total_shortlisted}")
+            final_score = self._final_score(th2_eval, i_eval)
+            if final_score is None or final_score < 12.0:
+                continue
+            unique_name = display_name
+            if unique_name in used_names:
+                unique_name = f"{display_name} [ID {cod_id}]"
+            used_names.add(unique_name)
+            results.append((unique_name, final_score, cod_id, db_d, db_i))
+        return results
+
+    def run(self):
+        try:
+            exp_peaks = list(zip(self.exp_2th, self.exp_int))
+            all_results = []
+            db_count = 0
+            for db_path in self.db_paths:
+                if not self._is_running:
+                    break
+                if not db_path or not os.path.exists(db_path):
+                    continue
+                db_count += 1
+                db_pfx = os.path.basename(db_path).split('.')[0][:3].upper()
+                self.progress.emit(f"Checking {db_pfx}...")
+                conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True, timeout=2.0)
+                cur = conn.cursor()
+                try:
+                    cur.execute("PRAGMA query_only = ON")
+                    cur.execute("PRAGMA temp_store = MEMORY")
+                    cur.execute("PRAGMA cache_size = -200000")
+                    cur.execute("PRAGMA mmap_size = 268435456")
+                    cur.execute("PRAGMA busy_timeout = 1500")
+                except Exception:
+                    pass
+                cur.execute("PRAGMA table_info(id)")
+                cols = [row[1] for row in cur.fetchall()]
+                has_blob = 'peaks_blob' in cols
+                has_blob_data = False
+                if has_blob:
+                    cur.execute("SELECT COUNT(*) FROM id WHERE peaks_blob IS NOT NULL")
+                    blob_count = cur.fetchone()[0]
+                    has_blob_data = blob_count > 0
+                # NOTE: a database can contain a mix of rows that already have a
+                # peaks_blob and rows that only have legacy dvalue/intensita strings
+                # (e.g. partially migrated or not yet enriched). Run both paths and
+                # exclude blob rows from the legacy pass so nothing is scored twice
+                # and nothing is silently dropped from the search.
+                if has_blob_data:
+                    self.progress.emit(f"Using fast search (BLOB) on {db_pfx}")
+                    results = self._fast_search_blob(conn, db_pfx, exp_peaks)
+                    all_results.extend(results)
+                    legacy_results = self._legacy_search(conn, db_pfx, exclude_blob=True)
+                    if legacy_results:
+                        self.progress.emit(f"Also scanning {db_pfx} entries without a BLOB pattern")
+                        all_results.extend(legacy_results)
+                else:
+                    self.progress.emit(f"Falling back to legacy method on {db_pfx}")
+                    results = self._legacy_search(conn, db_pfx)
+                    all_results.extend(results)
+                conn.close()
+            all_results.sort(key=lambda x: x[1], reverse=True)
+            final_results = all_results[:self.results_limit]
+            summary = f"Scanned {db_count} DB(s). Found {len(final_results)} matching phases."
+            self.finished.emit(final_results, summary)
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+class TopasExportWorker(QThread):
+    progress = pyqtSignal(int, int, str)
+    finished = pyqtSignal(dict, dict, str)  # 3 arguments: cif_data, ds, fdir
+    error = pyqtSignal(str)
+
+    def __init__(self, phases, ds, fdir, db_paths=None, str_folders=None):
+        super().__init__()
+        self.phases = phases
+        self.ds = ds
+        self.fdir = fdir
+        self.db_paths = list(db_paths or [])
+        self.str_folders = list(str_folders or [])
+        self._is_running = True
+
+    def stop(self):
+        self._is_running = False
+
+    def _download_cif_from_cod(self, codid):
+        """Download CIF from COD"""
+        if not codid:
+            return None
+
+        urls = [
+            f'https://www.crystallography.net/cod/{codid}.cif',
+            f'https://www.crystallography.net/cod/{int(codid)}.cif' if str(codid).isdigit() else None,
+        ]
+
+        for url in urls:
+            if not url:
+                continue
+            try:
+                r = requests.get(url, timeout=20)
+                if r.ok and 'data_' in r.text[:2000]:
+                    return r.text
+            except Exception:
+                continue
+        return None
+
+    def _load_cif_from_db(self, codid):
+        """Load CIF from local database"""
+        if not self.db_paths or not codid:
+            return None
+
+        for dbpath in self.db_paths:
+            conn = None
+            try:
+                if not dbpath or not os.path.exists(dbpath):
+                    continue
+
+                uri = f"file:{os.path.abspath(dbpath)}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+                cur = conn.cursor()
+
+                try:
+                    cur.execute("PRAGMA query_only = ON")
+                    cur.execute("PRAGMA busy_timeout = 1500")
+                except Exception:
+                    pass
+
+                cur.execute("PRAGMA table_info(id)")
+                cols = [r[1] for r in cur.fetchall()]
+                low = {c.lower(): c for c in cols}
+
+                cif_col = None
+                for cand in ['cif', 'cif_text', 'cif_txt', 'cifdata', 'cif_content', 'contents']:
+                    if cand in low:
+                        cif_col = low[cand]
+                        break
+
+                if not cif_col:
+                    conn.close()
+                    continue
+
+                id_cols = [low[k] for k in low if k in ['id', 'codid', 'cod_id', 'entryid', 'entry_id', 'cod']]
+                if id_cols:
+                    where = ' OR '.join([f'{c} = ?' for c in id_cols])
+                    params = [str(codid)] * len(id_cols)
+                else:
+                    where = 'rowid = ?'
+                    params = [str(codid)]
+
+                cur.execute(f"SELECT {cif_col} FROM id WHERE {where} LIMIT 1", params)
+                row = cur.fetchone()
+                conn.close()
+
+                if row and row[0] and 'data_' in str(row[0])[:2000]:
+                    return row[0]
+
+            except Exception:
+                try:
+                    if conn:
+                        conn.close()
+                except Exception:
+                    pass
+                continue
+        return None
+
+    def _find_str_file(self, cod_id, name):
+        """Find STR file in folders"""
+        if not self.str_folders:
+            return None
+
+        for folder in self.str_folders:
+            if not os.path.exists(folder):
+                continue
+
+            for f in os.listdir(folder):
+                if not f.lower().endswith('.str'):
+                    continue
+
+                if cod_id and str(cod_id) in f:
+                    return os.path.join(folder, f)
+                if name and name.replace(' ', '_') in f:
+                    return os.path.join(folder, f)
+        return None
+
+    def run(self):
+        try:
+            cif_data = {}
+            str_files = {}
+            total = max(1, len(self.phases))
+            found_any = False
+
+            for i, ph in enumerate(self.phases, start=1):
+                if not self._is_running:
+                    break
+
+                phase = ph if isinstance(ph, dict) else {}
+                codid = phase.get('cod_id', phase.get('codid', phase.get('id', '')))
+                name = phase.get('name', f'Phase {i}')
+
+                self.progress.emit(i, total, f'DOWNLOADING CIFs... {i}/{total} {name[:24]}')
+
+                txt = None
+
+                # Try STR file first
+                str_path = self._find_str_file(codid, name)
+                if str_path:
+                    try:
+                        with open(str_path, 'r', encoding='utf-8', errors='ignore') as f:
+                            txt = f.read()
+                        if 'space_group' in txt.lower() and 'site' in txt.lower():
+                            str_files[str(codid) if codid else name] = str_path
+                            found_any = True
+                            continue
+                    except Exception:
+                        pass
+
+                # Try local DB
+                if codid:
+                    txt = self._load_cif_from_db(codid)
+
+                # Try COD web
+                if not txt and codid:
+                    txt = self._download_cif_from_cod(codid)
+
+                if txt and 'data_' in txt[:2000]:
+                    cif_data[str(codid)] = txt
+                    found_any = True
+
+            if not found_any:
+                self.error.emit('No CIF or STR files found for the confirmed phases.')
+                return
+
+            # Emit with 3 arguments: cif_data, ds, fdir
+            self.finished.emit(cif_data, self.ds, self.fdir)
+
+        except Exception as e:
+            self.error.emit(str(e))
+
+class LocalCIFBuilderWorker(QThread):
+    progress = pyqtSignal(int, int, str)
+    finished_build = pyqtSignal(int, str)
+    error = pyqtSignal(str)
+
+    def __init__(self, cif_folder, db_path, wavelength="CuKa"):
+        super().__init__()
+        self.cif_folder = cif_folder
+        self.db_path = db_path
+        self.wavelength = wavelength
+        self._is_running = True
+
+    def stop(self):
+        self._is_running = False
+
+    def run(self):
+        try:
+            if not self.cif_folder or not os.path.isdir(self.cif_folder):
+                self.error.emit("Invalid CIF folder.")
+                return
+            if not self.db_path:
+                self.error.emit("No database path provided.")
+                return
+            conn = sqlite3.connect(self.db_path)
+            c = conn.cursor()
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS id (
+                    id INTEGER PRIMARY KEY,
+                    chemical_formula TEXT,
+                    mineralname TEXT,
+                    dvalue TEXT,
+                    intensita TEXT,
+                    n INTEGER,
+                    cif TEXT,
+                    has_pattern INTEGER DEFAULT 0,
+                    peaks_blob BLOB
+                )
+            """)
+            c.execute("CREATE INDEX IF NOT EXISTS idx_has_pattern ON id(has_pattern)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_dvalue_notnull ON id(dvalue) WHERE dvalue IS NOT NULL AND TRIM(dvalue) != ''")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_notnull ON id(id) WHERE peaks_blob IS NOT NULL")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_isnull ON id(id) WHERE peaks_blob IS NULL")
+            conn.commit()
+            cifs = [f for f in os.listdir(self.cif_folder) if f.lower().endswith('.cif')]
+            total = len(cifs)
+            if total == 0:
+                self.error.emit("No .cif files found in folder.")
+                return
+            added = 0
+            for i, cif_file in enumerate(cifs, start=1):
+                if not self._is_running:
+                    break
+                self.progress.emit(i, total, f"Processing {cif_file[:30]}")
+                full_path = os.path.join(self.cif_folder, cif_file)
+                with open(full_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    cif_txt = f.read()
+                formula = "Unknown"
+                mineral = cif_file.replace('.cif', '')
+                mf = re.search(r'_chemical_formula_sum\s+[\'\"]?([^\n\r]+)', cif_txt)
+                mm = re.search(r'_chemical_name_mineral\s+[\'\"]?([^\n\r]+)', cif_txt)
+                if mf:
+                    formula = mf.group(1).strip().strip("'\"")[:120]
+                if mm:
+                    mineral = mm.group(1).strip().strip("'\"")[:120]
+                c.execute("INSERT INTO id (chemical_formula, mineralname, cif) VALUES (?, ?, ?)",
+                          (formula, mineral, cif_txt))
+                added += 1
+            conn.commit()
+            conn.close()
+            self.finished_build.emit(added, f"Database built with {added} entries from CIFs.")
+        except Exception as e:
+            self.error.emit(str(e))
+
+class DBPatternEnricherWorker(QThread):
+    progress = pyqtSignal(int, int, str)
+    finished_enrich = pyqtSignal(int, int, str)
+    error = pyqtSignal(str)
+
+    def __init__(self, db_path, wavelength="CuKa", overwrite=False, maxrows=500, remote_timeout=8):
+        super().__init__()
+        self.db_path = db_path
+        self.wavelength = wavelength
+        self.lam = 1.54056
+        self.overwrite = overwrite
+        self.maxrows = int(maxrows) if str(maxrows).strip() else 500
+        self.remotetimeout = max(3, int(remote_timeout))
+        self.compile_timeout = 120
+        self._is_running = True
+        self.download_cache = {}
+
+    def stop(self):
+        self._is_running = False
+
+    def resolve_id_col(self, cur):
+        cur.execute("PRAGMA table_info(id)")
+        cols = [r[1] for r in cur.fetchall()]
+        for c in ("codid", "cod_id", "id", "entryid", "entry_id"):
+            if c in cols:
+                return c, cols
+        return "rowid", cols
+
+    def pick_codid(self, row, cols):
+        lookup = {c.lower(): i for i, c in enumerate(cols)}
+        for key in ("codid", "cod_id", "entryid", "entry_id", "id"):
+            if key in lookup:
+                v = row[lookup[key]]
+                if v is not None and str(v).strip() != "":
+                    return str(v).strip()
+        return str(row[0]).strip() if row else None
+
+    def has_col(self, cols, names):
+        lower = {c.lower(): c for c in cols}
+        for name in names:
+            if name.lower() in lower:
+                return lower[name.lower()]
+        return None
+
+    def needs_pattern(self, row, cols):
+        lookup = {c.lower(): i for i, c in enumerate(cols)}
+        h_idx = lookup.get("has_pattern")
+        flag = 0
+        if h_idx is not None:
+            raw = row[h_idx]
+            try:
+                flag = int(raw)
+            except Exception:
+                flag = 0
+
+        # A row already has a usable pattern if it carries real peak data on disk,
+        # even if has_pattern itself drifted out of sync with reality (e.g. rows
+        # written by an external import script that filled dvalue/peaks_blob but
+        # left the flag at 0). Without this check, such rows would be treated as
+        # never-processed and re-downloaded/recompiled for no reason.
+        d_idx = lookup.get("dvalue")
+        b_idx = lookup.get("peaks_blob")
+        d_ok = bool(d_idx is not None and str(row[d_idx] or "").strip() != "")
+        b_ok = bool(b_idx is not None and row[b_idx])
+        already_has_pattern = d_ok or b_ok
+
+        if not self.overwrite:
+            return flag == 0 and not already_has_pattern
+        if flag in (0, 2):
+            return not already_has_pattern
+        i_idx = lookup.get("intensita")
+        i_ok = False
+        if i_idx is not None:
+            i_ok = str(row[i_idx] or "").strip() != ""
+        return not (d_ok and i_ok)
+
+    def has_local_cif_in_row(self, row, cols):
+        lookup = {c.lower(): i for i, c in enumerate(cols)}
+        for key in ("cif", "cif_txt", "cif_text", "cifdata", "cif_content", "contents"):
+            idx = lookup.get(key)
+            if idx is not None:
+                txt = str(row[idx] or "")
+                if txt and "data_" in txt[:2000]:
+                    return txt
+        return None
+
+    def load_cif_for_entry(self, cur, codid, row, cols):
+        local_txt = self.has_local_cif_in_row(row, cols)
+        if local_txt:
+            return local_txt, "local"
+        if codid in self.download_cache:
+            return self.download_cache[codid], "cache"
+        txt = self.download_cif_from_cod(codid)
+        txt = txt if (txt and "data_" in txt[:2000]) else None
+        self.download_cache[codid] = txt
+        return txt, ("remote" if txt else None)
+
+    def id_where(self, cols):
+        for c in ("codid", "cod_id", "id", "entryid", "entry_id"):
+            if c in cols:
+                return f"{c} = ?"
+        return "rowid = ?"
+
+    def download_cif_from_cod(self, codid):
+        for url in (
+                f"https://www.crystallography.net/cod/{codid}.cif",
+                f"https://www.crystallography.net/cod/{str(codid).strip()}.cif",
+        ):
+            try:
+                r = requests.get(url, timeout=self.remotetimeout)
+                if r.ok and "data_" in r.text[:2000]:
+                    return r.text
+            except Exception:
+                continue
+        return None
+
+    def ensure_columns(self, cur, cols):
+        wanted = {
+            "cif": "TEXT",
+            "dvalue": "TEXT",
+            "intensita": "TEXT",
+            "n": "INTEGER DEFAULT 0",
+            "has_pattern": "INTEGER DEFAULT 0",
+            "peaks_blob": "BLOB",
+        }
+        lower = {c.lower() for c in cols}
+        for name, ctype in wanted.items():
+            if name.lower() not in lower:
+                try:
+                    cur.execute(f"ALTER TABLE id ADD COLUMN {name} {ctype}")
+                    cols.append(name)
+                    lower.add(name.lower())
+                except Exception:
+                    pass
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_has_pattern ON id(has_pattern)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_dvalue_notnull ON id(dvalue) WHERE dvalue IS NOT NULL AND TRIM(dvalue) != ''")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_notnull ON id(id) WHERE peaks_blob IS NOT NULL")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_isnull ON id(id) WHERE peaks_blob IS NULL")
+
+    def store_peaks_as_blob(self, cur, phase_id, d_str, i_str, lam):
+        blob = _peaks_to_blob(d_str, i_str, lam)
+        if blob is not None:
+            cur.execute("UPDATE id SET peaks_blob = ? WHERE rowid = ?", (blob, phase_id))
+
+    def run(self):
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cur = conn.cursor()
+            id_col, cols = self.resolve_id_col(cur)
+            self.ensure_columns(cur, cols)
+            cur.execute("SELECT COUNT(*) FROM id")
+            total_rows = int(cur.fetchone()[0])
+            cur.execute("SELECT * FROM id")
+            all_rows = cur.fetchall()
+            if not all_rows:
+                conn.close()
+                self.error.emit("The selected SQLite has no rows in table id.")
+                return
+            self.progress.emit(0, 1, f"Scanning {total_rows:,} rows for eligible entries...")
+            candidates = []
+            for idx, row in enumerate(all_rows, start=1):
+                if not self._is_running:
+                    break
+                if idx == 1 or idx % 10000 == 0 or idx == total_rows:
+                    self.progress.emit(idx, total_rows, f"Scanning rows {idx:,}/{total_rows:,} for CIF-bearing entries...")
+                codid = self.pick_codid(row, cols)
+                if not codid:
+                    continue
+                if self.needs_pattern(row, cols):
+                    candidates.append((codid, row))
+            if not candidates:
+                conn.close()
+                self.finished_enrich.emit(0, 0, "Pattern enrichment finished.\n\nNothing to do.")
+                return
+            total_candidates = len(candidates)
+            maxrows = total_candidates if self.maxrows <= 0 else min(self.maxrows, total_candidates)
+            selected = candidates[:maxrows]
+            done = 0
+            failed = 0
+            skipped_nocif = 0
+            skipped_compile = 0
+            from_cache = 0
+            from_local = 0
+            from_remote = 0
+            where = self.id_where(cols)
+            jobs = []
+            index_map = []
+            total_selected = len(selected)
+            for idx, (codid, row) in enumerate(selected, start=1):
+                if not self._is_running:
+                    break
+                self.progress.emit(idx, total_selected, f"Preparing CIFs {idx:,}/{total_selected:,}")
+                try:
+                    cif_txt, origin = self.load_cif_for_entry(cur, codid, row, cols)
+                    if origin == "cache":
+                        from_cache += 1
+                    elif origin == "local":
+                        from_local += 1
+                    elif origin == "remote" and cif_txt:
+                        from_remote += 1
+                    if not cif_txt:
+                        skipped_nocif += 1
+                        failed += 1
+                        cur.execute(f"UPDATE id SET has_pattern = 2 WHERE {where}", (codid,))
+                        continue
+                    jobs.append((cif_txt, self.wavelength))
+                    index_map.append(codid)
+                except Exception:
+                    skipped_nocif += 1
+                    failed += 1
+                    cur.execute(f"UPDATE id SET has_pattern = 2 WHERE {where}", (codid,))
+                    continue
+            conn.commit()
+            n_workers = max(1, min(cpu_count(), 16))
+            results = []
+            if jobs and self._is_running:
+                total_jobs = len(jobs)
+                self.progress.emit(0, total_jobs, f"Compiling XRPD patterns 0/{total_jobs} (using {n_workers} workers)...")
+                # Submitted and consumed in bounded batches, with a per-CIF timeout,
+                # instead of one big pool.imap_unordered() over all jobs. Two
+                # independent problems with the original approach:
+                # 1. imap_unordered() yields results in COMPLETION order, but the
+                #    code paired the j-th yielded result with jobs[j-1]/index_map[j-1]
+                #    (submission order) -- whenever jobs finished out of order (the
+                #    normal case), a compiled pattern could get written to the WRONG
+                #    COD entry's row.
+                # 2. No timeout: pymatgen's symmetry analysis (spglib) can hang or
+                #    run for a very long time on a pathological structure, and
+                #    pool.imap_unordered()'s iterator blocks forever waiting for
+                #    that one result, stalling the whole enrichment run with zero
+                #    progress and no error.
+                # Batching bounds how many in-flight results get discarded when a
+                # stuck job forces the pool to be recreated (Pool has no way to
+                # cancel a single in-flight task).
+                batch_size = max(n_workers * 4, 20)
+                pool = Pool(processes=n_workers)
+                done = 0
+                try:
+                    for batch_start in range(0, total_jobs, batch_size):
+                        if not self._is_running:
+                            break
+                        batch_indices = list(range(batch_start, min(batch_start + batch_size, total_jobs)))
+                        async_results = {idx: pool.apply_async(_compile_pattern_job, (jobs[idx],)) for idx in batch_indices}
+                        stuck = False
+                        for idx in batch_indices:
+                            if not self._is_running or stuck:
+                                break
+                            tag = str(index_map[idx])[:24]
+                            try:
+                                res = async_results[idx].get(timeout=self.compile_timeout)
+                                results.append((idx, res))
+                            except multiprocessing.TimeoutError:
+                                print(f"DEBUG: Pattern compilation for {tag} exceeded {self.compile_timeout}s, discarding this batch's worker pool.")
+                                stuck = True
+                            except Exception as exc:
+                                print(f"DEBUG: Pattern compilation for {tag} raised {exc!r}.")
+                            done += 1
+                            self.progress.emit(done, total_jobs, f"Compiling {done}/{total_jobs}: {tag}")
+                        if stuck:
+                            pool.terminate()
+                            pool.join()
+                            pool = Pool(processes=n_workers)
+                finally:
+                    pool.terminate()
+                    pool.join()
+            for idx, res in results:
+                codid = index_map[idx]
+                ok, d_str, i_str, npts, formula = res
+                if not ok or not d_str or not i_str or npts == 0:
+                    skipped_compile += 1
+                    failed += 1
+                    cur.execute(f"UPDATE id SET has_pattern = 2 WHERE {where}", (codid,))
+                    continue
+                cur.execute(f"UPDATE id SET dvalue = ?, intensita = ?, n = ?, has_pattern = 1 WHERE {where}", (d_str, i_str, npts, codid))
+                cur.execute(f"SELECT rowid FROM id WHERE {where}", (codid,))
+                rowid_row = cur.fetchone()
+                if rowid_row:
+                    phase_rowid = rowid_row[0]
+                    self.store_peaks_as_blob(cur, phase_rowid, d_str, i_str, self.lam)
+                chem_col = self.has_col(cols, ("chemical_formula", "formula", "chem_formula", "sum_formula", "formula_sum"))
+                if formula and chem_col:
+                    try:
+                        cur.execute(f"UPDATE id SET {chem_col} = COALESCE(NULLIF(TRIM({chem_col}), ''), ?) WHERE {where}", (formula, codid))
+                    except Exception:
+                        pass
+                done += 1
+            conn.commit()
+            remaining = 0
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT * FROM id")
+                for row in cur:
+                    if self.needs_pattern(row, cols):
+                        remaining += 1
+            except Exception:
+                remaining = max(total_candidates - maxrows, 0)
+            conn.close()
+            processed = len(selected)
+            message = (f"Pattern enrichment finished.\n\nProcessed this run: {processed} of {total_candidates} eligible entries.\n"
+                       f"Updated with XRPD patterns: {done}.\nSkipped / failed: {failed}.\n- Without available CIF: {skipped_nocif}.\n"
+                       f"- CIF found but pattern compilation failed: {skipped_compile}.\n\nCIF source summary: local={from_local}, remote={from_remote}, cache hits={from_cache}.\n"
+                       f"Remaining eligible entries for future runs: {remaining}.\nBatch limit used in this run: {maxrows}.")
+            self.finished_enrich.emit(done, failed, message)
+        except Exception as e:
+            self.error.emit(str(e))
+
+class RadiationDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Confirm Radiation")
+        self.setModal(True)
+        self.setMinimumWidth(300)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Confirm the radiation source:"))
+        form = QFormLayout()
+        self.combo_rad = QComboBox()
+        self.combo_rad.addItems(["Cu Kα1 (1.54056 Å)", "Mo Kα1 (0.70930 Å)", "Co Kα1 (1.78896 Å)", "Ag Kα1 (0.55941 Å)", "User Defined"])
+        self.spin_lambda = QDoubleSpinBox()
+        self.spin_lambda.setDecimals(5)
+        self.spin_lambda.setRange(0.01, 10.0)
+        self.spin_lambda.setValue(1.54056)
+        self.spin_lambda.setEnabled(False)
+        self.combo_rad.currentIndexChanged.connect(self.on_rad_changed)
+        form.addRow("Radiation:", self.combo_rad)
+        form.addRow("λ (Å):", self.spin_lambda)
+        lay.addLayout(form)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def on_rad_changed(self):
+        txt = self.combo_rad.currentText()
+        self.spin_lambda.setEnabled("User Defined" in txt)
+        if "User Defined" not in txt:
+            self.spin_lambda.setValue(float(txt.split("(")[1].split(" ")[0]))
+
+    def get_values(self):
+        return self.combo_rad.currentIndex(), self.spin_lambda.value()
+
+
+class CODIncrementalUpdaterWorker(QThread):
+    progress = pyqtSignal(int, int, str)
+    finished_update = pyqtSignal(int, int, str)
+    error = pyqtSignal(str)
+    reload_request = pyqtSignal()  # New signal to update UI
+
+    def __init__(self, db_path, since_date=None, limit=0, wavelength="CuKa", batch_size=1000, workers=8):
+        super().__init__()
+        self.db_path = db_path
+        self.since_date = since_date
+        self.limit = limit
+        self.wavelength = wavelength if wavelength else "CuKa"
+        self.batch_size = batch_size
+        self.workers = workers
+        self.lam = 1.54056
+        self.download_timeout = 15
+        self.compile_timeout = 120
+        self.max_retry_attempts = 5
+        self._is_running = True
+        self.download_cache = {}
+        self.debug_dir = os.path.join(os.path.dirname(db_path), "debug_cifs")
+        os.makedirs(self.debug_dir, exist_ok=True)
+
+        # Statistics
+        self.stats = {
+            'processed': 0,
+            'added': 0,
+            'failed': 0,
+            'skipped': 0
+        }
+
+        # Checkpoint tracking (loaded from database during run)
+        self.last_processed_id = 0
+        self.last_sync_date = None
+
+    def stop(self):
+        self._is_running = False
+
+    def _fetch_one_url(self, url, since_id, headers, result):
+        """Downloads and parses the COD master ID list from a single mirror.
+        Meant to run in its own daemon thread (see _fetch_all_cod_ids): writes
+        into `result` instead of returning, since the caller may give up
+        waiting on this thread before it finishes -- in which case whatever
+        this eventually writes is simply never read."""
+        ids = []
+        lines_read = 0
+        last_emit_t = time.monotonic()
+        try:
+            # timeout=(connect, read): a short, explicit connect timeout
+            # bounds DNS resolution + TCP/TLS handshake separately from the
+            # per-chunk read timeout, so a mirror that's unreachable (not
+            # just slow to stream) fails in ~10s rather than sitting on
+            # whatever the platform's DNS/connect stack does with a single
+            # combined timeout value.
+            r = requests.get(url, timeout=(10, 45), headers=headers, stream=True)
+            print(f"DEBUG: {url} responded with status {r.status_code}, content-length={r.headers.get('Content-Length')}")
+            if r.status_code == 200:
+                for line in r.iter_lines(decode_unicode=True):
+                    if not self._is_running:
+                        r.close()
+                        return
+                    if line:
+                        line_str = line.strip()
+                        if line_str.isdigit():
+                            cid = int(line_str)
+                            lines_read += 1
+                            # Only add IDs greater than the last processed ID
+                            if cid > since_id and cid > 0:
+                                ids.append(cid)
+                    now_t = time.monotonic()
+                    if now_t - last_emit_t > 2:
+                        self.progress.emit(0, 1, f"Fetching new IDs after {since_id}... ({lines_read:,} scanned, {len(ids):,} new so far)")
+                        last_emit_t = now_t
+                r.close()
+                result['ids'] = ids
+        except Exception as e:
+            result['error'] = str(e)
+
+    def _fetch_all_cod_ids(self, since_id=0):
+        """
+        Fetches COD IDs greater than the last processed ID (incremental update).
+        Only returns IDs that are newer than the checkpoint.
+        """
+        # The COD search endpoint now requires an explicit `text` search term
+        # (an empty/absent one returns HTTP 200 with a zero-byte body instead
+        # of "everything", unlike when this was first written) -- `text=%25`
+        # is a URL-encoded SQL LIKE wildcard ("%") that matches every entry.
+        # Confirmed directly against both mirrors: this returns the full
+        # ~500k-line ID list (~4.2 MB), while the old bare `result?format=lst`
+        # URL now comes back empty and `COD-ids.lst` 404s -- silently starving
+        # every incremental update of new IDs (it would just report "100%
+        # synchronized" with nothing actually fetched).
+        urls = [
+            "https://www.crystallography.net/cod/result.php?text=%25&format=lst",
+            "https://qiserver.ugr.es/cod/result.php?text=%25&format=lst",
+        ]
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        }
+
+        # The master ID list has grown to several hundred thousand lines; on a
+        # slow connection or an overloaded mirror, downloading it can genuinely
+        # take minutes. requests' `timeout` only bounds each individual socket
+        # read, not the whole transfer, so a server trickling data just fast
+        # enough to keep resetting that timer could otherwise stall here for a
+        # long time with zero feedback. Confirmed by direct testing that
+        # forcing response.close() from another thread does NOT reliably
+        # unblock an in-progress blocking socket read on this stack -- the
+        # read only actually returns once its own timeout fires naturally.
+        # So instead of trying to interrupt it, each mirror attempt runs in
+        # its own daemon thread and the caller just stops WAITING on it once
+        # per_url_deadline_s elapses, moving on to the next mirror. An
+        # abandoned thread is harmless: it keeps running in the background
+        # and eventually exits on its own (its socket timeout or the request
+        # finishing), and its result is simply never looked at.
+        per_url_deadline_s = 180
+
+        for i, url in enumerate(urls, start=1):
+            if not self._is_running:
+                return []
+
+            host = url.split('/')[2] if '//' in url else url
+            self.progress.emit(0, 1, f"Fetching new IDs after {since_id}... (connecting to mirror {i}/{len(urls)}: {host})")
+            print(f"DEBUG: Fetching live COD master list from: {url}")
+
+            result = {'ids': None, 'error': None}
+            th = threading.Thread(target=self._fetch_one_url, args=(url, since_id, headers, result), daemon=True)
+            th.start()
+
+            deadline = time.monotonic() + per_url_deadline_s
+            while th.is_alive() and time.monotonic() < deadline and self._is_running:
+                th.join(timeout=1)
+
+            if not self._is_running:
+                return []
+
+            if th.is_alive():
+                print(f"DEBUG: {url} produced no result within {per_url_deadline_s}s, abandoning it and trying the next mirror.")
+                continue
+
+            if result['error']:
+                print(f"Error fetching IDs from {url}: {result['error']}")
+                continue
+
+            ids = result['ids']
+            if ids is not None and len(ids) > 1000:
+                # Sort IDs ascending for proper incremental processing
+                ids.sort()
+                # Save to local file for caching
+                local_file = os.path.join(os.path.dirname(self.db_path), "cod_ids.txt")
+                try:
+                    with open(local_file, 'w') as f:
+                        for cid in ids:
+                            f.write(f"{cid}\n")
+                except Exception:
+                    pass
+                return ids
+
+        # Fallback: try to load from local cache
+        local_file = os.path.join(os.path.dirname(self.db_path), "cod_ids.txt")
+        if os.path.exists(local_file):
+            try:
+                with open(local_file, 'r') as f:
+                    ids = [int(line.strip()) for line in f if line.strip().isdigit() and int(line.strip()) > since_id]
+                if ids:
+                    ids.sort()
+                    return ids
+            except Exception:
+                pass
+        return []
+
+    def _download_cif(self, cod_id):
+        """Downloads a single CIF file's raw text. Pure network I/O, safe to run in a
+        thread pool. Tries both known COD mirrors, retrying once per mirror (with a
+        short backoff) on a transient network error -- but not on a definitive HTTP
+        response, where retrying the same mirror is pointless. crystallography.net
+        has been observed to actively refuse connections and drop TLS mid-handshake
+        under sustained request volume (confirmed directly: a 43% failure rate on
+        a batch of retries even with fully sequential, zero-concurrency requests),
+        so a second mirror gives a real chance of success instead of just hammering
+        the same overloaded server harder."""
+        urls = [
+            f"https://www.crystallography.net/cod/{cod_id}.cif",
+            f"https://qiserver.ugr.es/cod/{cod_id}.cif",
+        ]
+        for url in urls:
+            for attempt in range(2):
+                try:
+                    r = requests.get(url, timeout=self.download_timeout)
+                    if r.status_code == 200 and "data_" in r.text[:2000]:
+                        return cod_id, r.text
+                    break
+                except Exception:
+                    if attempt == 0:
+                        time.sleep(0.5)
+                        continue
+                    break
+        return cod_id, None
+
+    def _extract_mineral_name(self, cif_txt):
+        mm = re.search(r'_chemical_name_mineral\s+[\'\"]?([^\n\r]+)', cif_txt)
+        if mm:
+            return mm.group(1).strip().strip("'\"")[:120]
+        return "COD"
+
+    def _store_new_entry(self, conn, cod_id, d_str, i_str, formula, mineral):
+        """Stores peak data and binary BLOB into the SQLite database with has_pattern=1."""
+        cur = conn.cursor()
+        cur.execute("SELECT 1 FROM id WHERE id = ?", (cod_id,))
+        if cur.fetchone():
+            return False
+
+        # Insert with has_pattern = 1 (this entry has XRPD pattern)
+        cur.execute("""
+                    INSERT INTO id (id, chemical_formula, mineralname, dvalue, intensita, n, has_pattern)
+                    VALUES (?, ?, ?, ?, ?, 0, 1)
+                    """, (cod_id, formula, mineral, d_str, i_str))
+
+        new_rowid = cur.lastrowid
+        d_vals = np.fromstring(d_str, sep=',', dtype=np.float32)
+        i_vals = np.fromstring(i_str, sep=',', dtype=np.float32)
+
+        if len(d_vals) > 0:
+            mask = i_vals > 0
+            d_vals = d_vals[mask]
+            i_vals = i_vals[mask]
+            if len(d_vals) > 0:
+                with np.errstate(invalid='ignore', divide='ignore'):
+                    th2_vals = np.degrees(2.0 * np.arcsin(np.clip(self.lam / (2.0 * d_vals), -1, 1))).astype(np.float32)
+                interleaved = np.empty((len(d_vals), 3), dtype=np.float32)
+                interleaved[:, 0] = d_vals
+                interleaved[:, 1] = i_vals
+                interleaved[:, 2] = th2_vals
+                blob = interleaved.tobytes()
+                cur.execute("UPDATE id SET peaks_blob = ? WHERE rowid = ?", (blob, new_rowid))
+        return True
+
+    def _record_failed(self, conn, cod_id, reason="unknown"):
+        """Tracks a failed download/compile attempt in sync_failed so it can be
+        retried in a future run instead of being lost once the checkpoint moves
+        past it (retrying always beats a full reset_checkpoint on a 500k-entry DB)."""
+        try:
+            now = dt.now().strftime('%Y-%m-%d %H:%M:%S')
+            conn.cursor().execute(
+                "INSERT INTO sync_failed (id, attempts, last_attempt, reason) VALUES (?, 1, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET attempts = attempts + 1, last_attempt = excluded.last_attempt, reason = excluded.reason",
+                (cod_id, now, reason)
+            )
+        except Exception:
+            pass
+
+    def _clear_failed(self, conn, cod_id):
+        try:
+            conn.cursor().execute("DELETE FROM sync_failed WHERE id = ?", (cod_id,))
+        except Exception:
+            pass
+
+    def _load_retryable_failed_ids(self, conn, max_attempts=5):
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT id FROM sync_failed WHERE attempts < ?", (max_attempts,))
+            return [row[0] for row in cur.fetchall()]
+        except Exception:
+            return []
+
+    def _repair_missing_blobs(self, conn):
+        """Fixes entries that have peak values but missing binary BLOBs from aborted updates.
+
+        Dropped the `OR length(peaks_blob) = 0` branch that used to be here:
+        it made the whole condition impossible to satisfy with a single
+        index, forcing a full table scan (confirmed by measurement: ~11s on
+        an ~880k-row database, on every single run, most of it spent finding
+        zero rows) that was the dominant cause of the app looking frozen for
+        several seconds right after starting an Incremental Update. A
+        zero-length (as opposed to NULL) peaks_blob would require an aborted
+        write to have stored an empty bytes literal instead of leaving the
+        column NULL, which no write path in this codebase does -- empirically
+        confirmed to be 0 rows on the production database.
+        """
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT rowid, dvalue, intensita FROM id WHERE peaks_blob IS NULL AND dvalue IS NOT NULL AND length(dvalue) > 0")
+        rows = cur.fetchall()
+        if not rows:
+            return 0
+
+        repaired_count = 0
+        print(f"DEBUG: Repairing {len(rows)} incomplete entries without diffraction blob...")
+        for rowid, d_str, i_str in rows:
+            try:
+                d_vals = np.fromstring(d_str, sep=',', dtype=np.float32)
+                i_vals = np.fromstring(i_str, sep=',', dtype=np.float32)
+                if len(d_vals) > 0:
+                    mask = i_vals > 0
+                    d_vals = d_vals[mask]
+                    i_vals = i_vals[mask]
+                    if len(d_vals) > 0:
+                        with np.errstate(invalid='ignore', divide='ignore'):
+                            th2_vals = np.degrees(2.0 * np.arcsin(np.clip(self.lam / (2.0 * d_vals), -1, 1))).astype(
+                                np.float32)
+                        interleaved = np.empty((len(d_vals), 3), dtype=np.float32)
+                        interleaved[:, 0] = d_vals
+                        interleaved[:, 1] = i_vals
+                        interleaved[:, 2] = th2_vals
+                        blob = interleaved.tobytes()
+                        cur.execute("UPDATE id SET peaks_blob = ? WHERE rowid = ?", (blob, rowid))
+                        repaired_count += 1
+            except Exception as e:
+                print(f"Error repairing row {rowid}: {e}")
+        conn.commit()
+        return repaired_count
+
+    def reset_checkpoint(self):
+        """Reset the checkpoint to force a full re-sync from the beginning."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cur = conn.cursor()
+            cur.execute("DELETE FROM sync_checkpoint WHERE key = 'last_processed_id'")
+            cur.execute("DELETE FROM sync_checkpoint WHERE key = 'last_sync_date'")
+            conn.commit()
+            conn.close()
+            print("DEBUG: Checkpoint reset successfully.")
+            return True
+        except Exception as e:
+            print(f"DEBUG: Failed to reset checkpoint: {e}")
+            return False
+
+    def run(self):
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=15.0)
+            cur = conn.cursor()
+
+            try:
+                cur.execute("PRAGMA journal_mode = WAL")
+                cur.execute("PRAGMA busy_timeout = 5000")
+            except Exception:
+                pass
+
+            # Ensure has_pattern column exists
+            cur.execute("PRAGMA table_info(id)")
+            columns = [row[1] for row in cur.fetchall()]
+            if 'has_pattern' not in columns:
+                try:
+                    cur.execute("ALTER TABLE id ADD COLUMN has_pattern INTEGER DEFAULT 0")
+                    conn.commit()
+                    print("DEBUG: Added has_pattern column to id table")
+                except Exception as e:
+                    print(f"DEBUG: Could not add has_pattern column: {e}")
+
+            # Create table if not exists (with has_pattern)
+            cur.execute("""
+                        CREATE TABLE IF NOT EXISTS id
+                        (
+                            id
+                            INTEGER
+                            PRIMARY
+                            KEY,
+                            chemical_formula
+                            TEXT,
+                            mineralname
+                            TEXT,
+                            dvalue
+                            TEXT,
+                            intensita
+                            TEXT,
+                            n
+                            INTEGER,
+                            peaks_blob
+                            BLOB,
+                            has_pattern
+                            INTEGER
+                            DEFAULT
+                            0
+                        )
+                        """)
+            conn.commit()
+
+            # ============================================================
+            # CHECKPOINT SYSTEM - tracks last processed ID for incremental updates
+            # ============================================================
+            # Create checkpoint table if it doesn't exist
+            cur.execute("""
+                        CREATE TABLE IF NOT EXISTS sync_checkpoint
+                        (
+                            key
+                            TEXT
+                            PRIMARY
+                            KEY,
+                            value
+                            TEXT
+                        )
+                        """)
+            conn.commit()
+
+            # Entries that failed to download or compile are tracked here so they can
+            # be retried in a later run instead of being silently lost once the
+            # checkpoint advances past them.
+            cur.execute("""
+                        CREATE TABLE IF NOT EXISTS sync_failed
+                        (
+                            id INTEGER PRIMARY KEY,
+                            attempts INTEGER DEFAULT 1,
+                            last_attempt TEXT,
+                            reason TEXT
+                        )
+                        """)
+            # Both directions of the peaks_blob null-check are indexed:
+            # IS NOT NULL is used by the (rare, one-time-per-run) accurate
+            # stats query, and IS NULL is used by _repair_missing_blobs
+            # below. Without these, each of those was a full scan over the
+            # whole `id` table (confirmed by direct measurement: ~10s on an
+            # ~880k-row database) on every single run, which was the actual
+            # cause of the multi-second freeze right after starting an
+            # Incremental Update -- long before any network activity even
+            # begins. A fresh database (no prior Build/Enrich run) never had
+            # either index created anywhere, so they're ensured here too.
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_notnull ON id(id) WHERE peaks_blob IS NOT NULL")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_isnull ON id(id) WHERE peaks_blob IS NULL")
+            conn.commit()
+
+            # Retrieve last processed ID from checkpoint
+            cur.execute("SELECT value FROM sync_checkpoint WHERE key = 'last_processed_id'")
+            row = cur.fetchone()
+            last_processed_id = int(row[0]) if row else 0
+
+            # Retrieve last sync date from checkpoint
+            cur.execute("SELECT value FROM sync_checkpoint WHERE key = 'last_sync_date'")
+            row = cur.fetchone()
+            last_sync_date = row[0] if row else None
+
+            print(f"DEBUG: Last processed ID: {last_processed_id}")
+            print(f"DEBUG: Last sync date: {last_sync_date}")
+
+            # 1. Repair incomplete entries from previous aborts
+            self.progress.emit(0, 1, "Repairing diffraction vectors for incomplete entries...")
+            repaired = self._repair_missing_blobs(conn)
+            if repaired > 0:
+                print(f"DEBUG: Successfully repaired {repaired} incomplete entries.")
+                self.reload_request.emit()
+
+            # 2. Load all local IDs. `id` is declared INTEGER PRIMARY KEY, so
+            # sqlite3 already hands back native Python ints here -- the
+            # previous str(row[0]).isdigit() + int(i) round-trip re-converted
+            # every one of up to ~900k rows through string parsing twice for
+            # no reason, holding the GIL continuously for a few seconds (long
+            # enough to starve the GUI thread's event loop and trigger
+            # macOS's "not responding" spinner right at the start of a run,
+            # before any network activity even begins). isinstance() is a
+            # cheap defensive check against the rare legacy/malformed row
+            # without paying that conversion cost on the common case.
+            cur.execute("SELECT id FROM id WHERE id IS NOT NULL")
+            existing_ids = {row[0] for row in cur.fetchall() if isinstance(row[0], int) and row[0] > 0}
+
+            print(f"DEBUG: Local database contains {len(existing_ids):,} registered entries.")
+
+            # 2b. Load previously failed entries that are still eligible for a retry.
+            retryable_failed_ids = self._load_retryable_failed_ids(conn, self.max_retry_attempts)
+            if retryable_failed_ids:
+                print(f"DEBUG: {len(retryable_failed_ids):,} previously failed entries are eligible for retry.")
+
+            # 3. Fetch only NEW IDs from live master list (greater than last_processed_id)
+            self.progress.emit(0, 1, f"Fetching new IDs after {last_processed_id}...")
+            all_cloud_ids = self._fetch_all_cod_ids(since_id=last_processed_id)
+
+            # 4. Filter out IDs that already exist locally (safety check) and merge in
+            # the retry candidates. Retry candidates are always <= last_processed_id
+            # (they were attempted in a previous run, before the checkpoint advanced
+            # past them), so merging them here never affects checkpoint semantics.
+            # IMPORTANT: sort ASCENDING. The checkpoint stores the highest ID that has
+            # been *attempted*; that is only a valid "everything below this is done"
+            # marker if IDs are processed in ascending order. Sorting descending (as
+            # this used to do) combined with a per-run `limit` made the checkpoint jump
+            # straight to the newest COD id after the very first limited run, causing
+            # every later run to report "100% synchronized" while the entire older
+            # backlog was never downloaded.
+            new_ids = [cid for cid in all_cloud_ids if cid not in existing_ids]
+            retry_ids = [cid for cid in retryable_failed_ids if cid not in existing_ids]
+            new_ids = sorted(set(new_ids) | set(retry_ids))
+
+            total_pending = len(new_ids)
+            print(f"DEBUG: Total new/retry entries pending for download: {total_pending:,}")
+
+            if not new_ids:
+                conn.close()
+                self.reload_request.emit()
+                self.finished_update.emit(0, 0,
+                                          f"Database is 100% synchronized with COD Cloud! Total: {len(existing_ids):,} entries.")
+                return
+
+            if self.limit > 0:
+                new_ids = new_ids[:self.limit]
+
+            total = len(new_ids)
+            added = 0
+            failed = 0
+            processed_count = 0
+            max_id_processed = last_processed_id
+
+            # 5. Two-stage pipeline per batch: download CIFs concurrently over threads
+            # (I/O-bound), then compile XRPD patterns concurrently over a process pool
+            # (CPU-bound: pymatgen/XRDCalculator work holds the GIL, so running it
+            # inside a ThreadPoolExecutor does not actually parallelize it across
+            # cores).
+            #
+            # Download concurrency is deliberately capped separately from
+            # compile concurrency: `self.workers` (now allowed up to
+            # cpu_count(), e.g. 14 on a modern machine) is the right scale for
+            # the CPU-bound compile pool, but crystallography.net is a modest
+            # academic server, not something that scales with the local
+            # machine's core count. Confirmed directly: a retry run that fired
+            # ~7,000 downloads with max_workers=self.workers (14) failed
+            # almost all of them as "download_failed", yet manually curling
+            # the exact same URLs one at a time immediately afterward
+            # succeeded every time -- the burst of concurrent requests was
+            # overwhelming/throttling the server, not a problem with the
+            # entries or the server being down.
+            download_workers = min(self.workers, 6)
+            batch_chunk_size = 20
+            pool_size = max(1, min(cpu_count(), self.workers))
+            pattern_pool = Pool(processes=pool_size)
+            try:
+                for chunk_start in range(0, total, batch_chunk_size):
+                    if not self._is_running:
+                        conn.commit()
+                        conn.close()
+                        self.reload_request.emit()
+                        self.error.emit("Update paused by user.")
+                        return
+
+                    chunk = new_ids[chunk_start:chunk_start + batch_chunk_size]
+
+                    # Stage 1: download raw CIF text concurrently (I/O-bound).
+                    cif_by_id = {}
+                    downloaded_in_chunk = 0
+                    with ThreadPoolExecutor(max_workers=download_workers) as executor:
+                        future_to_id = {executor.submit(self._download_cif, cid): cid for cid in chunk}
+                        for future in as_completed(future_to_id):
+                            cod_id, cif_txt = future.result()
+                            cif_by_id[cod_id] = cif_txt
+                            downloaded_in_chunk += 1
+                            # Emitted per CIF (not just once per 20-item chunk)
+                            # so the UI visibly keeps moving even when a batch
+                            # takes a while overall -- previously the status
+                            # text and progress bar were frozen for the whole
+                            # download+compile duration of each chunk, which
+                            # was indistinguishable from an actual hang when a
+                            # chunk happened to take several minutes.
+                            self.progress.emit(
+                                processed_count + downloaded_in_chunk, total,
+                                f"Downloading CIFs: {processed_count + downloaded_in_chunk}/{total} "
+                                f"(batch {downloaded_in_chunk}/{len(chunk)})"
+                            )
+                            if not self._is_running:
+                                # Cancel whatever hasn't started yet so the `with`
+                                # block's implicit shutdown(wait=True) doesn't sit
+                                # through every remaining per-request timeout.
+                                # Already-in-flight requests still finish on their
+                                # own (bounded by their own request timeout).
+                                for f in future_to_id:
+                                    f.cancel()
+                                break
+
+                    if not self._is_running:
+                        conn.commit()
+                        conn.close()
+                        self.reload_request.emit()
+                        self.error.emit("Update paused by user.")
+                        return
+
+                    # Stage 2: compile XRPD patterns concurrently across processes,
+                    # with a per-CIF timeout. pymatgen's symmetry analysis (spglib)
+                    # can occasionally hang or run for a very long time on a
+                    # pathological structure; pool.map() has no timeout, so a single
+                    # bad CIF used to stall the entire sync indefinitely (observed:
+                    # 12+ hours with zero progress, stable internet connection). A
+                    # timed-out entry is simply left out of compiled_by_id, which the
+                    # loop below already treats as a compile failure -> queued for
+                    # retry in sync_failed. Since multiprocessing.Pool cannot cancel
+                    # a single in-flight task, the whole pool is discarded and
+                    # recreated whenever a timeout happens, so the worker stuck on
+                    # the bad CIF doesn't sit unusable for the rest of the run.
+                    ids_to_compile = [cid for cid in chunk if cif_by_id.get(cid)]
+                    compiled_by_id = {}
+                    if ids_to_compile:
+                        async_results = {
+                            cid: pattern_pool.apply_async(_compile_pattern_job, ((cif_by_id[cid], self.wavelength),))
+                            for cid in ids_to_compile
+                        }
+                        stuck = False
+                        interrupted = False
+                        compiled_in_chunk = 0
+
+                        # Poll every still-pending result round-robin instead of
+                        # blocking on them in submission order. Blocking
+                        # sequentially meant that if the FIRST CIF in a chunk
+                        # happened to be a slow/pathological structure, the UI
+                        # sat showing "1/20" for up to compile_timeout seconds
+                        # even though CIFs #2-20 (running concurrently in the
+                        # other pool workers) had often already finished --
+                        # observed directly: progress frozen at "1/20 ... | COD
+                        # 4119196" for minutes while other workers were clearly
+                        # still busy. Each CID gets its own compile_timeout
+                        # measured from when it was submitted, so a single bad
+                        # structure is dropped on its own schedule without
+                        # holding up ones that already completed.
+                        pending = dict(async_results)
+                        cid_deadline = {cid: time.monotonic() + self.compile_timeout for cid in pending}
+                        while pending:
+                            if not self._is_running:
+                                interrupted = True
+                                break
+                            now = time.monotonic()
+                            made_progress = False
+                            for cid in list(pending.keys()):
+                                ares = pending[cid]
+                                if ares.ready():
+                                    try:
+                                        compiled_by_id[cid] = ares.get(timeout=0)
+                                    except Exception as exc:
+                                        print(f"DEBUG: Pattern compilation for COD {cid} raised {exc!r}.")
+                                    del pending[cid]
+                                elif now > cid_deadline[cid]:
+                                    stuck = True
+                                    print(f"DEBUG: Pattern compilation for COD {cid} exceeded {self.compile_timeout}s, dropping it and recreating the worker pool.")
+                                    del pending[cid]
+                                else:
+                                    continue
+                                made_progress = True
+                                compiled_in_chunk += 1
+                                # Same reasoning as the per-CIF download progress
+                                # above: without this, a chunk with a couple of
+                                # slow structures (pymatgen symmetry analysis can
+                                # legitimately take tens of seconds on a complex
+                                # cell) left the UI showing no movement at all for
+                                # the entire chunk, indistinguishable from a hang.
+                                self.progress.emit(
+                                    processed_count + compiled_in_chunk, total,
+                                    f"Compiling XRPD patterns: {compiled_in_chunk}/{len(ids_to_compile)} in batch "
+                                    f"({processed_count}/{total} total, +{added} added) | COD {cid}"
+                                )
+                            if pending and not made_progress:
+                                time.sleep(0.5)
+                        if stuck:
+                            pattern_pool.terminate()
+                            pattern_pool.join()
+                            pattern_pool = Pool(processes=pool_size)
+                        if interrupted:
+                            # pattern_pool cleanup is handled by the enclosing
+                            # try/finally below.
+                            conn.commit()
+                            conn.close()
+                            self.reload_request.emit()
+                            self.error.emit("Update paused by user.")
+                            return
+
+                    for cod_id in chunk:
+                        cif_txt = cif_by_id.get(cod_id)
+                        result = compiled_by_id.get(cod_id)
+
+                        if not cif_txt:
+                            failed += 1
+                            self._record_failed(conn, cod_id, "download_failed")
+                        elif not result or not result[0] or not result[1] or not result[2] or result[3] < 3:
+                            failed += 1
+                            self._record_failed(conn, cod_id, "pattern_compile_failed")
+                        else:
+                            _, d_str, i_str, npts, formula = result
+                            mineral = self._extract_mineral_name(cif_txt)
+                            if not formula or formula == "Unknown":
+                                mf = re.search(r'_chemical_formula_sum\s+[\'\"]?([^\n\r]+)', cif_txt)
+                                formula = mf.group(1).strip().strip("'\"")[:120] if mf else "Unknown"
+                            if self._store_new_entry(conn, cod_id, d_str, i_str, formula, mineral):
+                                added += 1
+                            self._clear_failed(conn, cod_id)
+
+                        # Advance the checkpoint on every attempted ID, success or
+                        # failure, so a single unreachable/broken entry can never
+                        # permanently stall the sync. Retry candidates are always
+                        # <= last_processed_id, so this never rewinds the checkpoint.
+                        if cod_id > max_id_processed:
+                            max_id_processed = cod_id
+
+                        processed_count += 1
+                        # processed_count already counts 1, 2, 3, ... total across
+                        # the whole run (it is never reset per chunk) -- adding
+                        # chunk_start here double-counted the offset, making the
+                        # displayed progress inflate to roughly 2x the real count
+                        # as the run went on (observed: "6540/5000" while only
+                        # 3073 entries had actually been added).
+                        current_idx = processed_count
+                        self.progress.emit(current_idx, total,
+                                           f"COD {cod_id} ({current_idx}/{total} Processed | +{added} Added)")
+
+                    conn.commit()
+                    # update_db_labels (behind reload_request) runs a COUNT(*)
+                    # over the whole `id` table (even after indexing, several
+                    # seconds on an 800k+ row database because of the legacy
+                    # dvalue/TRIM() fallback check). Emitting this once per
+                    # 20-item chunk meant up to 5,000 multi-second GUI-thread
+                    # stalls over a single 100k-entry run -- almost certainly
+                    # the dominant cause of both "takes days" and "unresponsive
+                    # for a while", far more than the actual download/compile
+                    # work. The progress bar and status text (updated per item,
+                    # not per chunk) already give live feedback during the run,
+                    # so this "Loaded DBs" label simply isn't refreshed live
+                    # anymore -- it still updates normally when the run finishes,
+                    # errors, or is aborted (see on_incremental_finished /
+                    # on_incremental_error).
+
+                    # ============================================================
+                    # UPDATE CHECKPOINT after each batch
+                    # ============================================================
+                    if max_id_processed > last_processed_id:
+                        cur.execute(
+                            "INSERT OR REPLACE INTO sync_checkpoint (key, value) VALUES (?, ?)",
+                            ('last_processed_id', str(max_id_processed))
+                        )
+                        cur.execute(
+                            "INSERT OR REPLACE INTO sync_checkpoint (key, value) VALUES (?, ?)",
+                            ('last_sync_date', dt.now().strftime('%Y-%m-%d %H:%M:%S'))
+                        )
+                        conn.commit()
+                        print(f"DEBUG: Checkpoint updated to ID {max_id_processed}")
+            finally:
+                pattern_pool.terminate()
+                pattern_pool.join()
+
+            # ============================================================
+            # FINAL CHECKPOINT UPDATE
+            # ============================================================
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT OR REPLACE INTO sync_checkpoint (key, value) VALUES (?, ?)",
+                ('last_processed_id', str(max_id_processed))
+            )
+            cur.execute(
+                "INSERT OR REPLACE INTO sync_checkpoint (key, value) VALUES (?, ?)",
+                ('last_sync_date', dt.now().strftime('%Y-%m-%d %H:%M:%S'))
+            )
+            conn.commit()
+            conn.close()
+
+            self.reload_request.emit()
+
+            msg = f"Synchronization Completed!\n\nSuccessfully added {added:,} new structures."
+            self.finished_update.emit(added, failed, msg)
+
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self.error.emit(f"Execution Error / Database Locked: {str(e)}")
+
+
+class StartupStatsWorker(QThread):
+    """Runs the one-time startup database migration-check and stats gathering off
+    the main thread, so the main window can appear immediately instead of being
+    blocked on COUNT(*) queries over a multi-hundred-thousand-row database before
+    the very first paint. migrate_database_to_compact and _compute_db_label_stats
+    are pure sqlite3 I/O with no Qt widget access, so calling them here from a
+    background thread is safe; only the results travel back to the main thread
+    (via finished_stats) to actually update the UI.
+    """
+    finished_stats = pyqtSignal(int, int, list, list)
+
+    def __init__(self, main_window, db_paths):
+        super().__init__()
+        self.main_window = main_window
+        self.db_paths = db_paths
+
+    def stop(self):
+        # This is a short, one-shot, read-only task (typically finishes within a
+        # few seconds) with no natural interruption point, unlike the long-running
+        # workers. This method exists only so closeEvent's uniform
+        # "worker.stop(); worker.wait(2000)" cleanup doesn't need a special case
+        # for it if the window closes while it's still running.
+        pass
+
+    def run(self):
+        for db_path in self.db_paths:
+            try:
+                conn = sqlite3.connect(db_path)
+                cur = conn.cursor()
+                cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='id'")
+                if cur.fetchone():
+                    self.main_window.migrate_database_to_compact(db_path)
+                conn.close()
+            except Exception:
+                pass
+
+        total_rows, total_patterns, valid_dbs, existing_db_paths = self.main_window._compute_db_label_stats(self.db_paths)
+        self.finished_stats.emit(total_rows, total_patterns, valid_dbs, existing_db_paths)
+
+
+class CheckpointFetchWorker(QThread):
+    """One-shot background read of the sync_checkpoint table for a single
+    database path. Used so opening the "Update Options" / "Reset Checkpoint"
+    dialogs never touches disk on the GUI thread: even with a short SQLite
+    busy-timeout, the plain file open()/read() syscalls underneath can still
+    stall for a noticeable moment if StartupStatsWorker (or an active sync)
+    is simultaneously hammering the same multi-GB file with sequential I/O --
+    that stall is what macOS's "Application Not Responding" heuristic reacts
+    to, regardless of how low the SQLite-level timeout is set.
+    """
+    result_ready = pyqtSignal(object, object)
+
+    def __init__(self, db_path):
+        super().__init__()
+        self.db_path = db_path
+
+    def stop(self):
+        pass
+
+    def run(self):
+        checkpoint_id, checkpoint_date = None, None
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=0.5)
+            cur = conn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='sync_checkpoint'")
+            if cur.fetchone():
+                cur.execute("SELECT key, value FROM sync_checkpoint")
+                rows = dict(cur.fetchall())
+                checkpoint_id = rows.get('last_processed_id')
+                checkpoint_date = rows.get('last_sync_date')
+            conn.close()
+        except Exception:
+            pass
+        self.result_ready.emit(checkpoint_id, checkpoint_date)
+
+
+class XRDOriginPro(QMainWindow):
+    """
+    Main application window for XRD Pro - Advanced Phase & Microstructure Analysis.
+    Handles data loading, processing, search-match, and TOPAS export.
+    """
+
+    def __init__(self):
+        """Initialize the main window and all components."""
+        super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle("XRD Pro - Advanced Phase & Microstructure Analysis")
+        self.setGeometry(50, 50, 1600, 950)
+        self.setAcceptDrops(True)
+
+        # Data storage
+        self.datasets = []
+        self.confirmed_phases = []
+        self.search_results_memory = LRUDict(maxsize=500)
+        self.capillary_data = None
+
+        # Plot and interaction state
+        self._keep_zoom = False
+        self._drag_bg_pt = None
+        self.overlay_lines = None
+        self._last_kinetics_data = None
+        self._last_pdf_data = None
+
+        # Settings
+        self.settings = QSettings("LCCEM", "XRDOriginPro")
+
+        # Database paths
+        self.db_paths = self.settings.value("db_paths", [])
+        if isinstance(self.db_paths, str):
+            self.db_paths = [self.db_paths]
+        self.db_paths = [p for p in self.db_paths if os.path.exists(p)]
+
+        # STR folders
+        self.str_folders = self.settings.value("str_folders", [])
+        if isinstance(self.str_folders, str):
+            self.str_folders = [self.str_folders]
+        self.str_folders = [p for p in self.str_folders if os.path.exists(p)]
+
+        # Initialize worker references
+        self.cif_worker = None
+        self._incremental_worker = None
+        self._enrich_worker = None
+        self._checkpoint_fetch_worker = None
+        self.search_match_worker = None
+        self._topas_worker = None
+
+        # Load default database if available. When frozen (PyInstaller),
+        # starter_db.sqlite is expected next to the app as seen in Finder/Explorer,
+        # not buried inside the bundle:
+        # - Windows/Linux --onedir: sys.executable's own directory IS that folder.
+        # - macOS .app bundle: sys.executable lives inside Contents/MacOS/, three
+        #   levels below the folder that actually contains XRD_Pro.app (e.g.
+        #   /Applications) -- walk up to it, otherwise a file placed next to the
+        #   app icon in Finder would never be found.
+        if not self.db_paths:
+            if getattr(sys, 'frozen', False):
+                exe_dir = os.path.dirname(sys.executable)
+                if sys.platform == 'darwin' and exe_dir.endswith(os.path.join('Contents', 'MacOS')):
+                    app_dir = os.path.abspath(os.path.join(exe_dir, '..', '..', '..'))
+                else:
+                    app_dir = exe_dir
+            else:
+                app_dir = os.path.dirname(os.path.abspath(__file__))
+            starter_path = os.path.join(app_dir, "starter_db.sqlite")
+            if os.path.exists(starter_path):
+                self.db_paths.append(starter_path)
+                self.settings.setValue("db_paths", self.db_paths)
+
+        # Keyboard state for shift key
+        self._shift_pressed = False
+
+        # Initialize UI
+        self.init_ui()
+
+        # Status bar
+        self.app_status = QStatusBar(self)
+        self.app_status.setSizeGripEnabled(False)
+        self.setStatusBar(self.app_status)
+        self.app_status.showMessage("Ready")
+
+        # Database migration-check and stats (row counts, XRPD coverage) run in the
+        # background: on a large database (hundreds of thousands of rows) the
+        # COUNT(*) queries alone can take several seconds, which used to block the
+        # window from appearing at all. The window now shows immediately with a
+        # placeholder, and the real "Loaded DBs: ..." label fills in a moment
+        # later via StartupStatsWorker's finished_stats signal.
+        self._startup_stats_worker = None
+        if self.db_paths:
+            self.lbl_dbs.setText("Loading database info...")
+            self.lbl_dbs.setStyleSheet("color: #555; font-style: italic; font-weight: bold;")
+            self._startup_stats_worker = StartupStatsWorker(self, self.db_paths)
+            self._startup_stats_worker.finished_stats.connect(self._on_startup_stats_ready)
+            self._startup_stats_worker.start()
+        self.update_peak_confirmation_banner()
+
+    # ============================================================
+    # UI Helper Methods
+    # ============================================================
+
+    def is_visible(self, idx):
+        """Check if a dataset is visible based on checkbox state."""
+        item = self.table.item(idx, 0)
+        return item is None or item.checkState() == Qt.CheckState.Checked
+
+    def _show_status(self, message, timeout=0):
+        """Display a message in the status bar."""
+        bar = self.statusBar()
+        if bar is not None:
+            bar.showMessage(message, timeout)
+
+    def _get_db_entry_count(self):
+        """Get the total number of entries in the first database."""
+        if not self.db_paths:
+            return 0
+        try:
+            conn = sqlite3.connect(self.db_paths[0])
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM id")
+            count = cur.fetchone()[0]
+            conn.close()
+            return count
+        except Exception:
+            return 0
+
+    def _get_checkpoint_summary(self, db_path):
+        """Reads the sync checkpoint for a specific database path (not just
+        self.db_paths[0]). Returns (last_processed_id, last_sync_date), both
+        None if there is no checkpoint yet."""
+        try:
+            # A plain read-write connection, not a read-only URI: mode=ro can fail
+            # to open while another connection (e.g. an active sync) holds the
+            # database in WAL mode, even though this call only ever reads.
+            #
+            # This is called synchronously from the GUI thread while building the
+            # "Update Options" dialog, and can contend with StartupStatsWorker
+            # still reading the same multi-GB file in the background right after
+            # launch. A short busy-timeout makes it fail fast (falling back to
+            # "no checkpoint info" below) instead of freezing the UI for up to 5s.
+            conn = sqlite3.connect(db_path, timeout=0.5)
+            cur = conn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='sync_checkpoint'")
+            if not cur.fetchone():
+                conn.close()
+                return None, None
+            cur.execute("SELECT key, value FROM sync_checkpoint")
+            rows = dict(cur.fetchall())
+            conn.close()
+            return rows.get('last_processed_id'), rows.get('last_sync_date')
+        except Exception:
+            return None, None
+
+    def check_sync_status(self):
+        """Check the current sync status from the checkpoint table."""
+        if not self.db_paths:
+            return "No database loaded."
+
+        db_path = self.db_paths[0]
+        try:
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+
+            # Check if checkpoint table exists
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='sync_checkpoint'")
+            if not cur.fetchone():
+                conn.close()
+                return "No checkpoint found. This database has never been synced."
+
+            # Get checkpoint data
+            cur.execute("SELECT key, value FROM sync_checkpoint")
+            rows = cur.fetchall()
+            conn.close()
+
+            if not rows:
+                return "Checkpoint exists but is empty."
+
+            result = {}
+            for key, value in rows:
+                result[key] = value
+
+            # Get total entries
+            total_entries = self._get_db_entry_count()
+
+            status = f"""
+            Sync Status:
+            ------------
+            Total entries in database: {total_entries:,}
+            Last processed COD ID: {result.get('last_processed_id', 'N/A')}
+            Last sync date: {result.get('last_sync_date', 'N/A')}
+            """
+            return status
+
+        except Exception as e:
+            return f"Error checking sync status: {e}"
+
+    # ============================================================
+    # Database Migration
+    # ============================================================
+
+    def migrate_database_to_compact(self, db_path):
+        """Migrate database to compact BLOB format for faster searches."""
+        try:
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='id'")
+            if not cur.fetchone():
+                conn.close()
+                return
+
+            cur.execute("PRAGMA table_info(id)")
+            cols = [row[1] for row in cur.fetchall()]
+
+            # Add missing columns
+            if 'peaks_blob' not in cols:
+                cur.execute("ALTER TABLE id ADD COLUMN peaks_blob BLOB")
+                conn.commit()
+            if 'has_pattern' not in cols:
+                cur.execute("ALTER TABLE id ADD COLUMN has_pattern INTEGER DEFAULT 0")
+                conn.commit()
+
+            # Ensured here (not just in the sync workers) since this method can
+            # run against any loaded database, including one that predates
+            # these indexes.
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_isnull ON id(id) WHERE peaks_blob IS NULL")
+            conn.commit()
+
+            # Convert existing entries that already have dvalue/intensita strings but no
+            # compact BLOB yet. This must actually run: SearchMatchWorker switches an entire
+            # database to the fast BLOB-only path as soon as ANY row has peaks_blob set, so
+            # un-migrated rows would otherwise be silently excluded from every future search.
+            #
+            # INDEXED BY is required, not optional: without it, SQLite's planner
+            # picked idx_dvalue_notnull instead (a covering index for the
+            # dvalue-not-empty condition, which matches almost the entire
+            # table) over the far more selective idx_peaks_blob_isnull,
+            # because the dvalue condition happens to be an exact textual
+            # match for that index's own partial-index expression. Confirmed
+            # by direct measurement: the un-forced query took 60s to find 0
+            # rows on an ~880k-row database (scanning ~519k dvalue-index
+            # entries and rejecting nearly all of them), called synchronously
+            # on the GUI thread right after every Incremental Update's "OK"
+            # dialog -- forcing the correct index drops this to under 1ms.
+            select_cur = conn.cursor()
+            select_cur.execute(
+                "SELECT rowid, dvalue, intensita FROM id INDEXED BY idx_peaks_blob_isnull "
+                "WHERE peaks_blob IS NULL AND dvalue IS NOT NULL AND TRIM(dvalue) != ''")
+            write_cur = conn.cursor()
+            lam = 1.54056
+            converted = 0
+            for rowid, dvalue, intensita in select_cur:
+                blob = _peaks_to_blob(dvalue, intensita, lam)
+                if blob is None:
+                    continue
+                write_cur.execute("UPDATE id SET peaks_blob = ?, has_pattern = 1 WHERE rowid = ?", (blob, rowid))
+                converted += 1
+                if converted % 5000 == 0:
+                    conn.commit()
+            conn.commit()
+            if converted:
+                print(f"Migrated {converted} entries to compact BLOB format in {os.path.basename(db_path)}.")
+            conn.close()
+        except Exception as e:
+            print(f"Migration error for {db_path}: {e}")
+
+    # ============================================================
+    # User Interface Initialization
+    # ============================================================
+
+    def init_ui(self):
+        """Initialize the complete user interface."""
+        mw = QWidget()
+        self.setCentralWidget(mw)
+        ml = QHBoxLayout(mw)
+        ml.setContentsMargins(5, 5, 5, 5)
+
+        # Main splitter
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        ml.addWidget(self.splitter)
+
+        # Left panel
+        lw = QWidget()
+        side = QVBoxLayout(lw)
+        side.setContentsMargins(0, 0, 0, 0)
+        self.tabs = QTabWidget()
+
+        # ============================================================
+        # Tab 1: Data & Physics
+        # ============================================================
+        self._init_tab_data()
+
+        # ============================================================
+        # Tab 2: Analysis Tools
+        # ============================================================
+        self._init_tab_analysis()
+
+        # ============================================================
+        # Tab 3: Phase ID & Quant
+        # ============================================================
+        self._init_tab_phase_id()
+
+        # ============================================================
+        # Tab 4: Export
+        # ============================================================
+        self._init_tab_export()
+
+        # ============================================================
+        # Tab 5: Microstructure
+        # ============================================================
+        self._init_tab_microstructure()
+
+        # ============================================================
+        # Tab 6: In-Situ
+        # ============================================================
+        self._init_tab_insitu()
+
+        # ============================================================
+        # Tab 7: Rigid Body Importer
+        # ============================================================
+        self._init_tab_rigid_body()
+
+        side.addWidget(self.tabs)
+        self.splitter.addWidget(lw)
+
+        # ============================================================
+        # Plot Tabs
+        # ============================================================
+        self._init_plot_tabs()
+
+        self.splitter.addWidget(self.plot_tabs)
+        lw.setMinimumWidth(300)
+        self.splitter.setOrientation(Qt.Orientation.Horizontal)
+        self.plot_tabs.setMinimumWidth(400)
+        self.splitter.setSizes([450, 1150])
+        self.splitter.setHandleWidth(10)
+
+        self.splitter.setStyleSheet("""
+            QSplitter::handle {
+                background-color: #DEE2E6;
+                border-left: 1px solid #CED4DA;
+                border-right: 1px solid #CED4DA;
+            }
+            QSplitter::handle:hover {
+                background-color: #0D6EFD;
+            }
+        """)
+
+    def _init_tab_data(self):
+        """Initialize the Data & Physics tab."""
+        t1 = QWidget()
+        l1 = QVBoxLayout(t1)
+
+        # Files, Legends, and Colors group
+        g1 = QGroupBox("Files, Legends, and Colors")
+        v1 = QVBoxLayout()
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Vis", "File", "Legend", "Color"])
+        self.table.setColumnWidth(0, 40)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().sectionClicked.connect(self.on_header_clicked)
+
+        self.btn_load = QPushButton("Add Files (or Drag & Drop)")
+        self.btn_load.clicked.connect(self.load_data)
+        self.btn_remove = QPushButton("Remove Selected")
+        self.btn_remove.clicked.connect(self.remove_data)
+
+        v1.addWidget(self.btn_load)
+        v1.addWidget(self.table)
+        v1.addWidget(self.btn_remove)
+        g1.setLayout(v1)
+
+        # Physical Parameters group
+        g2 = QGroupBox("Physical Parameters")
+        f1 = QFormLayout()
+
+        self.combo_rad = QComboBox()
+        self.combo_rad.addItems(
+            ["Cu Kα1 (1.54056 Å)", "Mo Kα1 (0.70930 Å)", "Co Kα1 (1.78896 Å)", "Ag Kα1 (0.55941 Å)", "User Defined"])
+
+        self.spin_lambda = QDoubleSpinBox()
+        self.spin_lambda.setDecimals(5)
+        self.spin_lambda.setRange(0.01, 10.0)
+        self.spin_lambda.setValue(1.54056)
+        self.spin_lambda.setEnabled(False)
+        self.combo_rad.currentIndexChanged.connect(self.on_rad_changed)
+
+        self.combo_xaxis = QComboBox()
+        self.combo_xaxis.addItems(["2θ", "d (Interplanar Spacing)", "1/Q"])
+        self.combo_xaxis.currentIndexChanged.connect(self.update_plot)
+        self.spin_lambda.valueChanged.connect(self.update_plot)
+
+        f1.addRow("Radiation:", self.combo_rad)
+        f1.addRow("λ (Å):", self.spin_lambda)
+        f1.addRow("X-Axis Mode:", self.combo_xaxis)
+        g2.setLayout(f1)
+
+        l1.addWidget(g1)
+        l1.addWidget(g2)
+        self.tabs.addTab(t1, "1. Data & Physics")
+
+    def _init_tab_analysis(self):
+        """Initialize the Analysis Tools tab."""
+        t2 = QWidget()
+        l2 = QVBoxLayout(t2)
+        sa = QScrollArea()
+        sa.setWidgetResizable(True)
+        sc = QWidget()
+        sl = QVBoxLayout(sc)
+
+        # Signal Treatment Group
+        sg = QGroupBox("1. Signal Treatment")
+        sf = QFormLayout()
+
+        self.spin_sg_w = QSpinBox()
+        self.spin_sg_w.setRange(3, 999)
+        self.spin_sg_w.setSingleStep(2)
+        self.spin_sg_w.setValue(11)
+
+        self.spin_sg_p = QSpinBox()
+        self.spin_sg_p.setRange(1, 5)
+        self.spin_sg_p.setValue(2)
+
+        self.btn_sm = QPushButton("Apply Savitzky-Golay Smoothing")
+        self.btn_sm.clicked.connect(self.apply_smoothing)
+
+        self.spin_ka2_ratio = QDoubleSpinBox()
+        self.spin_ka2_ratio.setRange(0.00, 1.0)
+        self.spin_ka2_ratio.setSingleStep(0.05)
+        self.spin_ka2_ratio.setValue(0.50)
+
+        self.btn_strip = QPushButton("Strip Kα2 (Rachinger Method)")
+        self.btn_strip.clicked.connect(self.apply_ka2_stripping)
+
+        self.spin_crop_min = QDoubleSpinBox()
+        self.spin_crop_min.setRange(0.0, 180.0)
+        self.spin_crop_min.setValue(0.0)
+
+        self.spin_crop_max = QDoubleSpinBox()
+        self.spin_crop_max.setRange(0.0, 180.0)
+        self.spin_crop_max.setValue(180.0)
+
+        self.btn_crop = QPushButton("Crop Data Range")
+        self.btn_crop.setStyleSheet("background-color: #FF5722; color: white; font-weight: bold;")
+        self.btn_crop.clicked.connect(self.apply_crop)
+
+        self.btn_restore = QPushButton("Restore Original Raw Data")
+        self.btn_restore.setStyleSheet("background-color: #607D8B; color: white;")
+        self.btn_restore.clicked.connect(self.restore_original_data)
+
+        hl1 = QHBoxLayout()
+        hl1.addWidget(QLabel("Window:"))
+        hl1.addWidget(self.spin_sg_w)
+        hl1.addWidget(QLabel("Poly:"))
+        hl1.addWidget(self.spin_sg_p)
+
+        hl_crop = QHBoxLayout()
+        hl_crop.addWidget(QLabel("Min:"))
+        hl_crop.addWidget(self.spin_crop_min)
+        hl_crop.addWidget(QLabel("Max:"))
+        hl_crop.addWidget(self.spin_crop_max)
+
+        sf.addRow("Smoothing:", hl1)
+        sf.addRow("", self.btn_sm)
+        sf.addRow("Kα2/Kα1 Ratio:", self.spin_ka2_ratio)
+        sf.addRow("", self.btn_strip)
+        sf.addRow("Crop Data (2θ):", hl_crop)
+        sf.addRow("", self.btn_crop)
+        sf.addRow("", self.btn_restore)
+        sg.setLayout(sf)
+
+        # Background Subtraction Group
+        bg = QGroupBox("2. Background Subtraction")
+        bf = QFormLayout()
+
+        self.spin_snip_iter = QSpinBox()
+        self.spin_snip_iter.setRange(5, 500)
+        self.spin_snip_iter.setValue(40)
+
+        self.btn_snip_bg = QPushButton("Apply SNIP Background")
+        self.btn_snip_bg.setStyleSheet("background-color: #7B1FA2; color: white; font-weight: bold;")
+        self.btn_snip_bg.clicked.connect(self.apply_snip_bg)
+
+        hl_snip = QHBoxLayout()
+        hl_snip.addWidget(QLabel("SNIP Window:"))
+        hl_snip.addWidget(self.spin_snip_iter)
+
+        bf.addRow("Auto SNIP:", hl_snip)
+        bf.addRow("", self.btn_snip_bg)
+
+        self.combo_bg_method = QComboBox()
+        self.combo_bg_method.addItems(["Cubic Spline", "Polynomial", "Linear Spline"])
+        self.combo_bg_method.currentIndexChanged.connect(self.update_plot_keep_zoom)
+
+        self.spin_bg_deg = QSpinBox()
+        self.spin_bg_deg.setRange(1, 15)
+        self.spin_bg_deg.setValue(4)
+        self.spin_bg_deg.setEnabled(False)
+        self.spin_bg_deg.valueChanged.connect(self.update_plot_keep_zoom)
+        self.combo_bg_method.currentTextChanged.connect(lambda t: self.spin_bg_deg.setEnabled("Poly" in t))
+
+        self.btn_auto_bg = QPushButton("Auto BG Anchors")
+        self.btn_auto_bg.clicked.connect(self.auto_find_bg)
+
+        self.btn_clear_bg = QPushButton("Clear All BG Anchors")
+        self.btn_clear_bg.clicked.connect(self.clear_all_bg)
+
+        self.btn_edit_bg = QPushButton("Manual BG Edit: OFF")
+        self.btn_edit_bg.setCheckable(True)
+        self.btn_edit_bg.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
+        self.btn_edit_bg.clicked.connect(self.toggle_bg_edit)
+
+        self.check_apply_bg = QCheckBox("Apply Subtraction to Plot")
+        self.check_apply_bg.setStyleSheet("font-weight: bold; color: #d32f2f;")
+        self.check_apply_bg.clicked.connect(self.toggle_bg_view)
+
+        self.btn_calc_cryst = QPushButton("Calculate Crystallinity (%)")
+        self.btn_calc_cryst.setStyleSheet("background-color: #009688; color: white; font-weight: bold;")
+        self.btn_calc_cryst.clicked.connect(self.calculate_crystallinity)
+
+        bf.addRow("Fit Method:", self.combo_bg_method)
+        bf.addRow("Poly Degree:", self.spin_bg_deg)
+        bf.addRow(self.btn_auto_bg)
+        bf.addRow(self.btn_clear_bg)
+        bf.addRow(self.btn_edit_bg)
+        bf.addRow(self.check_apply_bg)
+        bf.addRow("", self.btn_calc_cryst)
+        bg.setLayout(bf)
+
+        # Peak Detection Group
+        pk = QGroupBox("3. Peak Detection")
+        pf = QFormLayout()
+
+        self.spin_peak_prom = QDoubleSpinBox()
+        self.spin_peak_prom.setRange(0.1, 10000.0)
+        self.spin_peak_prom.setValue(100.0)
+        self.spin_peak_prom.setSingleStep(10.0)
+        self.spin_peak_prom.valueChanged.connect(self.auto_find_peaks)
+
+        self.spin_peak_min = QDoubleSpinBox()
+        self.spin_peak_min.setRange(0.0, 180.0)
+        self.spin_peak_min.setValue(0.0)
+
+        self.spin_peak_max = QDoubleSpinBox()
+        self.spin_peak_max.setRange(0.0, 180.0)
+        self.spin_peak_max.setValue(180.0)
+
+        self.btn_auto_peaks = QPushButton("Find Peaks Automatically")
+        self.btn_auto_peaks.clicked.connect(self.auto_find_peaks)
+
+        self.btn_clear_peaks = QPushButton("Clear All Peaks")
+        self.btn_clear_peaks.clicked.connect(self.clear_all_peaks)
+
+        self.btn_edit_peaks = QPushButton("Manual Peak Edit: OFF")
+        self.btn_edit_peaks.setCheckable(True)
+        self.btn_edit_peaks.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
+        self.btn_edit_peaks.clicked.connect(self.toggle_peak_edit)
+
+        hl2 = QHBoxLayout()
+        hl2.addWidget(QLabel("Min:"))
+        hl2.addWidget(self.spin_peak_min)
+        hl2.addWidget(QLabel("Max:"))
+        hl2.addWidget(self.spin_peak_max)
+
+        hl_toggles = QHBoxLayout()
+        self.check_show_peak_marks = QCheckBox("Crosses (x)")
+        self.check_show_peak_marks.setChecked(True)
+        self.check_show_peak_marks.stateChanged.connect(self.update_plot_keep_zoom)
+
+        self.check_show_peak_labels = QCheckBox("Values (2θ)")
+        self.check_show_peak_labels.setChecked(True)
+        self.check_show_peak_labels.stateChanged.connect(self.update_plot_keep_zoom)
+
+        hl_toggles.addWidget(self.check_show_peak_marks)
+        hl_toggles.addWidget(self.check_show_peak_labels)
+
+        pf.addRow("Sensitivity:", self.spin_peak_prom)
+        pf.addRow("Range (2θ):", hl2)
+        pf.addRow("Show on Plot:", hl_toggles)
+        pf.addRow(self.btn_auto_peaks)
+        pf.addRow(self.btn_clear_peaks)
+        pf.addRow(self.btn_edit_peaks)
+        pk.setLayout(pf)
+
+        self.lbl_instr = QLabel("<i>Left Click: Action | Right Click: Remove</i>")
+        self.lbl_instr.setVisible(False)
+        self.lbl_instr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        sl.addWidget(sg)
+        sl.addWidget(bg)
+        sl.addWidget(pk)
+        sl.addWidget(self.lbl_instr)
+        sl.addStretch()
+
+        sa.setWidget(sc)
+        l2.addWidget(sa)
+        self.tabs.addTab(t2, "2. Analysis Tools")
+
+    def _init_tab_phase_id(self):
+        """Initialize the Phase ID & Quant tab."""
+        t3 = QWidget()
+        l3 = QVBoxLayout(t3)
+        sa3 = QScrollArea()
+        sa3.setWidgetResizable(True)
+        sc3 = QWidget()
+        sc3.setMinimumWidth(420)
+        sc3.setMaximumWidth(560)
+        sl3 = QVBoxLayout(sc3)
+
+        # Extract Peaks
+        self.btn_extract_peaks = QPushButton("Extract Peaks")
+        self.btn_extract_peaks.clicked.connect(self.populate_peak_table)
+        self.btn_extract_peaks.setStyleSheet(
+            "background-color: #607D8B; color: white; font-weight: bold; height: 36px;")
+
+        self.table_extracted_peaks = QTableWidget(0, 4)
+        self.table_extracted_peaks.setHorizontalHeaderLabels(["2θ (°)", "d-spacing", "Int", "Rel. I (%)"])
+        self.table_extracted_peaks.horizontalHeader().setStretchLastSection(True)
+        self.table_extracted_peaks.setAutoScroll(False)
+
+        self.lbl_peak_confirmation = QLabel("Peak extraction: no peaks confirmed yet.")
+        self.lbl_peak_confirmation.setStyleSheet(
+            "background-color: #fff3cd; color: #7a4f01; border: 1px solid #ffe69c; padding: 6px; font-weight: bold;")
+
+        self.btn_confirm_extracted_peaks = QPushButton("Confirm extracted peaks for Search-Match")
+        self.btn_confirm_extracted_peaks.setStyleSheet(
+            "background-color: #2E7D32; color: white; font-weight: bold; height: 34px;")
+        self.btn_confirm_extracted_peaks.clicked.connect(self.confirm_extracted_peaks)
+
+        # Quick DB Viewer
+        qg = QGroupBox("2. Quick DB Viewer")
+        qf = QFormLayout()
+
+        self.input_quick_search = QLineEdit()
+        self.input_quick_search.setPlaceholderText("e.g., TiO2 or Rutile")
+
+        self.spin_quick_n_els = QSpinBox()
+        self.spin_quick_n_els.setRange(0, 10)
+        self.spin_quick_n_els.setValue(0)
+        self.spin_quick_n_els.setSpecialValueText("Any")
+
+        hl_quick_search = QHBoxLayout()
+        hl_quick_search.addWidget(self.input_quick_search)
+        hl_quick_search.addWidget(QLabel("# Elements:"))
+        hl_quick_search.addWidget(self.spin_quick_n_els)
+
+        self.btn_quick_search = QPushButton("Search Database")
+        self.btn_quick_search.clicked.connect(self.quick_search_db)
+        self.btn_quick_search.setStyleSheet("background-color: #00BCD4; color: white; font-weight: bold;")
+
+        self.table_quick_results = QTableWidget(0, 3)
+        self.table_quick_results.setHorizontalHeaderLabels(["Formula", "Name", "COD ID"])
+        self.table_quick_results.horizontalHeader().setStretchLastSection(True)
+        self.table_quick_results.setAutoScroll(False)
+        self.table_quick_results.itemSelectionChanged.connect(self.plot_quick_phase)
+
+        self.btn_add_quick_phase = QPushButton("Add Selected to Confirmed")
+        self.btn_add_quick_phase.clicked.connect(self.add_quick_phase)
+        self.btn_add_quick_phase.setStyleSheet("background-color: #9C27B0; color: white; font-weight: bold;")
+
+        qf.addRow("Search Phase:", hl_quick_search)
+        qf.addRow("", self.btn_quick_search)
+        qf.addRow(self.table_quick_results)
+        qf.addRow("", self.btn_add_quick_phase)
+        qg.setLayout(qf)
+
+        # Search-Match Controls
+        smg = QGroupBox("3. Search-Match Controls")
+        smf = QFormLayout()
+
+        self.btn_run_search = QPushButton("Run Search (All Peaks)")
+        self.btn_run_search.clicked.connect(self.run_search_match)
+        self.btn_run_search.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; height: 40px;")
+        smf.addRow(self.btn_run_search)
+
+        self.combo_search_ds = QComboBox()
+        self.combo_search_ds.currentIndexChanged.connect(self.populate_peak_table)
+
+        self.spin_2th_tol = QDoubleSpinBox()
+        self.spin_2th_tol.setRange(0.01, 1.0)
+        self.spin_2th_tol.setValue(0.03)
+
+        self.input_include_els = QLineEdit()
+        self.input_include_els.setPlaceholderText("e.g., Ti, O, Fe")
+
+        self.input_exclude_els = QLineEdit()
+        self.input_exclude_els.setPlaceholderText("e.g., C, H, N")
+
+        smf.addRow("Target Dataset:", self.combo_search_ds)
+        smf.addRow("2θ Tolerance (°):", self.spin_2th_tol)
+        smf.addRow("Include Elements:", self.input_include_els)
+        smf.addRow("Exclude Elements:", self.input_exclude_els)
+
+        # Database controls
+        self.btn_load_db = QPushButton("Add Database (.sq, .db)")
+        self.btn_load_db.clicked.connect(self.load_sqlite_database)
+
+        self.btn_clear_dbs = QPushButton("Clear DBs")
+        self.btn_clear_dbs.clicked.connect(self.clear_databases)
+
+        self.btn_enrich_current_db = QPushButton("Enrich Current DB with XRPD Patterns")
+        self.btn_enrich_current_db.setStyleSheet("background-color: #6A1B9A; color: white; font-weight: bold;")
+        self.btn_enrich_current_db.clicked.connect(self.enrich_current_database_patterns)
+
+        self.btn_build_local_cifs = QPushButton("Build DB from Local CIF Folder (CSD/ICSD)")
+        self.btn_build_local_cifs.setStyleSheet("background-color: #3F51B5; color: white; font-weight: bold;")
+        self.btn_build_local_cifs.clicked.connect(self.build_db_from_cifs)
+
+        self.btn_abort_sync = QPushButton("Abort")
+        self.btn_abort_sync.setStyleSheet("background-color: #F44336; color: white; font-weight: bold;")
+        self.btn_abort_sync.setEnabled(False)
+        self.btn_abort_sync.clicked.connect(self.abort_sync)
+
+        self.btn_incremental_update = QPushButton("Incremental Update from COD")
+        self.btn_incremental_update.setStyleSheet("background-color: #009688; color: white; font-weight: bold;")
+        self.btn_incremental_update.clicked.connect(self.start_incremental_update)
+
+        self.btn_sync_status = QPushButton("Check Sync Status")
+        self.btn_sync_status.setStyleSheet("background-color: #607D8B; color: white; font-weight: bold;")
+        self.btn_sync_status.clicked.connect(self.show_sync_status)
+
+        self.btn_reset_sync = QPushButton("Reset Sync Checkpoint")
+        self.btn_reset_sync.setStyleSheet("background-color: #F44336; color: white; font-weight: bold;")
+        self.btn_reset_sync.clicked.connect(self.reset_sync_checkpoint)
+
+        hl_db = QVBoxLayout()
+        hl_db.setSpacing(6)
+        # Incremental Update from COD is the most-used action here by far, so
+        # it leads the list instead of being buried after the setup/maintenance
+        # buttons.
+        hl_db.addWidget(self.btn_incremental_update)
+        hl_db.addWidget(self.btn_load_db)
+        hl_db.addWidget(self.btn_clear_dbs)
+        hl_db.addWidget(self.btn_enrich_current_db)
+        hl_db.addWidget(self.btn_build_local_cifs)
+        hl_db.addWidget(self.btn_sync_status)
+        hl_db.addWidget(self.btn_reset_sync)
+        hl_db.addWidget(self.btn_abort_sync)
+
+        self.lbl_dbs = QLabel("No DBs loaded")
+        self.lbl_dbs.setStyleSheet("color: #555; font-style: italic; font-weight: bold;")
+        self.lbl_dbs.setWordWrap(True)
+        self.lbl_dbs.setToolTip("Loaded databases and their XRPD-ready phases")
+
+        self.db_progress = QProgressBar()
+        self.db_progress.setValue(0)
+
+        lbl_dbinfo = QLabel(
+            "<b>Note:</b> This module uses <i>pymatgen</i> to simulate XRD profiles from COD atom positions. It is highly CPU intensive.")
+        lbl_dbinfo.setWordWrap(True)
+
+        smf.addRow(hl_db)
+        smf.addRow("", self.lbl_dbs)
+        smf.addRow("", self.db_progress)
+        smf.addRow("", lbl_dbinfo)
+
+        self.btn_clear_overlay = QPushButton("Clear Overlays")
+        self.btn_clear_overlay.clicked.connect(self.clear_peak_overlay)
+        smf.addRow(self.btn_clear_overlay)
+
+        smg.setLayout(smf)
+
+        # Add widgets to layout
+        sl3.addWidget(self.btn_extract_peaks)
+        sl3.addWidget(QLabel("<b>1. Extracted Peaks:</b>"))
+        sl3.addWidget(self.table_extracted_peaks)
+        sl3.addWidget(self.lbl_peak_confirmation)
+        sl3.addWidget(self.btn_confirm_extracted_peaks)
+        sl3.addWidget(qg)
+        sl3.addWidget(smg)
+
+        # Search Results and Confirmed Phases
+        h3 = QHBoxLayout()
+        v3 = QVBoxLayout()
+
+        self.table_matches = QTableWidget(0, 2)
+        self.table_matches.setHorizontalHeaderLabels(["Candidate Phases", "Match Score"])
+        self.table_matches.setColumnWidth(0, 300)
+        self.table_matches.horizontalHeader().setStretchLastSection(True)
+        self.table_matches.setAutoScroll(False)
+        self.table_matches.itemSelectionChanged.connect(self.plot_selected_phase)
+
+        # Button layout for actions
+        btn_layout = QHBoxLayout()
+
+        self.btn_confirm_phase = QPushButton("Confirm Selected Phase")
+        self.btn_confirm_phase.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;")
+        self.btn_confirm_phase.clicked.connect(self.confirm_phase)
+        btn_layout.addWidget(self.btn_confirm_phase)
+
+        self.btn_skip_phase = QPushButton("Skip/Ignore Selected Phase")
+        self.btn_skip_phase.setStyleSheet("background-color: #FF9800; color: white; font-weight: bold;")
+        self.btn_skip_phase.clicked.connect(self.skip_phase)
+        btn_layout.addWidget(self.btn_skip_phase)
+
+        v3.addWidget(QLabel("<b>Possible Matches:</b>"))
+        v3.addWidget(self.table_matches)
+        v3.addLayout(btn_layout)
+
+        cv = QVBoxLayout()
+        self.list_confirmed = QListWidget()
+        self.list_confirmed.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
+
+        self.btn_clear_confirmed = QPushButton("Clear Confirmed Phases")
+        self.btn_clear_confirmed.clicked.connect(self.clear_confirmed)
+
+        self.btn_export_topas = QPushButton("EXPORT TO TOPAS (.inp)")
+        self.btn_export_topas.setStyleSheet("background-color: #2196F3; color: white; font-weight: bold; height: 40px;")
+        self.btn_export_topas.clicked.connect(self.export_to_topas)
+
+        cv.addWidget(QLabel("<b>Confirmed Phases:</b>"))
+        cv.addWidget(self.list_confirmed)
+        cv.addWidget(self.btn_clear_confirmed)
+        cv.addWidget(self.btn_export_topas)
+
+        h3.addLayout(v3, 2)
+        h3.addLayout(cv, 1)
+
+        sl3.addWidget(QLabel("<b>4. Search-Match Results and Confirmed Phases:</b>"))
+        sl3.addLayout(h3)
+
+        # RIR Analysis
+        rir_g = QGroupBox("5. Semi-Quantitative Analysis (RIR)")
+        rir_v = QVBoxLayout()
+
+        self.table_rir = QTableWidget(0, 4)
+        self.table_rir.setHorizontalHeaderLabels(["Phase Name", "Exp. Intensity (I)", "RIR Value", "Weight (Wt%)"])
+        self.table_rir.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table_rir.cellChanged.connect(self.calculate_rir)
+
+        self.btn_load_rir = QPushButton("Load Confirmed Phases for RIR Quant")
+        self.btn_load_rir.setStyleSheet("background-color: #3F51B5; color: white; font-weight: bold; height: 35px;")
+        self.btn_load_rir.clicked.connect(self.load_rir_phases)
+
+        rir_v.addWidget(self.btn_load_rir)
+        rir_v.addWidget(self.table_rir)
+
+        lbl_rir = QLabel("<i>Tip: Enter Experimental Intensity (I) and tabulated RIR. Wt% updates dynamically.</i>")
+        lbl_rir.setStyleSheet("padding: 5px; background-color: #E8EAF6; border: 1px solid #C5CAE9;")
+        rir_v.addWidget(lbl_rir)
+        rir_g.setLayout(rir_v)
+        sl3.addWidget(rir_g)
+
+        sl3.addStretch()
+        sa3.setWidget(sc3)
+        l3.addWidget(sa3)
+        self.tabs.addTab(t3, "3. Phase ID & Quant")
+
+    def _init_tab_export(self):
+        """Initialize the Export tab."""
+        t4 = QWidget()
+        l4 = QVBoxLayout(t4)
+
+        # Plot Settings
+        eg = QGroupBox("Plot Settings")
+        ef = QFormLayout()
+
+        self.combo_ys = QComboBox()
+        self.combo_ys.addItems(["Linear", "Log10", "Square Root (sqrt)"])
+        self.combo_ys.currentIndexChanged.connect(self.update_plot)
+
+        self.spin_offset = QDoubleSpinBox()
+        self.spin_offset.setRange(0, 1e9)
+        self.spin_offset.setSingleStep(500)
+        self.spin_offset.valueChanged.connect(self.update_plot)
+
+        self.spin_line_w = QDoubleSpinBox()
+        self.spin_line_w.setValue(1.5)
+        self.spin_line_w.valueChanged.connect(self.update_plot_keep_zoom)
+
+        self.spin_axis_w = QDoubleSpinBox()
+        self.spin_axis_w.setValue(1.5)
+        self.spin_axis_w.valueChanged.connect(self.update_plot_keep_zoom)
+
+        self.x_range = QLineEdit()
+        self.x_range.setPlaceholderText("min, max")
+        self.x_range.editingFinished.connect(self.update_plot)
+
+        self.y_range = QLineEdit()
+        self.y_range.setPlaceholderText("min, max")
+        self.y_range.editingFinished.connect(self.update_plot)
+
+        ef.addRow("Y-Axis Transform:", self.combo_ys)
+        ef.addRow("Vertical Offset:", self.spin_offset)
+        ef.addRow("Line Width:", self.spin_line_w)
+        ef.addRow("Axis Line Width:", self.spin_axis_w)
+        ef.addRow("X Range:", self.x_range)
+        ef.addRow("Y Range:", self.y_range)
+        eg.setLayout(ef)
+
+        # Dimensions
+        dg = QGroupBox("Dimensions (mm)")
+        df = QFormLayout()
+
+        self.spin_fig_w = QDoubleSpinBox()
+        self.spin_fig_w.setRange(50, 1000)
+        self.spin_fig_w.setValue(200)
+
+        self.spin_fig_h = QDoubleSpinBox()
+        self.spin_fig_h.setRange(50, 1000)
+        self.spin_fig_h.setValue(150)
+
+        self.spin_f_label = QSpinBox()
+        self.spin_f_label.setValue(14)
+        self.spin_f_label.valueChanged.connect(self.update_plot_keep_zoom)
+
+        self.spin_f_ticks = QSpinBox()
+        self.spin_f_ticks.setValue(12)
+        self.spin_f_ticks.valueChanged.connect(self.update_plot_keep_zoom)
+
+        self.check_minor = QCheckBox("Enable Minor Ticks")
+        self.check_minor.setChecked(True)
+        self.check_minor.stateChanged.connect(self.update_plot_keep_zoom)
+
+        df.addRow("Width:", self.spin_fig_w)
+        df.addRow("Height:", self.spin_fig_h)
+        df.addRow("Axis Font:", self.spin_f_label)
+        df.addRow("Ticks Font:", self.spin_f_ticks)
+        df.addRow(self.check_minor)
+        dg.setLayout(df)
+
+        # Legend Controls
+        leg_g = QGroupBox("Legend Controls")
+        leg_f = QFormLayout()
+
+        self.spin_leg_font = QSpinBox()
+        self.spin_leg_font.setRange(6, 36)
+        self.spin_leg_font.setValue(10)
+        self.spin_leg_font.valueChanged.connect(self.update_plot_keep_zoom)
+
+        self.combo_leg_style = QComboBox()
+        self.combo_leg_style.addItems(["normal", "bold", "italic"])
+        self.combo_leg_style.currentIndexChanged.connect(self.update_plot_keep_zoom)
+
+        self.combo_leg_mode = QComboBox()
+        self.combo_leg_mode.addItems(["Auto", "Inset Right", "Inset Left", "Top Outside", "Hidden"])
+        self.combo_leg_mode.currentIndexChanged.connect(self.update_plot_keep_zoom)
+
+        self.spin_leg_x = QDoubleSpinBox()
+        self.spin_leg_x.setRange(0.0, 1.5)
+        self.spin_leg_x.setSingleStep(0.02)
+        self.spin_leg_x.setValue(0.98)
+        self.spin_leg_x.valueChanged.connect(self.update_plot_keep_zoom)
+
+        self.spin_leg_y = QDoubleSpinBox()
+        self.spin_leg_y.setRange(0.0, 1.5)
+        self.spin_leg_y.setSingleStep(0.02)
+        self.spin_leg_y.setValue(0.98)
+        self.spin_leg_y.valueChanged.connect(self.update_plot_keep_zoom)
+
+        self.spin_leg_width = QDoubleSpinBox()
+        self.spin_leg_width.setRange(0.10, 0.80)
+        self.spin_leg_width.setSingleStep(0.02)
+        self.spin_leg_width.setValue(0.22)
+        self.spin_leg_width.valueChanged.connect(self.update_plot_keep_zoom)
+
+        self.spin_leg_ncol = QSpinBox()
+        self.spin_leg_ncol.setRange(1, 8)
+        self.spin_leg_ncol.setValue(1)
+        self.spin_leg_ncol.valueChanged.connect(self.update_plot_keep_zoom)
+
+        self.check_leg_frame = QCheckBox("Legend Frame")
+        self.check_leg_frame.setChecked(False)
+        self.check_leg_frame.stateChanged.connect(self.update_plot_keep_zoom)
+
+        self.check_drag_leg = QCheckBox("Enable Draggable Legend")
+        self.check_drag_leg.setChecked(True)
+        self.check_drag_leg.stateChanged.connect(self.update_plot_keep_zoom)
+
+        leg_f.addRow("Font Size:", self.spin_leg_font)
+        leg_f.addRow("Font Style:", self.combo_leg_style)
+        leg_f.addRow("Legend Mode:", self.combo_leg_mode)
+        leg_f.addRow("Anchor X:", self.spin_leg_x)
+        leg_f.addRow("Anchor Y:", self.spin_leg_y)
+        leg_f.addRow("Inset Width:", self.spin_leg_width)
+        leg_f.addRow("Columns:", self.spin_leg_ncol)
+        leg_f.addRow("", self.check_leg_frame)
+        leg_f.addRow("", self.check_drag_leg)
+        leg_g.setLayout(leg_f)
+
+        # Export buttons
+        self.btn_export = QPushButton("EXPORT GRAPHIC (600 DPI)")
+        self.btn_export.setStyleSheet("background-color: #607D8B; color: white; font-weight: bold; height: 45px;")
+        self.btn_export.clicked.connect(self.export_plot)
+
+        self.btn_export_pdf = QPushButton("GENERATE FULL PDF REPORT")
+        self.btn_export_pdf.setStyleSheet("background-color: #D32F2F; color: white; font-weight: bold; height: 45px;")
+        self.btn_export_pdf.clicked.connect(self.export_pdf_report)
+
+        l4.addWidget(eg)
+        l4.addWidget(dg)
+        l4.addWidget(leg_g)
+        l4.addWidget(self.btn_export)
+        l4.addWidget(self.btn_export_pdf)
+        l4.addStretch()
+        self.tabs.addTab(t4, "4. Export")
+
+    def _init_tab_microstructure(self):
+        """Initialize the Microstructure tab."""
+        t5 = QWidget()
+        l5 = QVBoxLayout(t5)
+        sa_m = QScrollArea()
+        sa_m.setWidgetResizable(True)
+        sc_m = QWidget()
+        sl_m = QVBoxLayout(sc_m)
+
+        # Peak Profiling
+        fit_g = QGroupBox("1. Peak Profiling (Pseudo-Voigt)")
+        fit_v = QVBoxLayout()
+
+        self.btn_fit_mode = QPushButton("Interactive Peak Fitting: OFF")
+        self.btn_fit_mode.setCheckable(True)
+        self.btn_fit_mode.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
+        self.btn_fit_mode.clicked.connect(self.toggle_fit_mode)
+
+        self.btn_clear_fits = QPushButton("Clear Fits")
+        self.btn_clear_fits.clicked.connect(self.clear_fits)
+
+        self.btn_recalc_scherrer = QPushButton("Recalculate Scherrer Size")
+        self.btn_recalc_scherrer.setStyleSheet("background-color: #00BCD4; color: white; font-weight: bold;")
+        self.btn_recalc_scherrer.clicked.connect(self.recalc_scherrer)
+
+        self.table_fits = QTableWidget(0, 8)
+        self.table_fits.setHorizontalHeaderLabels(
+            ["2θ", "FWHM", "Area", "η (Lor)", "Size (nm)", "Phase", "hkl Dir", "File"])
+        self.table_fits.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+
+        hl_fits_btns = QHBoxLayout()
+        hl_fits_btns.addWidget(self.btn_recalc_scherrer)
+        hl_fits_btns.addWidget(self.btn_clear_fits)
+
+        fit_v.addWidget(self.btn_fit_mode)
+        fit_v.addWidget(self.table_fits)
+        fit_v.addLayout(hl_fits_btns)
+        fit_g.setLayout(fit_v)
+
+        # Williamson-Hall Analysis
+        mic_g = QGroupBox("2. Multiphase W-H Analysis")
+        mic_f = QFormLayout()
+
+        self.combo_micro_ds = QComboBox()
+
+        self.spin_k_factor = QDoubleSpinBox()
+        self.spin_k_factor.setRange(0.5, 1.5)
+        self.spin_k_factor.setValue(0.9)
+        self.spin_k_factor.setSingleStep(0.05)
+
+        self.spin_u = QDoubleSpinBox()
+        self.spin_u.setRange(-10.0, 10.0)
+        self.spin_u.setDecimals(4)
+        self.spin_u.setValue(0.0059)
+        self.spin_u.setSingleStep(0.001)
+
+        self.spin_v = QDoubleSpinBox()
+        self.spin_v.setRange(-10.0, 10.0)
+        self.spin_v.setDecimals(4)
+        self.spin_v.setValue(-0.0133)
+        self.spin_v.setSingleStep(0.001)
+
+        self.spin_w = QDoubleSpinBox()
+        self.spin_w.setRange(-10.0, 10.0)
+        self.spin_w.setDecimals(4)
+        self.spin_w.setValue(0.0037)
+        self.spin_w.setSingleStep(0.001)
+
+        hl_uvw = QHBoxLayout()
+        hl_uvw.addWidget(QLabel("U:"))
+        hl_uvw.addWidget(self.spin_u)
+        hl_uvw.addWidget(QLabel("V:"))
+        hl_uvw.addWidget(self.spin_v)
+        hl_uvw.addWidget(QLabel("W:"))
+        hl_uvw.addWidget(self.spin_w)
+
+        self.combo_profile_shape = QComboBox()
+        self.combo_profile_shape.addItems(["Lorentzian (B_obs - B_inst)", "Gaussian (sqrt(B_obs^2 - B_inst^2))"])
+
+        self.btn_calc_micro = QPushButton("Calculate Size & Strain")
+        self.btn_calc_micro.setStyleSheet("background-color: #E91E63; color: white; font-weight: bold;")
+        self.btn_calc_micro.clicked.connect(self.calculate_microstructure)
+
+        mic_f.addRow("Dataset (Fit peaks first):", self.combo_micro_ds)
+        mic_f.addRow("Shape Factor (K):", self.spin_k_factor)
+        mic_f.addRow("Inst. IRF (U,V,W):", hl_uvw)
+        mic_f.addRow("Subtraction Model:", self.combo_profile_shape)
+        mic_f.addRow(self.btn_calc_micro)
+        mic_g.setLayout(mic_f)
+
+        self.lbl_micro_res = QLabel("<b>Results W-H:</b><br>Assign phases to calculate.")
+        self.lbl_micro_res.setStyleSheet(
+            "font-size: 14px; background-color: #f9f9f9; padding: 10px; border: 1px solid #ccc;")
+
+        self.table_micro = QTableWidget(0, 5)
+        self.table_micro.setHorizontalHeaderLabels(["Phase", "2θ", "FWHM (Corr)", "β*cos(θ)", "4*sin(θ)"])
+        self.table_micro.horizontalHeader().setStretchLastSection(True)
+
+        self.btn_export_wh = QPushButton("Export Microstructure Data (.csv)")
+        self.btn_export_wh.setStyleSheet("background-color: #607D8B; color: white; font-weight: bold;")
+        self.btn_export_wh.clicked.connect(self.export_wh_csv)
+
+        sl_m.addWidget(fit_g)
+        sl_m.addWidget(mic_g)
+        sl_m.addWidget(self.lbl_micro_res)
+        sl_m.addWidget(QLabel("<b>Individual Peak Data:</b>"))
+        sl_m.addWidget(self.table_micro)
+        sl_m.addWidget(self.btn_export_wh)
+        sl_m.addStretch()
+
+        sa_m.setWidget(sc_m)
+        l5.addWidget(sa_m)
+        self.tabs.addTab(t5, "5. Microstructure")
+
+    def _init_tab_insitu(self):
+        """Initialize the In-Situ tab."""
+        t6 = QWidget()
+        l6 = QVBoxLayout(t6)
+
+        # Map Controls
+        ig = QGroupBox("Map Controls")
+        fi = QFormLayout()
+
+        self.combo_insitu_type = QComboBox()
+        self.combo_insitu_type.addItems(["2D Color Map", "3D Waterfall", "3D Surface"])
+
+        self.combo_insitu_cmap = QComboBox()
+        self.combo_insitu_cmap.addItems(["viridis", "plasma", "inferno", "jet", "turbo"])
+
+        self.check_insitu_norm = QCheckBox("Normalize Intensity")
+        self.check_insitu_norm.setChecked(True)
+
+        self.btn_plot_insitu = QPushButton("Plot Map")
+        self.btn_plot_insitu.setStyleSheet("background-color: #9C27B0; color: white; font-weight: bold;")
+        self.btn_plot_insitu.clicked.connect(self.update_insitu_plot)
+
+        fi.addRow("Plot Type:", self.combo_insitu_type)
+        fi.addRow("Color Map:", self.combo_insitu_cmap)
+        fi.addRow("", self.check_insitu_norm)
+        fi.addRow("", self.btn_plot_insitu)
+        ig.setLayout(fi)
+        l6.addWidget(ig)
+
+        # Kinetic Extraction
+        kg = QGroupBox("Kinetic / Thermal Extraction (Phase Transitions)")
+        fk = QFormLayout()
+
+        self.chk_kin1 = QCheckBox("Target 1 (2θ):")
+        self.chk_kin1.setChecked(True)
+        self.spin_kin_t1 = QDoubleSpinBox()
+        self.spin_kin_t1.setRange(0, 180)
+        self.spin_kin_t1.setValue(28.0)
+        hl_k1 = QHBoxLayout()
+        hl_k1.addWidget(self.chk_kin1)
+        hl_k1.addWidget(self.spin_kin_t1)
+
+        self.chk_kin2 = QCheckBox("Target 2 (2θ):")
+        self.spin_kin_t2 = QDoubleSpinBox()
+        self.spin_kin_t2.setRange(0, 180)
+        self.spin_kin_t2.setValue(32.0)
+        hl_k2 = QHBoxLayout()
+        hl_k2.addWidget(self.chk_kin2)
+        hl_k2.addWidget(self.spin_kin_t2)
+
+        self.chk_kin3 = QCheckBox("Target 3 (2θ):")
+        self.spin_kin_t3 = QDoubleSpinBox()
+        self.spin_kin_t3.setRange(0, 180)
+        self.spin_kin_t3.setValue(45.0)
+        hl_k3 = QHBoxLayout()
+        hl_k3.addWidget(self.chk_kin3)
+        hl_k3.addWidget(self.spin_kin_t3)
+
+        self.spin_kin_window = QDoubleSpinBox()
+        self.spin_kin_window.setRange(0.1, 5.0)
+        self.spin_kin_window.setValue(0.5)
+        self.spin_kin_window.setSingleStep(0.1)
+
+        self.btn_kin_extract = QPushButton("Extract Peak Evolution")
+        self.btn_kin_extract.setStyleSheet("background-color: #E91E63; color: white; font-weight: bold;")
+        self.btn_kin_extract.clicked.connect(self.extract_kinetics)
+
+        self.btn_export_kin = QPushButton("Export Kinetics Data (.csv)")
+        self.btn_export_kin.setStyleSheet("background-color: #607D8B; color: white; font-weight: bold;")
+        self.btn_export_kin.clicked.connect(self.export_kinetics_csv)
+
+        fk.addRow(hl_k1)
+        fk.addRow(hl_k2)
+        fk.addRow(hl_k3)
+        fk.addRow("Search Window (±2θ):", self.spin_kin_window)
+        fk.addRow(self.btn_kin_extract)
+        fk.addRow(self.btn_export_kin)
+        kg.setLayout(fk)
+        l6.addWidget(kg)
+        l6.addStretch()
+        self.tabs.addTab(t6, "6. In-Situ")
+
+    def _init_tab_rigid_body(self):
+        """Initialize the Rigid Body Importer tab."""
+        t7 = QWidget()
+        l7 = QVBoxLayout(t7)
+
+        rb_g = QGroupBox("3D Molecule Importer (MarvinSketch / XYZ)")
+        rb_f = QFormLayout()
+
+        self.btn_load_mol = QPushButton("Load 3D Molecule (.xyz, .pdb)")
+        self.btn_load_mol.setStyleSheet("background-color: #3F51B5; color: white; font-weight: bold; height: 35px;")
+        self.btn_load_mol.clicked.connect(self.load_molecule_rb)
+
+        self.spin_bond_tol = QDoubleSpinBox()
+        self.spin_bond_tol.setRange(0.5, 3.0)
+        self.spin_bond_tol.setValue(1.8)
+        self.spin_bond_tol.setSingleStep(0.1)
+
+        self.text_rb_out = QPlainTextEdit()
+        self.text_rb_out.setReadOnly(True)
+        self.text_rb_out.setStyleSheet(
+            "font-family: Monaco, Menlo, Consolas, 'Courier New', monospace; background-color: #2b2b2b; color: #a9b7c6; font-size: 12px;")
+
+        rb_f.addRow(self.btn_load_mol)
+        rb_f.addRow("Max Bond Distance Cutoff (Å):", self.spin_bond_tol)
+
+        lbl_rb_tip = QLabel(
+            "<i>Tip: Export your 3D models from MarvinSketch as .xyz. The generated script strictly applies 'restraint' penalties for TOPAS v7.</i>")
+        lbl_rb_tip.setStyleSheet("color: #666666;")
+
+        l7.addWidget(rb_g)
+        rb_g.setLayout(rb_f)
+        l7.addWidget(lbl_rb_tip)
+        l7.addWidget(QLabel("<b>Generated TOPAS Syntax (.inp):</b>"))
+        l7.addWidget(self.text_rb_out)
+        self.tabs.addTab(t7, "7. Rigid Body Importer")
+
+    def _init_plot_tabs(self):
+        """Initialize the plot tabs."""
+        self.plot_tabs = QTabWidget()
+
+        # Main XRD Pattern
+        tp1 = QWidget()
+        lp1 = QVBoxLayout(tp1)
+        self.figure = plt.figure(layout="constrained")
+        self.figure.patch.set_facecolor('white')
+        self.canvas = FigureCanvas(self.figure)
+        self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.canvas.setFocus()
+        self.canvas.installEventFilter(self)
+        self.ax = self.figure.add_subplot(111)
+        self.toolbar = NavigationToolbar(self.canvas, self)
+        self.toolbar.home = self.home
+        self.canvas.mpl_connect('button_press_event', self.on_click)
+        self.canvas.mpl_connect('button_release_event', self.on_release)
+        self.canvas.mpl_connect('scroll_event', self.on_scroll)
+#        self.canvas.mpl_connect('key_press_event', self.on_key_press)
+        self.canvas.mpl_connect('motion_notify_event', self.on_mouse_move)
+        self.canvas.mpl_connect('figure_enter_event', lambda event: self.canvas.setFocus())
+        lp1.addWidget(self.toolbar)
+        lp1.addWidget(self.canvas)
+        self.plot_tabs.addTab(tp1, "Main XRD Pattern")
+
+        # W-H Plot
+        tp2 = QWidget()
+        lp2 = QVBoxLayout(tp2)
+        self.fig_wh = plt.figure(layout="constrained")
+        self.fig_wh.patch.set_facecolor('white')
+        self.canvas_wh = FigureCanvas(self.fig_wh)
+        self.ax_wh = self.fig_wh.add_subplot(111)
+        self.toolbar_wh = NavigationToolbar(self.canvas_wh, self)
+        lp2.addWidget(self.toolbar_wh)
+        lp2.addWidget(self.canvas_wh)
+        self.plot_tabs.addTab(tp2, "W-H Plot")
+
+        # In-Situ Map
+        tp3 = QWidget()
+        lp3 = QVBoxLayout(tp3)
+        self.figure_insitu = plt.figure(layout="constrained")
+        self.figure_insitu.patch.set_facecolor('white')
+        self.canvas_insitu = FigureCanvas(self.figure_insitu)
+        self.toolbar_insitu = NavigationToolbar(self.canvas_insitu, self)
+        self.canvas_insitu.mpl_connect('button_press_event', self.on_insitu_click)
+        lp3.addWidget(self.toolbar_insitu)
+        lp3.addWidget(self.canvas_insitu)
+        self.plot_tabs.addTab(tp3, "In-Situ / 3D Maps")
+
+        # Kinetic Evolution
+        tp4 = QWidget()
+        lp4 = QVBoxLayout(tp4)
+        self.fig_kin = plt.figure(layout="constrained")
+        self.fig_kin.patch.set_facecolor('white')
+        self.canvas_kin = FigureCanvas(self.fig_kin)
+        self.ax_kin1 = self.fig_kin.add_subplot(111)
+        self.toolbar_kin = NavigationToolbar(self.canvas_kin, self)
+        lp4.addWidget(self.toolbar_kin)
+        lp4.addWidget(self.canvas_kin)
+        self.plot_tabs.addTab(tp4, "Kinetic Evolution")
+
+    # ============================================================
+    # Database Update Methods
+    # ============================================================
+
+    def _compute_db_label_stats(self, db_paths):
+        """Pure I/O, no Qt widget access -- safe to call from a background thread
+        (used by StartupStatsWorker so the main window can show up immediately
+        instead of blocking on COUNT(*) over a multi-hundred-thousand-row database
+        before the first paint). Returns (total_rows, total_patterns, valid_dbs,
+        existing_db_paths)."""
+        total_rows = 0
+        total_patterns = 0
+        valid_dbs = []
+
+        for db in db_paths:
+            try:
+                conn = sqlite3.connect(db)
+                c = conn.cursor()
+                c.execute("PRAGMA table_info(id)")
+                cols = [r[1] for r in c.fetchall()]
+
+                has_blob_col = 'peaks_blob' in cols
+                has_dvalue_col = 'dvalue' in cols
+
+                c.execute("SELECT COUNT(*) FROM id")
+                rows = int(c.fetchone()[0])
+
+                # Count by whatever SearchMatchWorker actually uses to consider a row
+                # searchable (peaks_blob first, dvalue as the legacy fallback), not by
+                # the has_pattern bookkeeping flag. The flag can drift out of sync with
+                # the real data (e.g. rows written by an external import script), which
+                # previously made this label under-report how much of the database is
+                # actually usable in Search-Match.
+                pats = 0
+                if has_blob_col and has_dvalue_col:
+                    c.execute(
+                        "SELECT COUNT(*) FROM id WHERE peaks_blob IS NOT NULL "
+                        "OR (dvalue IS NOT NULL AND TRIM(dvalue) != '')")
+                    pats = int(c.fetchone()[0])
+                elif has_blob_col:
+                    c.execute("SELECT COUNT(*) FROM id WHERE peaks_blob IS NOT NULL")
+                    pats = int(c.fetchone()[0])
+                elif has_dvalue_col:
+                    c.execute("SELECT COUNT(*) FROM id WHERE dvalue IS NOT NULL AND TRIM(dvalue) != ''")
+                    pats = int(c.fetchone()[0])
+
+                conn.close()
+                total_rows += rows
+                total_patterns += pats
+                valid_dbs.append(f"{os.path.basename(db)}: {pats}/{rows} phases with XRPD")
+            except Exception as e:
+                print(f"Error updating DB labels for {db}: {e}")
+                continue
+
+        existing_db_paths = [p for p in db_paths if os.path.exists(p)]
+        return total_rows, total_patterns, valid_dbs, existing_db_paths
+
+    def _apply_db_label_stats(self, total_rows, total_patterns, valid_dbs, silent=True):
+        """The Qt-widget-touching half of what update_db_labels used to do in one
+        piece -- must run on the main thread."""
+        db_text = ""
+        if valid_dbs:
+            db_text = f"Loaded DBs ({len(valid_dbs)}): " + " | ".join(valid_dbs)
+
+        if self.str_folders:
+            str_text = " | STR: " + " | ".join([os.path.basename(f) for f in self.str_folders])
+            db_text = db_text + str_text if db_text else str_text
+
+        if db_text:
+            self.lbl_dbs.setText(db_text)
+            self.lbl_dbs.setStyleSheet(
+                "color: #1b5e20; font-style: italic; font-weight: bold;" if total_patterns > 0 else "color: #8d6e63; font-style: italic; font-weight: bold;")
+        else:
+            self.lbl_dbs.setText("No DBs loaded")
+            self.lbl_dbs.setStyleSheet("color: #555; font-style: italic; font-weight: bold;")
+
+        if hasattr(self, 'btn_run_search'):
+            self.btn_run_search.setEnabled(total_patterns > 0)
+
+        if not silent:
+            QMessageBox.information(self, "Databases",
+                                    f"Databases ready. Total rows: {total_rows}. XRPD-functional phases: {total_patterns}.")
+
+    def update_db_labels(self, silent=True):
+        """Update the database labels in the UI. Synchronous -- fine for the
+        existing call sites (all triggered by an explicit user action like loading
+        a database or finishing a sync), unlike the very first call at startup,
+        which now goes through StartupStatsWorker instead so the window isn't
+        blocked on it. See _compute_db_label_stats/_apply_db_label_stats."""
+        total_rows, total_patterns, valid_dbs, existing_db_paths = self._compute_db_label_stats(self.db_paths)
+        self.db_paths = existing_db_paths
+        self.settings.setValue("db_paths", self.db_paths)
+        self._apply_db_label_stats(total_rows, total_patterns, valid_dbs, silent=silent)
+
+    def _on_startup_stats_ready(self, total_rows, total_patterns, valid_dbs, existing_db_paths):
+        """Slot for StartupStatsWorker.finished_stats -- applies the results the
+        background thread computed, on the main thread where touching self.lbl_dbs
+        and friends is actually safe."""
+        self.db_paths = existing_db_paths
+        self.settings.setValue("db_paths", self.db_paths)
+        self._apply_db_label_stats(total_rows, total_patterns, valid_dbs, silent=True)
+        if self._startup_stats_worker is not None:
+            self._startup_stats_worker.wait()
+            self._startup_stats_worker.deleteLater()
+            self._startup_stats_worker = None
+
+    def start_incremental_update(self):
+        """Start incremental update with optimized parameters."""
+        if not self.db_paths:
+            reply = QMessageBox.question(
+                self,
+                "No Database Loaded",
+                "No database is currently loaded.\n\n"
+                "Do you want to create a new, empty database and start the incremental update?\n"
+                "This will download all COD structures (may take days).",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+            new_db_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Save New Database As",
+                "new_cod_database.sqlite",
+                "SQLite Database (*.sqlite *.db *.sq)"
+            )
+            if not new_db_path:
+                return
+
+            try:
+                conn = sqlite3.connect(new_db_path)
+                cur = conn.cursor()
+                cur.execute("""
+                            CREATE TABLE id
+                            (
+                                id               INTEGER PRIMARY KEY,
+                                chemical_formula TEXT,
+                                mineralname      TEXT,
+                                dvalue           TEXT,
+                                intensita        TEXT,
+                                n                INTEGER,
+                                cif              TEXT,
+                                peaks_blob       BLOB,
+                                has_pattern      INTEGER DEFAULT 0
+                            )
+                            """)
+                conn.commit()
+                conn.close()
+
+                self.db_paths.append(new_db_path)
+                self.settings.setValue("db_paths", self.db_paths)
+                self.update_db_labels(silent=False)
+
+            except Exception as e:
+                QMessageBox.critical(self, "Error", f"Failed to create database:\n{e}")
+                return
+
+        # Select database to update
+        if len(self.db_paths) == 1:
+            db_path = self.db_paths[0]
+        else:
+            items = [os.path.basename(p) for p in self.db_paths]
+            item, ok = QInputDialog.getItem(
+                self,
+                "Select Database",
+                "Choose the database to update:",
+                items, 0, False
+            )
+            if not ok:
+                return
+            idx = items.index(item)
+            db_path = self.db_paths[idx]
+
+        # Update options dialog
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Update Options")
+        layout = QVBoxLayout(dialog)
+
+        # Show the current checkpoint so it's obvious this run RESUMES rather
+        # than starts over -- this was previously invisible, which is why
+        # users could not tell whether progress was actually being kept.
+        #
+        # Fetched in a background thread rather than with a synchronous
+        # sqlite3.connect() here: even with a short busy-timeout, the plain
+        # disk read on a multi-GB file can itself stall for a moment while
+        # StartupStatsWorker is still busy with the same file right after
+        # launch, and that stall alone was enough to trigger macOS's
+        # "Application Not Responding" banner. The dialog shows a placeholder
+        # and updates itself once the background read completes.
+        checkpoint_state = {'id': None, 'date': None}
+        checkpoint_lbl = QLabel("Checking current sync checkpoint...")
+        checkpoint_lbl.setStyleSheet("color: #666; padding: 4px;")
+        checkpoint_lbl.setWordWrap(True)
+        layout.addWidget(checkpoint_lbl)
+
+        def _on_checkpoint_ready(cp_id, cp_date):
+            checkpoint_state['id'] = cp_id
+            checkpoint_state['date'] = cp_date
+            if cp_id:
+                checkpoint_lbl.setText(
+                    f"<b>Resuming from checkpoint:</b> COD ID {int(cp_id):,} "
+                    f"(last synced {cp_date or 'unknown date'}).<br>"
+                    "Only entries newer than this will be considered."
+                )
+                checkpoint_lbl.setStyleSheet("color: #1b5e20; padding: 4px;")
+            else:
+                checkpoint_lbl.setText(
+                    "<b>No checkpoint yet</b> -- this run will scan the COD database from the beginning."
+                )
+                checkpoint_lbl.setStyleSheet("color: #8d6e63; padding: 4px;")
+
+        self._checkpoint_fetch_worker = CheckpointFetchWorker(db_path)
+        self._checkpoint_fetch_worker.result_ready.connect(_on_checkpoint_ready)
+        self._checkpoint_fetch_worker.start()
+
+        # Entry limit
+        limit_layout = QHBoxLayout()
+        limit_label = QLabel("Entry limit (0 = all new COD entries, can take many hours):")
+        limit_spin = QSpinBox()
+        limit_spin.setRange(0, 1000000)
+        limit_spin.setValue(5000)
+        limit_layout.addWidget(limit_label)
+        limit_layout.addWidget(limit_spin)
+        layout.addLayout(limit_layout)
+
+        # Batch size
+        batch_layout = QHBoxLayout()
+        batch_label = QLabel("Batch size (10-100):")
+        batch_spin = QSpinBox()
+        batch_spin.setRange(10, 100)
+        batch_spin.setValue(50)
+        batch_layout.addWidget(batch_label)
+        batch_layout.addWidget(batch_spin)
+        layout.addLayout(batch_layout)
+
+        # Number of workers. Capped at 8 previously regardless of the actual
+        # machine, which left multi-core machines (e.g. 14 cores) unable to
+        # use more than 8 -- now scales with cpu_count() instead.
+        max_workers_allowed = max(8, cpu_count())
+        workers_layout = QHBoxLayout()
+        workers_label = QLabel(f"Parallel workers (1-{max_workers_allowed}):")
+        workers_spin = QSpinBox()
+        workers_spin.setRange(1, max_workers_allowed)
+        workers_spin.setValue(min(8, cpu_count()))
+        workers_layout.addWidget(workers_label)
+        workers_layout.addWidget(workers_spin)
+        layout.addLayout(workers_layout)
+
+        # Buttons
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok |
+            QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            self._checkpoint_fetch_worker = None
+            return
+
+        # By the time the user has read the dialog and clicked OK, the
+        # background checkpoint read (bounded internally to ~0.5s of actual
+        # DB contention) has almost always already finished. This wait is
+        # just a safety net for the rare case it hasn't, capped short enough
+        # to never itself cause a "not responding" stall.
+        if self._checkpoint_fetch_worker is not None and self._checkpoint_fetch_worker.isRunning():
+            self._checkpoint_fetch_worker.wait(800)
+        self._checkpoint_fetch_worker = None
+
+        limit = limit_spin.value()
+        batch_size = batch_spin.value()
+        workers = workers_spin.value()
+
+        # Confirmation
+        time_est = self._estimate_time(limit, batch_size)
+        checkpoint_id, checkpoint_date = checkpoint_state['id'], checkpoint_state['date']
+        if checkpoint_id:
+            checkpoint_note = f"Resuming from COD ID {int(checkpoint_id):,} (checkpoint from {checkpoint_date or 'unknown date'}) -- not starting over."
+        else:
+            checkpoint_note = "No checkpoint yet -- this will scan from the beginning of the COD database."
+        msg = (
+            f"Update parameters:\n\n"
+            f"Database: {os.path.basename(db_path)}\n"
+            f"Checkpoint: {checkpoint_note}\n"
+            f"Limit: {'Unlimited' if limit == 0 else limit}\n"
+            f"Batch size: {batch_size} CIFs\n"
+            f"Workers: {workers}\n\n"
+            f"Estimated time: {time_est}\n\n"
+            "The updater compares the online COD ID list with this database and processes only missing entries. "
+            "It resumes automatically from the checkpoint above -- you do NOT need to reset it between runs. "
+            "Only use 'Reset Sync Checkpoint' if you specifically want to force a full re-scan from ID 0, "
+            "which can take many hours."
+        )
+
+        reply = QMessageBox.question(
+            self,
+            "Confirm Update",
+            msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        # Start the worker
+        self.btn_incremental_update.setEnabled(False)
+        self.btn_build_local_cifs.setEnabled(False)
+        self.btn_abort_sync.setEnabled(True)
+        self.db_progress.setValue(0)
+
+        self._incremental_worker = CODIncrementalUpdaterWorker(
+            db_path,
+            limit=limit,
+            batch_size=batch_size,
+            workers=workers
+        )
+        self._incremental_worker.progress.connect(self.on_incremental_progress)
+        self._incremental_worker.finished_update.connect(self.on_incremental_finished)
+        self._incremental_worker.error.connect(self.on_incremental_error)
+        self._incremental_worker.reload_request.connect(lambda: self.update_db_labels(silent=True))
+        self._incremental_worker.start()
+
+    def _estimate_time(self, limit, batch_size):
+        """Estimate time needed for the update."""
+        if limit == 0:
+            return "depends on how many COD entries are missing; the first full sync can take many hours, later syncs should be much faster"
+
+        # Rough estimate: ~2 seconds per CIF with batch processing
+        seconds = limit * 2 / batch_size
+
+        if seconds < 60:
+            return f"{int(seconds)} seconds"
+        elif seconds < 3600:
+            minutes = int(seconds / 60)
+            return f"{minutes} minute{'s' if minutes > 1 else ''}"
+        else:
+            hours = int(seconds / 3600)
+            minutes = int((seconds % 3600) / 60)
+            return f"{hours} hour{'s' if hours > 1 else ''} and {minutes} minute{'s' if minutes > 1 else ''}"
+
+    def on_incremental_progress(self, current, total, message):
+        """Handle incremental update progress."""
+        if total > 0:
+            self.db_progress.setValue(int(current / total * 100))
+        self.btn_incremental_update.setText(message[:40])
+        self._show_status(message)
+
+        # Update DB labels more frequently (every 100 entries)
+        if current % 100 == 0 or current == total:
+            self.update_db_labels(silent=True)
+            QApplication.processEvents()
+
+    def on_incremental_finished(self, added, failed, message):
+        """Handle incremental update completion."""
+        print(f"DEBUG: on_incremental_finished called with added={added}, failed={failed}")
+        print(f"DEBUG: message={message}")
+
+        self.btn_incremental_update.setEnabled(True)
+        self.btn_build_local_cifs.setEnabled(True)
+        self.btn_abort_sync.setEnabled(False)
+        self.db_progress.setValue(100)
+
+        self.btn_incremental_update.setText("Incremental Update from COD")
+        self._show_status("Incremental update finished.", 5000)
+        QMessageBox.information(self, "COD Incremental Update", message)
+
+        self.update_db_labels(silent=True)
+
+        if added > 0:
+            for db_path in self.db_paths:
+                try:
+                    self.migrate_database_to_compact(db_path)
+                except Exception as e:
+                    print(f"Migration error after incremental: {e}")
+
+        self._incremental_worker = None
+        QApplication.processEvents()
+
+    def on_incremental_error(self, err_msg):
+        """Handle incremental update error."""
+        print(f"Incremental error: {err_msg}")
+
+        self.btn_incremental_update.setEnabled(True)
+        self.btn_build_local_cifs.setEnabled(True)
+        self.btn_abort_sync.setEnabled(False)
+        self.db_progress.setValue(0)
+
+        self.btn_incremental_update.setText("Incremental Update from COD")
+        self.update_db_labels(silent=True)
+        self._show_status("Incremental update stopped.")
+        self._incremental_worker = None
+
+        if "paused by user" in err_msg.lower() or "interrupted by user" in err_msg.lower():
+            try:
+                entry_count = self._get_db_entry_count()
+                info_msg = f"The update was stopped by the user.\n\nProgress has been saved. Current database has {entry_count} entries.\nRestart the update to continue."
+            except Exception:
+                info_msg = "The update was stopped by the user.\n\nProgress has been saved. Restart the update to continue."
+            QMessageBox.information(self, "Update Interrupted", info_msg)
+        else:
+            QMessageBox.warning(self, "Incremental Update Error", err_msg)
+
+    # ============================================================
+    # Event Handlers
+    # ============================================================
+
+    def on_header_clicked(self, logicalIndex):
+        """Handle table header click."""
+        if logicalIndex == 0:
+            self.table.selectAll()
+
+    def on_cell_changed(self, row, col):
+        """Handle table cell changes."""
+        if col == 0:
+            sel_rows = {it.row() for it in self.table.selectedItems()}
+            if row in sel_rows and len(sel_rows) > 1:
+                state = self.table.item(row, 0).checkState()
+                self.table.blockSignals(True)
+                for r in sel_rows:
+                    if r != row:
+                        self.table.item(r, 0).setCheckState(state)
+                self.table.blockSignals(False)
+        self.update_plot_keep_zoom()
+        self.update_peak_confirmation_banner()
+
+    def on_rad_changed(self):
+        """Handle radiation combo box change."""
+        txt = self.combo_rad.currentText()
+        self.spin_lambda.setEnabled("User Defined" in txt)
+        if "User Defined" not in txt:
+            self.spin_lambda.setValue(float(txt.split("(")[1].split(" ")[0]))
+
+    # ============================================================
+    # Drag and Drop Handlers
+    # ============================================================
+
+    def dragEnterEvent(self, event):
+        """Handle drag enter event."""
+        if event.mimeData().hasUrls():
+            event.accept()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        """Handle drop event."""
+        files = [u.toLocalFile() for u in event.mimeData().urls()]
+        if not files:
+            return
+        mol_exts = ['.mol', '.xyz', '.pdb']
+        mol_files = [f for f in files if any(f.lower().endswith(ext) for ext in mol_exts)]
+        xrd_files = [f for f in files if not any(f.lower().endswith(ext) for ext in mol_exts)]
+        if mol_files:
+            self.process_molecule_file(mol_files[0])
+        if xrd_files:
+            if len(self.datasets) > 0:
+                reply = QMessageBox.question(self, "Workspace",
+                                             "Clear the existing workspace before loading new files?\n\nYes: Starts a new project.\nNo: Appends to existing files.",
+                                             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+                if reply == QMessageBox.StandardButton.Yes:
+                    self.clear_all_workspace()
+            self.process_loaded_files(xrd_files)
+
+    # ============================================================
+    # Data Loading Methods
+    # ============================================================
+
+    def load_data(self):
+        """Load XRD data files via file dialog."""
+        last_dir = self.settings.value("last_dir", "")
+        files, _ = QFileDialog.getOpenFileNames(self, "Open XRD Data", last_dir,
+                                                "XRD Data (*.xyd *.xy *.xye *.txt *.csv *.dat *.raw);;All Files (*)",
+                                                options=QFileDialog.Option.DontUseNativeDialog)
+        if files:
+            self.settings.setValue("last_dir", os.path.dirname(files[0]))
+            if len(self.datasets) > 0:
+                reply = QMessageBox.question(self, "Workspace",
+                                             "Clear the existing workspace before loading new files?\n\nYes: Starts a new project.\nNo: Appends to existing files.",
+                                             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+                if reply == QMessageBox.StandardButton.Yes:
+                    self.clear_all_workspace()
+            self.process_loaded_files(files)
+
+    def clear_all_workspace(self):
+        """Clear all loaded data and reset workspace."""
+        self.datasets.clear()
+        self.confirmed_phases.clear()
+        self.search_results_memory.clear()
+        self._last_kinetics_data, self._last_pdf_data = None, None
+        self.table.setRowCount(0)
+        self.table_matches.setRowCount(0)
+        self.table_extracted_peaks.setRowCount(0)
+        self.table_rir.setRowCount(0)
+        self.table_micro.setRowCount(0)
+        self.table_fits.setRowCount(0)
+        self.list_confirmed.clear()
+        if self.overlay_lines:
+            self.overlay_lines.remove()
+            self.overlay_lines = None
+        self.ax.clear()
+        self.ax_wh.clear()
+        self.figure_insitu.clf()
+        if hasattr(self, 'fig_kin'):
+            self.fig_kin.clf()
+        self.update_combo_search()
+        self.canvas.draw_idle()
+        self.canvas_wh.draw_idle()
+        self.canvas_insitu.draw_idle()
+        if hasattr(self, 'canvas_kin'):
+            self.canvas_kin.draw_idle()
+
+    def process_loaded_files(self, files):
+        """Process a list of loaded data files."""
+        if not files:
+            return
+
+        # Expand file sets
+        expanded_files = set(files)
+        for f in files:
+            dir_name, base_name = os.path.dirname(f), os.path.basename(f)
+            match = re.search(r'^(.*?)_?(\d+)\.([a-zA-Z0-9]+)$', base_name)
+            if match:
+                prefix, _, ext = match.groups()
+                pattern = re.compile(rf'^{re.escape(prefix)}_?(\d+)\.{re.escape(ext)}$', re.IGNORECASE)
+                for fname in os.listdir(dir_name):
+                    if pattern.match(fname):
+                        expanded_files.add(os.path.join(dir_name, fname))
+
+        def natural_sort_key(s):
+            return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', s)]
+
+        sorted_files = sorted(list(expanded_files), key=natural_sort_key)
+
+        # Show radiation dialog if no data loaded
+        if len(self.datasets) == 0:
+            dialog = RadiationDialog()
+            dialog.combo_rad.setCurrentIndex(self.combo_rad.currentIndex())
+            dialog.spin_lambda.setValue(self.spin_lambda.value())
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                idx, lam_val = dialog.get_values()
+                self.combo_rad.blockSignals(True)
+                self.spin_lambda.blockSignals(True)
+                self.combo_rad.setCurrentIndex(idx)
+                self.spin_lambda.setValue(lam_val)
+                self.combo_rad.blockSignals(False)
+                self.spin_lambda.blockSignals(False)
+            else:
+                return
+
+        # Check for STOE data
+        has_stoe = any(f.lower().endswith('.raw') or f.lower().endswith('.xyd') for f in sorted_files)
+        if has_stoe:
+            self.spin_ka2_ratio.setValue(0.0)
+
+        # Load each file
+        standard_colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b']
+        for f in sorted_files:
+            name = os.path.basename(f)
+            try:
+                data = self.robust_text_parser(f)
+                color = standard_colors[len(self.datasets) % len(standard_colors)]
+                self.datasets.append({
+                    "x": data[:, 0], "y": data[:, 1], "y_orig": np.copy(data[:, 1]), "label": name, "color": color,
+                    "peak_x_vals": set(), "bg_anchors": [], "fits": []
+                })
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                chk = QTableWidgetItem()
+                chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                chk.setCheckState(Qt.CheckState.Checked)
+                self.table.setItem(row, 0, chk)
+                item_file = QTableWidgetItem(name)
+                item_file.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.table.setItem(row, 1, item_file)
+                self.table.setItem(row, 2, QTableWidgetItem(name))
+                btn_color = QPushButton("Color")
+                btn_color.setStyleSheet(f"background-color: {color}; color: white;")
+                btn_color.clicked.connect(self.pick_color_clicked)
+                self.table.setCellWidget(row, 3, btn_color)
+            except Exception as e:
+                QMessageBox.warning(self, "Error", f"Failed to load file {name}:\n{e}")
+
+        try:
+            self.table.cellChanged.disconnect()
+        except:
+            pass
+        self.table.cellChanged.connect(self.on_cell_changed)
+        self.update_combo_search()
+        self._keep_zoom = False
+        self.update_plot()
+
+    def remove_data(self):
+        """Remove selected dataset."""
+        current_row = self.table.currentRow()
+        if current_row >= 0:
+            self.datasets.pop(current_row)
+            self.table.removeRow(current_row)
+            self.clear_confirmed()
+            self.table_extracted_peaks.setRowCount(0)
+            self.table_rir.setRowCount(0)
+            self.table_micro.setRowCount(0)
+            self.update_combo_search()
+            self.update_plot()
+            if len(self.datasets) == 0:
+                self.clear_all_workspace()
+
+    def pick_color_clicked(self):
+        """Open color picker dialog for dataset color."""
+        btn = self.sender()
+        if btn:
+            idx = self.table.indexAt(btn.pos())
+            if idx.isValid():
+                row = idx.row()
+                color = QColorDialog.getColor()
+                if color.isValid():
+                    self.datasets[row]["color"] = color.name()
+                    btn.setStyleSheet(f"background-color: {color.name()}; color: white;")
+                    self.update_plot_keep_zoom()
+
+    def update_combo_search(self):
+        """Update combo boxes with dataset names."""
+        self.combo_search_ds.blockSignals(True)
+        self.combo_search_ds.clear()
+        self.combo_micro_ds.blockSignals(True)
+        self.combo_micro_ds.clear()
+        for ds in self.datasets:
+            label = ds["label"]
+            self.combo_search_ds.addItem(label)
+            self.combo_micro_ds.addItem(label)
+        self.combo_search_ds.blockSignals(False)
+        self.combo_micro_ds.blockSignals(False)
+
+    def robust_text_parser(self, filepath):
+        """Robust parser for various ASCII data formats."""
+        try:
+            return np.loadtxt(filepath)
+        except Exception:
+            x, y = [], []
+            with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) >= 2:
+                        try:
+                            x.append(float(parts[0]))
+                            y.append(float(parts[1]))
+                        except ValueError:
+                            pass
+            if x and y:
+                return np.column_stack((x, y))
+            raise ValueError("Data format not recognized. Ensure it is ASCII XY.")
+
+    # ============================================================
+    # Signal Processing Methods
+    # ============================================================
+
+    def apply_smoothing(self):
+        """Apply Savitzky-Golay smoothing to visible datasets."""
+        if not self.datasets:
+            return
+        window = self.spin_sg_w.value()
+        poly = self.spin_sg_p.value()
+        if window % 2 == 0:
+            QMessageBox.warning(self, "Parameter Error", "Window size must be an odd number.")
+            return
+        if poly >= window:
+            QMessageBox.warning(self, "Parameter Error", "Polynomial order must be < window size.")
+            return
+        try:
+            for i, ds in enumerate(self.datasets):
+                if not self.is_visible(i):
+                    continue
+                if len(ds["y"]) > window:
+                    ds["y"] = savgol_filter(ds["y"].flatten(), window_length=window, polyorder=poly)
+            self.update_plot_keep_zoom()
+        except Exception as e:
+            QMessageBox.critical(self, "Smoothing Error", f"Failed:\n{e}")
+
+    def apply_ka2_stripping(self):
+        """Apply Kα2 stripping using Rachinger method."""
+        if not self.datasets:
+            return
+        try:
+            rad_txt = self.combo_rad.currentText()
+            lam1 = self.spin_lambda.value()
+            lam2_dict = {"Cu": 1.54439, "Mo": 0.71359, "Co": 1.79285, "Ag": 0.56381}
+            lam2 = next((lam2_dict[k] for k in lam2_dict if k in rad_txt), None)
+            if not lam2:
+                QMessageBox.warning(self, "Not Supported", "Kα2 stripping requires standard radiation.")
+                return
+            ratio = self.spin_ka2_ratio.value()
+            if ratio == 0.0:
+                return
+            for i, ds in enumerate(self.datasets):
+                if not self.is_visible(i):
+                    continue
+                x_arr, y_arr = ds["x"].flatten(), ds["y"].flatten()
+                y_pure = _rachinger_vectorized(x_arr, y_arr, lam1, lam2, ratio)
+                ds["y"] = y_pure
+                ds["y_orig"] = np.copy(y_pure)
+            self.update_plot_keep_zoom()
+        except Exception as e:
+            QMessageBox.critical(self, "Stripping Error", f"Failed:\n{e}")
+
+    def apply_crop(self):
+        """Crop data to specified 2θ range."""
+        if not self.datasets:
+            return
+        c_min, c_max = self.spin_crop_min.value(), self.spin_crop_max.value()
+        if c_min >= c_max:
+            QMessageBox.warning(self, "Invalid Range", "Min must be less than Max.")
+            return
+        for ds in self.datasets:
+            if "x_orig" not in ds:
+                ds["x_orig"] = np.copy(ds["x"])
+            mask = (ds["x"] >= c_min) & (ds["x"] <= c_max)
+            if not np.any(mask):
+                continue
+            ds["x"], ds["y"] = ds["x"][mask], ds["y"][mask]
+            if "bg_anchors" in ds:
+                ds["bg_anchors"] = [pt for pt in ds["bg_anchors"] if c_min <= pt[0] <= c_max]
+            if "peak_x_vals" in ds:
+                ds["peak_x_vals"] = set(pt for pt in ds["peak_x_vals"] if c_min <= pt <= c_max)
+            if "fits" in ds:
+                ds["fits"] = [f for f in ds["fits"] if c_min <= f["x0"] <= c_max]
+            if "current_bg_line" in ds:
+                del ds["current_bg_line"]
+        self.table_fits.setRowCount(0)
+        self.update_plot()
+
+    def toggle_bg_view(self):
+        """Toggle background subtraction view."""
+        self._keep_zoom = False
+        self.update_plot()
+        self.toolbar.update()
+
+    def restore_original_data(self):
+        """Restore original raw data (undo all processing)."""
+        if not self.datasets:
+            return
+        for i, ds in enumerate(self.datasets):
+            if not self.is_visible(i):
+                continue
+            if "y_orig" in ds:
+                ds["y"] = np.copy(ds["y_orig"])
+            if "x_orig" in ds:
+                ds["x"] = np.copy(ds["x_orig"])
+            if "bg_anchors" in ds:
+                ds["bg_anchors"].clear()
+            if "current_bg_line" in ds:
+                del ds["current_bg_line"]
+        self.check_apply_bg.setChecked(False)
+        self._keep_zoom = False
+        self.update_plot()
+        self.toolbar.update()
+
+    def auto_find_bg(self):
+        """Automatically find background points."""
+        if not self.datasets:
+            return
+        self.check_apply_bg.setChecked(False)
+        for i, ds in enumerate(self.datasets):
+            if not self.is_visible(i):
+                continue
+            mask = ds["x"] > 0.001
+            x_raw, y_val = ds["x"][mask], ds["y"][mask]
+            window = max(1, len(y_val) // 20)
+            min_idx = [np.argmin(y_val[j:j+window]) + j for j in range(0, len(y_val)-window, window)]
+            ds["bg_anchors"] = [(x_raw[idx], y_val[idx]) for idx in min_idx]
+        self._keep_zoom = False
+        self.update_plot()
+        self.toolbar.update()
+
+    def clear_all_bg(self):
+        """Clear all background anchor points."""
+        if not self.datasets:
+            return
+        for ds in self.datasets:
+            ds["bg_anchors"].clear()
+        self.check_apply_bg.setChecked(False)
+        self._keep_zoom = False
+        self.update_plot()
+        self.toolbar.update()
+
+    def apply_snip_bg(self):
+        """Apply SNIP background subtraction."""
+        if not self.datasets:
+            return
+        n_iter = self.spin_snip_iter.value()
+        for i, ds in enumerate(self.datasets):
+            if not self.is_visible(i):
+                continue
+            mask = ds["x"] > 0.001
+            x_raw, y_raw = ds["x"][mask], ds["y"][mask]
+            bg = np.copy(y_raw)
+            for p in range(1, n_iter+1):
+                temp = np.copy(bg)
+                temp[p:-p] = np.minimum(bg[p:-p], (bg[:-2*p] + bg[2*p:]) / 2.0)
+                bg = temp
+            if len(bg) > 11:
+                bg = savgol_filter(bg, window_length=11, polyorder=2)
+            step = max(1, len(x_raw) // 60)
+            ds["bg_anchors"] = [(x_raw[idx], bg[idx]) for idx in range(0, len(x_raw), step)]
+            if (x_raw[-1], bg[-1]) not in ds["bg_anchors"]:
+                ds["bg_anchors"].append((x_raw[-1], bg[-1]))
+        self.check_apply_bg.setChecked(True)
+        self.combo_bg_method.setCurrentText("Cubic Spline")
+        self._keep_zoom = False
+        self.update_plot()
+        self.toolbar.update()
+
+    def calculate_crystallinity(self):
+        """Calculate crystallinity percentage from background."""
+        if not self.datasets:
+            return
+        res = ""
+        for i, ds in enumerate(self.datasets):
+            if not self.is_visible(i):
+                continue
+            if "current_bg_line" not in ds:
+                continue
+            x_arr = np.asarray(ds.get("x", []), dtype=float).flatten()
+            y_src = np.asarray(ds.get("y", ds.get("y_orig", [])), dtype=float).flatten()
+            y_bg = np.asarray(ds.get("current_bg_line", []), dtype=float).flatten()
+            min_len = min(len(x_arr), len(y_src), len(y_bg))
+            if min_len == 0:
+                continue
+            x_arr = x_arr[:min_len]
+            y_src = y_src[:min_len]
+            y_bg = y_bg[:min_len]
+            mask = x_arr > 0.001
+            if np.count_nonzero(mask) < 2:
+                continue
+            x = x_arr[mask]
+            y_tot = y_src[mask]
+            y_bg = y_bg[mask]
+            try:
+                area_tot = np.trapezoid(y_tot, x)
+                area_bg = np.trapezoid(y_bg, x)
+            except AttributeError:
+                area_tot = np.trapz(y_tot, x)
+                area_bg = np.trapz(y_bg, x)
+            if area_tot > 0:
+                cryst = max(0.0, min(100.0, ((area_tot - area_bg) / area_tot) * 100.0))
+                res += f"{ds['label']}: {cryst:.1f}%\n"
+        if res:
+            QMessageBox.information(self, "Crystallinity Degree", f"Crystalline Phase Percentage:\n\n{res}")
+        else:
+            QMessageBox.warning(self, "Missing Data", "Please fit a background line first.")
+
+    def auto_find_peaks(self):
+        """Automatically find peaks in the visible datasets."""
+        if not self.datasets:
+            return
+        prom, search_min, search_max = self.spin_peak_prom.value(), self.spin_peak_min.value(), self.spin_peak_max.value()
+        for i, ds in enumerate(self.datasets):
+            if not self.is_visible(i):
+                continue
+            base_mask = ds["x"] > 0.001
+            x_raw, y_val = ds["x"][base_mask], np.copy(ds["y"][base_mask])
+            if self.check_apply_bg.isChecked() and "current_bg_line" in ds:
+                y_val = np.maximum(y_val - ds["current_bg_line"], 0)
+            range_mask = (x_raw >= search_min) & (x_raw <= search_max)
+            x_search, y_search = x_raw[range_mask], y_val[range_mask]
+            peaks_idx, _ = find_peaks(y_search, prominence=prom)
+            ds["peak_x_vals"] = set(x_search[peaks_idx])
+        self.update_plot_keep_zoom()
+
+    def clear_all_peaks(self):
+        """Clear all detected peaks."""
+        if not self.datasets:
+            return
+        for ds in self.datasets:
+            ds["peak_x_vals"].clear()
+        self.update_plot_keep_zoom()
+
+    def _count_confirmed_peaks(self, ds):
+        """Count confirmed peaks in a dataset."""
+        peaks = ds.get('peak_x_vals', set()) if isinstance(ds, dict) else set()
+        return len(peaks) if peaks is not None else 0
+
+    def update_peak_confirmation_banner(self):
+        """Update the peak confirmation banner."""
+        if not hasattr(self, 'lbl_peak_confirmation'):
+            return
+        idx = self.combo_search_ds.currentIndex() if hasattr(self, 'combo_search_ds') else -1
+        if idx < 0 or idx >= len(self.datasets):
+            self.lbl_peak_confirmation.setText('Peak extraction: no dataset selected.')
+            self.lbl_peak_confirmation.setStyleSheet('background-color: #eceff1; color: #37474f; border: 1px solid #cfd8dc; padding: 6px; font-weight: bold;')
+            return
+        ds = self.datasets[idx]
+        n = self._count_confirmed_peaks(ds)
+        if n > 0:
+            self.lbl_peak_confirmation.setText(f'Peak extraction confirmed: {n} peaks ready for Search-Match.')
+            self.lbl_peak_confirmation.setStyleSheet('background-color: #e8f5e9; color: #1b5e20; border: 1px solid #a5d6a7; padding: 6px; font-weight: bold;')
+        else:
+            self.lbl_peak_confirmation.setText('Peak extraction: no peaks confirmed yet.')
+            self.lbl_peak_confirmation.setStyleSheet('background-color: #fff3cd; color: #7a4f01; border: 1px solid #ffe69c; padding: 6px; font-weight: bold;')
+
+    def confirm_extracted_peaks(self):
+        """Confirm extracted peaks for Search-Match."""
+        idx = self.combo_search_ds.currentIndex()
+        if idx < 0 or idx >= len(self.datasets):
+            return QMessageBox.information(self, 'Peaks', 'Select a dataset first in Tab 3.')
+        ds = self.datasets[idx]
+        n = self._count_confirmed_peaks(ds)
+        self.update_peak_confirmation_banner()
+        if n <= 0:
+            return QMessageBox.information(self, 'Peaks', 'No extracted peaks were found for the selected dataset. Run automatic extraction or add peaks manually first.')
+        QMessageBox.information(self, 'Peaks confirmed', f'{n} peaks were confirmed and will be used by Search-Match.')
+
+    def _get_search_match_peaks(self, ds):
+        """Get peaks formatted for Search-Match."""
+        lam = self.spin_lambda.value()
+        x_raw = ds["current_x_raw"] if "current_x_raw" in ds else ds["x"]
+        if self.check_apply_bg.isChecked() and "current_bg_subtracted_y" in ds:
+            y_val = np.asarray(ds["current_bg_subtracted_y"], dtype=float)
+        else:
+            y_val = np.asarray(ds["y"][ds["x"] > 0.001], dtype=float)
+        peaks_data = []
+        for p_x in sorted(ds.get("peak_x_vals", set())):
+            p_idx = int(np.argmin(np.abs(x_raw - p_x)))
+            intensity = float(y_val[p_idx]) if 0 <= p_idx < len(y_val) else 0.0
+            if intensity <= 0:
+                continue
+            theta_rad = np.radians(p_x / 2.0)
+            if theta_rad > 0:
+                d_space = lam / (2.0 * np.sin(theta_rad))
+                peaks_data.append((p_x, d_space, intensity))
+        if not peaks_data:
+            return []
+        max_int = max(item[2] for item in peaks_data)
+        if max_int <= 0:
+            return []
+        enriched = []
+        for twotheta, d_space, intensity in sorted(peaks_data, key=lambda item: item[0]):
+            rel_int = (intensity / max_int) * 100.0
+            enriched.append((float(twotheta), float(d_space), float(intensity), float(rel_int)))
+        return enriched
+
+    def populate_peak_table(self):
+        """Populate the peak table with extracted peaks."""
+        idx = self.combo_search_ds.currentIndex()
+        if idx < 0 or idx >= len(self.datasets):
+            return
+        ds = self.datasets[idx]
+        if not ds["peak_x_vals"]:
+            return QMessageBox.information(self, "No Peaks", "Please detect or add peaks in the Analysis tab first.")
+        peaks_data = self._get_search_match_peaks(ds)
+        if not peaks_data:
+            return QMessageBox.information(self, "No Peaks", "Peak extraction did not produce valid search peaks.")
+        ds["extracted_d_spacings"] = []
+        self.table_extracted_peaks.setRowCount(0)
+        for twotheta, d_space, intensity, rel_int in peaks_data:
+            ds["extracted_d_spacings"].append((d_space, rel_int))
+            row = self.table_extracted_peaks.rowCount()
+            self.table_extracted_peaks.insertRow(row)
+            self.table_extracted_peaks.setItem(row, 0, QTableWidgetItem(f"{twotheta:.3f}"))
+            self.table_extracted_peaks.setItem(row, 1, QTableWidgetItem(f"{d_space:.4f}"))
+            self.table_extracted_peaks.setItem(row, 2, QTableWidgetItem(f"{intensity:.1f}"))
+            self.table_extracted_peaks.setItem(row, 3, QTableWidgetItem(f"{rel_int:.1f}"))
+
+    def _reset_search_match_button(self):
+        """Reset the Search-Match button to default state."""
+        self.btn_run_search.setText("Run Search (All Peaks)")
+        self.btn_run_search.setEnabled(True)
+        self.btn_run_search.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; height: 35px;")
+
+    def on_search_match_progress(self, message):
+        """Handle Search-Match progress updates."""
+        self.btn_run_search.setText(message if len(message) <= 48 else message[:45] + "...")
+        self.statusBar().showMessage(message, 2000)
+
+    def on_search_match_finished(self, results, summary):
+        """Handle Search-Match completion."""
+        self.table_matches.setRowCount(0)
+        self.search_results_memory.clear()
+
+        for name, score, cod_id, d_arr, i_arr in results:
+            row = self.table_matches.rowCount()
+            self.table_matches.insertRow(row)
+            self.table_matches.setItem(row, 0, QTableWidgetItem(name))
+            self.table_matches.setItem(row, 1, QTableWidgetItem(f"{score:.1f}%"))
+            self.search_results_memory[name] = (d_arr, i_arr, cod_id)
+
+        # Properly clean up the worker
+        if hasattr(self, 'search_match_worker') and self.search_match_worker is not None:
+            # Disconnect signals to avoid any further calls
+            try:
+                self.search_match_worker.progress.disconnect()
+                self.search_match_worker.finished.disconnect()
+                self.search_match_worker.error.disconnect()
+            except:
+                pass
+
+            # Wait for the thread to finish
+            if self.search_match_worker.isRunning():
+                self.search_match_worker.wait()
+
+            # Delete the worker
+            self.search_match_worker.deleteLater()
+            self.search_match_worker = None
+
+        self._reset_search_match_button()
+        self.statusBar().showMessage(summary, 5000)
+
+        if not results:
+            QMessageBox.information(self, "No Match", "No phases matched the extracted peaks.")
+
+    def on_search_match_error(self, err_msg):
+        """Handle Search-Match errors."""
+        # Properly clean up the worker
+        if hasattr(self, 'search_match_worker') and self.search_match_worker is not None:
+            try:
+                self.search_match_worker.progress.disconnect()
+                self.search_match_worker.finished.disconnect()
+                self.search_match_worker.error.disconnect()
+            except:
+                pass
+
+            if self.search_match_worker.isRunning():
+                self.search_match_worker.wait()
+
+            self.search_match_worker.deleteLater()
+            self.search_match_worker = None
+
+        self._reset_search_match_button()
+        self.statusBar().showMessage("Search-Match failed.", 5000)
+        QMessageBox.warning(self, "Search Error", f"An error occurred:\n{err_msg}")
+
+    def run_search_match(self):
+        """Run Search-Match against loaded databases."""
+        if not self.db_paths:
+            return QMessageBox.warning(self, "Missing Database", "Please load at least one SQLite database first!")
+
+        # Clean up any previous worker
+        if hasattr(self, 'search_match_worker') and self.search_match_worker is not None:
+            if self.search_match_worker.isRunning():
+                self.search_match_worker.stop()
+                self.search_match_worker.wait()
+            self.search_match_worker.deleteLater()
+            self.search_match_worker = None
+
+        self.table_matches.setRowCount(0)
+        self.search_results_memory.clear()
+
+        idx = self.combo_search_ds.currentIndex()
+        if idx < 0 or idx >= len(self.datasets):
+            return
+
+        ds = self.datasets[idx]
+        if "peak_x_vals" not in ds or not ds["peak_x_vals"]:
+            return QMessageBox.information(self, "No Peaks", "No peaks to search. Extract peaks first.")
+
+        exp_2th_array = np.array(list(ds["peak_x_vals"]))
+        exp_int_array = np.array([1.0] * len(exp_2th_array))
+        tol_2th = self.spin_2th_tol.value()
+        lam = self.spin_lambda.value()
+        inc_els = [x for x in self.input_include_els.text().replace(' ', '').split(',') if x]
+        exc_els = [x for x in self.input_exclude_els.text().replace(' ', '').split(',') if x]
+
+        self.btn_run_search.setText("Searching...")
+        self.btn_run_search.setEnabled(False)
+        self.btn_run_search.setStyleSheet(
+            "QPushButton { background-color: #FF9800; color: white; font-weight: bold; height: 35px; } QPushButton:disabled { background-color: #FF9800; color: white; }")
+        QApplication.processEvents()
+
+        self.search_match_worker = SearchMatchWorker(
+            exp_2th_array,
+            exp_int_array,
+            self.db_paths,
+            tol_2th,
+            lam,
+            include_elements=inc_els,
+            exclude_elements=exc_els
+        )
+        self.search_match_worker.progress.connect(self.on_search_match_progress)
+        self.search_match_worker.finished.connect(self.on_search_match_finished)
+        self.search_match_worker.error.connect(self.on_search_match_error)
+        self.search_match_worker.start()
+
+    def plot_selected_phase(self):
+        """Plot the selected phase from search results."""
+        selected_items = self.table_matches.selectedItems()
+        if not selected_items:
+            return
+        phase_name = self.table_matches.item(selected_items[0].row(), 0).text()
+        self._plot_phase_from_memory(phase_name)
+
+    def _plot_phase_from_memory(self, name):
+        """Plot a phase from memory cache."""
+        if name not in self.search_results_memory:
+            return
+        data_tuple = self.search_results_memory[name]
+        db_d = np.array(data_tuple[0])
+        db_i = np.array(data_tuple[1])
+        self.clear_peak_overlay()
+        y_max = self.ax.get_ylim()[1]
+        lam = self.spin_lambda.value()
+        with np.errstate(invalid='ignore', divide='ignore'):
+            plot_x = np.degrees(2.0 * np.arcsin(np.clip(lam / (2.0 * db_d), -1, 1)))
+        xlim = self.ax.get_xlim()
+        is_valid_range = (plot_x > xlim[0]) & (plot_x < xlim[1])
+        if np.any(is_valid_range):
+            x_sticks = plot_x[is_valid_range]
+            y_sticks = (db_i[is_valid_range] / 1000.0) * y_max
+            self.overlay_lines = self.ax.vlines(x_sticks, 0, y_sticks, color='purple', alpha=0.6, linewidth=1.5, label="Preview")
+        self.canvas.draw_idle()
+
+    def clear_peak_overlay(self):
+        """Clear the peak overlay from the plot."""
+        if self.overlay_lines is not None:
+            try:
+                self.overlay_lines.remove()
+            except (ValueError, NotImplementedError, RuntimeError):
+                try:
+                    if self.overlay_lines in self.ax.collections:
+                        self.ax.collections.remove(self.overlay_lines)
+                except:
+                    pass
+            finally:
+                self.overlay_lines = None
+        self.canvas.draw_idle()
+
+    def confirm_phase(self):
+        """Confirm a selected phase from search results."""
+        selected_items = self.table_matches.selectedItems()
+        if not selected_items:
+            return
+
+        row_idx = selected_items[0].row()
+        phase_name = self.table_matches.item(row_idx, 0).text()
+        score_text = self.table_matches.item(row_idx, 1).text()
+
+        if phase_name not in self.search_results_memory:
+            return
+
+        db_d, db_i, cod_id = self.search_results_memory[phase_name]
+
+        # Check if already confirmed
+        for phase in self.confirmed_phases:
+            if phase["name"] == phase_name:
+                return
+
+        # Add to confirmed phases
+        self.confirmed_phases.append({"name": phase_name, "d": db_d, "i": db_i, "cod_id": cod_id})
+        self.list_confirmed.addItem(phase_name)
+
+        # Clear overlay
+        self.clear_peak_overlay()
+
+        # Remove the confirmed phase and similar phases from results
+        self._remove_similar_phases_from_results(phase_name)
+
+        # Move confirmed phase to top with green background
+        self.table_matches.removeRow(row_idx)
+        self.table_matches.insertRow(0)
+        item_name = QTableWidgetItem(phase_name)
+        item_score = QTableWidgetItem(score_text)
+        item_name.setBackground(QColor("#C8E6C9"))
+        item_score.setBackground(QColor("#C8E6C9"))
+        font = item_name.font()
+        font.setBold(True)
+        item_name.setFont(font)
+        item_score.setFont(font)
+        self.table_matches.setItem(0, 0, item_name)
+        self.table_matches.setItem(0, 1, item_score)
+
+        self._keep_zoom = False
+        self.update_plot()
+
+        # Check if all peaks are explained
+        self._check_all_peaks_explained()
+
+    def _remove_similar_phases_from_results(self, phase_name):
+        """Remove similar phases from search results to avoid duplicates."""
+        # Extract the base phase name (remove database prefix and ID)
+        base_name = phase_name
+        # Remove database prefix like "[STA] "
+        base_name = re.sub(r'^\[[A-Z]+\]\s*', '', base_name)
+        # Remove ID suffix like " [ID 9008081]"
+        base_name = re.sub(r'\s*\[ID\s+\d+\]', '', base_name)
+
+        # Extract the chemical formula or mineral name
+        if " - " in base_name:
+            base_name = base_name.split(" - ")[-1]
+
+        # Remove trailing numbers or special characters
+        base_name = re.sub(r'\s*\([^)]*\)', '', base_name)
+        base_name = base_name.strip()
+
+        # Get list of confirmed phase names to avoid removing them
+        confirmed_names = [phase["name"] for phase in self.confirmed_phases]
+
+        print(f"DEBUG: Removing phases similar to: {base_name}")
+        print(f"DEBUG: Confirmed phases: {confirmed_names}")
+
+        # Collect rows to remove
+        rows_to_remove = []
+        for r in range(self.table_matches.rowCount()):
+            item = self.table_matches.item(r, 0)
+            if item is None:
+                continue
+            current_name = item.text()
+
+            # Skip if it's a confirmed phase
+            if current_name in confirmed_names:
+                print(f"DEBUG: Skipping confirmed phase: {current_name}")
+                continue
+
+            # Check if this is a similar phase
+            current_base = current_name
+            current_base = re.sub(r'^\[[A-Z]+\]\s*', '', current_base)
+            current_base = re.sub(r'\s*\[ID\s+\d+\]', '', current_base)
+            if " - " in current_base:
+                current_base = current_base.split(" - ")[-1]
+            current_base = re.sub(r'\s*\([^)]*\)', '', current_base)
+            current_base = current_base.strip()
+
+            # Only remove if the base names are identical
+            if current_base.lower() == base_name.lower():
+                rows_to_remove.append(r)
+            # Also check if they are different entries of the same mineral
+            elif len(current_base) > 3 and len(base_name) > 3:
+                # Check if they share common elements
+                current_elements = set(re.findall(r'[A-Z][a-z]*', current_base))
+                base_elements = set(re.findall(r'[A-Z][a-z]*', base_name))
+                common_elements = current_elements & base_elements
+                if len(common_elements) >= 2:  # At least two common elements
+                    rows_to_remove.append(r)
+
+        # Remove rows from bottom to top to avoid index shifting
+        for r in sorted(rows_to_remove, reverse=True):
+            self.table_matches.removeRow(r)
+            print(f"DEBUG: Removed similar phase at row {r}")
+
+        # Update status
+        remaining = self.table_matches.rowCount()
+        if remaining > 0:
+            self._show_status(f"Phase confirmed. {remaining} candidate(s) remaining in search results.", 3000)
+
+    def _check_all_peaks_explained(self):
+        """Check if all extracted peaks have been explained by confirmed phases."""
+        idx = self.combo_search_ds.currentIndex()
+        if idx < 0 or idx >= len(self.datasets):
+            return
+
+        ds = self.datasets[idx]
+        if not ds.get("peak_x_vals"):
+            return
+
+        tol_2th = self.spin_2th_tol.value()
+        lam = self.spin_lambda.value()
+
+        # Get all confirmed peak positions
+        all_confirmed_2th = []
+        for phase in self.confirmed_phases:
+            d_arr = phase["d"]
+            valid_d = d_arr[d_arr > lam / 2.0]
+            if len(valid_d) > 0:
+                th2_val = np.degrees(2.0 * np.arcsin(lam / (2.0 * valid_d)))
+                all_confirmed_2th.extend(th2_val)
+
+        if not all_confirmed_2th:
+            return
+
+        all_confirmed_2th = np.array(all_confirmed_2th)
+        matched_count = 0
+        total_peaks = len(ds["peak_x_vals"])
+
+        for exp_2th in ds["peak_x_vals"]:
+            min_diff = np.min(np.abs(all_confirmed_2th - exp_2th))
+            if min_diff <= tol_2th:
+                matched_count += 1
+
+        if total_peaks > 0:
+            if matched_count == total_peaks:
+                QMessageBox.information(
+                    self,
+                    "Analysis Complete",
+                    f"Success! All {total_peaks} extracted peaks have been explained by the confirmed phases."
+                )
+            elif matched_count >= total_peaks * 0.8:
+                remaining = total_peaks - matched_count
+                QMessageBox.information(
+                    self,
+                    "Partial Analysis",
+                    f"{matched_count} out of {total_peaks} peaks explained.\n"
+                    f"{remaining} peak(s) remaining - may belong to minor phases or noise."
+                )
+
+    def skip_phase(self):
+        """Skip/ignore a selected phase (remove it from results)."""
+        selected_items = self.table_matches.selectedItems()
+        if not selected_items:
+            QMessageBox.information(self, "No Selection", "Please select a phase to skip.")
+            return
+
+        row_idx = selected_items[0].row()
+        phase_name = self.table_matches.item(row_idx, 0).text()
+
+        # Check if this phase has already been confirmed
+        # A phase is confirmed if it has a green background (or is in the confirmed list)
+        is_confirmed = False
+        item = self.table_matches.item(row_idx, 0)
+        if item and item.background() == QColor("#C8E6C9"):
+            is_confirmed = True
+
+        # Also check if it's in the confirmed phases list
+        for phase in self.confirmed_phases:
+            if phase["name"] == phase_name:
+                is_confirmed = True
+                break
+
+        if is_confirmed:
+            QMessageBox.information(
+                self,
+                "Cannot Skip",
+                f"'{phase_name}' has already been confirmed.\n"
+                "Use 'Clear Confirmed' to remove it from the confirmed list."
+            )
+            return
+
+        # Ask for confirmation
+        reply = QMessageBox.question(
+            self,
+            "Skip Phase",
+            f"Are you sure you want to remove '{phase_name}' from the search results?\n\n"
+            "This will hide this phase from the list (it won't be confirmed).",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        # Remove the selected row first
+        self.table_matches.removeRow(row_idx)
+
+        # Then remove similar phases (but skip confirmed ones)
+        self._remove_similar_phases_from_results(phase_name)
+
+        self._show_status(f"Skipped: {phase_name}", 3000)
+
+        # Check if any results remain
+        if self.table_matches.rowCount() <= 1:  # Only the confirmed phases at top
+            QMessageBox.information(
+                self,
+                "All Phases Processed",
+                "All candidate phases have been processed (confirmed or skipped)."
+            )
+
+    def clear_confirmed(self, silent=False):
+        """Clear confirmed phases."""
+        selected_items = self.list_confirmed.selectedItems()
+        if selected_items:
+            for item in selected_items:
+                phase_name = item.text()
+                self.confirmed_phases = [p for p in self.confirmed_phases if p["name"] != phase_name]
+                row = self.list_confirmed.row(item)
+                self.list_confirmed.takeItem(row)
+            self.clear_peak_overlay()
+            self._keep_zoom = False
+            self.update_plot()
+        else:
+            self.confirmed_phases.clear()
+            self.list_confirmed.clear()
+            self.table_matches.setRowCount(0)
+            self.search_results_memory.clear()
+            self._keep_zoom = False
+            self.update_plot()
+
+    # ============================================================
+    # RIR Analysis Methods
+    # ============================================================
+
+    def load_rir_phases(self):
+        """Load confirmed phases into RIR table."""
+        if not self.confirmed_phases:
+            return QMessageBox.warning(self, "Empty", "Please confirm phases in 'Phase ID' tab first.")
+        self.table_rir.blockSignals(True)
+        self.table_rir.setRowCount(0)
+        idx = self.combo_search_ds.currentIndex()
+        ds = self.datasets[idx] if (0 <= idx < len(self.datasets)) else None
+        lam = self.spin_lambda.value()
+        tol = self.spin_2th_tol.value()
+        for phase in self.confirmed_phases:
+            r = self.table_rir.rowCount()
+            self.table_rir.insertRow(r)
+            it_name = QTableWidgetItem(phase["name"][:35])
+            it_name.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            it_name.setBackground(QColor("#F5F5F5"))
+            exp_int = 100.0
+            if ds and len(phase["i"]) > 0:
+                max_i_idx = np.argmax(phase["i"])
+                d_100 = phase["d"][max_i_idx]
+                if d_100 > lam / 2.0:
+                    th2_100 = np.degrees(2.0 * np.arcsin(lam / (2.0 * d_100)))
+                    x_raw = ds["current_x_raw"] if "current_x_raw" in ds else ds["x"]
+                    y_raw = ds["current_bg_subtracted_y"] if self.check_apply_bg.isChecked() and "current_bg_subtracted_y" in ds else ds["y"][ds["x"] > 0.001]
+                    matched_peak_x = None
+                    if "peak_x_vals" in ds and len(ds["peak_x_vals"]) > 0:
+                        peaks = np.array(list(ds["peak_x_vals"]))
+                        diffs = np.abs(peaks - th2_100)
+                        min_idx = np.argmin(diffs)
+                        if diffs[min_idx] <= tol:
+                            matched_peak_x = peaks[min_idx]
+                    if matched_peak_x is not None:
+                        nearest_idx = np.argmin(np.abs(x_raw - matched_peak_x))
+                        exp_int = y_raw[nearest_idx]
+                    else:
+                        nearest_idx = np.argmin(np.abs(x_raw - th2_100))
+                        if np.abs(x_raw[nearest_idx] - th2_100) <= 0.5:
+                            exp_int = y_raw[nearest_idx]
+            it_i = QTableWidgetItem(f"{exp_int:.1f}")
+            it_rir = QTableWidgetItem("1.00")
+            it_wt = QTableWidgetItem("0.0 %")
+            it_wt.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            it_wt.setBackground(QColor("#FFF9C4"))
+            font = it_wt.font()
+            font.setBold(True)
+            it_wt.setFont(font)
+            self.table_rir.setItem(r, 0, it_name)
+            self.table_rir.setItem(r, 1, it_i)
+            self.table_rir.setItem(r, 2, it_rir)
+            self.table_rir.setItem(r, 3, it_wt)
+        self.table_rir.blockSignals(False)
+        self.calculate_rir()
+
+    def calculate_rir(self, row=None, col=None):
+        """Calculate RIR weights dynamically."""
+        sum_i_rir = 0.0
+        valid_rows = []
+        for r in range(self.table_rir.rowCount()):
+            try:
+                i_val = float(self.table_rir.item(r, 1).text())
+                rir_val = float(self.table_rir.item(r, 2).text())
+                if rir_val > 0:
+                    term = i_val / rir_val
+                    sum_i_rir += term
+                    valid_rows.append((r, term))
+            except ValueError:
+                pass
+        self.table_rir.blockSignals(True)
+        for r, term in valid_rows:
+            if sum_i_rir > 0:
+                wt_pct = (term / sum_i_rir) * 100.0
+                self.table_rir.item(r, 3).setText(f"{wt_pct:.2f} %")
+            else:
+                self.table_rir.item(r, 3).setText("0.00 %")
+        self.table_rir.blockSignals(False)
+
+    # ============================================================
+    # TOPAS Export Methods
+    # ============================================================
+
+    def export_to_topas(self):
+        """Export confirmed phases to TOPAS .inp file."""
+        if not self.confirmed_phases:
+            return QMessageBox.warning(self, "Warning", "No phases confirmed!")
+
+        idx = self.combo_search_ds.currentIndex()
+        if idx < 0 or idx >= len(self.datasets):
+            return
+
+        ds = self.datasets[idx]
+        f_dir = QFileDialog.getExistingDirectory(self, "Save TOPAS Project")
+        if not f_dir:
+            return
+
+        self.btn_export_topas.setText("DOWNLOADING CIFs...")
+        self.btn_export_topas.setEnabled(False)
+
+        self._topas_worker = TopasExportWorker(
+            self.confirmed_phases,
+            ds,
+            f_dir,
+            db_paths=self.db_paths,
+            str_folders=self.str_folders
+        )
+
+        self._topas_worker.progress.connect(
+            lambda value, total, msg: self.btn_export_topas.setText(msg)
+        )
+        self._topas_worker.finished.connect(self._on_topas_done)
+        self._topas_worker.error.connect(self._on_topas_error)
+        self._topas_worker.start()
+
+    def _on_topas_done(self, cif_data, ds, f_dir):
+        """Handle TOPAS export completion - generates complete INP with all phases."""
+        self.btn_export_topas.setText("BUILDING .INP...")
+        QApplication.processEvents()
+
+        try:
+            o_fn = ds['label']
+            base_name = o_fn.split('.')[0]
+
+            # Generate INP file only - NO CIF file creation
+            inp_fp = os.path.join(f_dir, f"{base_name}_Rietveld.inp")
+            missing_cifs = []
+
+            rad, lam = self.combo_rad.currentText(), self.spin_lambda.value()
+            U, V, W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
+
+            def get_tchz_profile(filename):
+                """Get TCHZ profile based on filename pattern."""
+                default_tchz = "TCHZ_Peak_Type(pku, 0.00039,pkv, -0.00221,pkw, -0.00146,!pkz, 0.0000,pkx, 0.00957, pky, 0.0001)"
+                profiles = {
+                    "_fe_fe.": "TCHZ_Peak_Type(!pku, 0.00130319752 min 0,!pkv,  0.000516355932,!pkw, 0.00081649608 min 0,!pkz, 0.0000,!pkx, 0.0238884451,!pky, 0.0001)",
+                    "_fe_fl.": "TCHZ_Peak_Type(!pku, 0.00590711399 min 0,!pkv, -0.0133592662,!pkw, 0.00379480658 min 0,!pkz, 0.0000,!pkx, 0.0182574707,!pky, 0.00287813284)",
+                    "_fl_fe.": "TCHZ_Peak_Type(!pku, 0.00111794292 min 0,!pkv,  0.00332999143,!pkw, 0.000200615316 min 0,!pkz, 0.0000,!pkx, 0.0258996526,!pky, 0.0001)",
+                    "_fl_fl.": "TCHZ_Peak_Type(!pku, 0.00166955289 min 0,!pkv, 0.00313105249,!pkw, 0.000127263586 min 0,!pkz, 0.0000,!pkx, 0.0257846332,!pky, 0.0001)"
+                }
+                lower_name = filename.lower()
+                for pattern, profile in profiles.items():
+                    if pattern in lower_name:
+                        return profile
+                return default_tchz
+
+            with open(inp_fp, 'w', encoding='utf-8') as f:
+                # Header
+                f.write("'Input file for Rietveld Refinement\n")
+                f.write(f"'Created {dt.now().strftime('%d-%b-%Y')} by XRD Pro\n")
+                f.write(f"'Phases found: {', '.join([p['name'] for p in self.confirmed_phases])}\n")
+                f.write("r_wp 0\nr_exp 0\nr_p 0\n")
+                f.write("weighted_Durbin_Watson 0\n")
+                f.write("gof 0\n\n")
+                f.write("iters 1000\n")
+                f.write("chi2_convergence_criteria 0.001\n")
+                f.write("do_errors\n")
+                f.write("no_LIMIT_warnings\n\n")
+
+                # CIF macro
+                cif_filename = f"{base_name}.cif"
+                f.write(f"macro ciffile {{ \"{cif_filename}\" }}\n\n")
+
+                # Data file information
+                f.write("'Information on data file here\n")
+                f.write(f"xdd {o_fn}\n")
+                f.write("\tx_calculation_step = Yobs_dx_at(Xo); convolution_step 4\n")
+                f.write("\tbkg @\n    0\n    0\n    0\n    0\n    0\n    0\n\t\n")
+
+                # Radiation settings
+                if "Cu" in rad:
+                    f.write("    'Transmission Cu Ka1 Ge(111) incident beam mono Mythen 1K peak shape\n")
+                    f.write("    LP_Factor(!th2_monochromator, 27.26)\n")
+                    f.write("    CuKa1(0.0001)\n")
+                    f.write("    Radius(191)\n")
+                    f.write("    axial_conv\n")
+                    f.write("        filament_length 12\n")
+                    f.write("        sample_length @ 3\n")
+                    f.write("        receiving_slit_length 3\n")
+                    f.write("        axial_n_beta  30\n")
+                    f.write("    Slit_Width(0.05)\n")
+                elif "Mo" in rad:
+                    f.write("    'Transmission Mo Ka1 Ge(111) incident beam mono Mythen 1K peak shape\n")
+                    f.write("    LP_Factor(!th2_monochromator, 12.54)\n")
+                    f.write("    MoKa1(0.0001)\n")
+                    f.write("    Radius(191)\n")
+                    f.write("    axial_conv\n")
+                    f.write("        filament_length 12\n")
+                    f.write("        sample_length @ 3\n")
+                    f.write("        receiving_slit_length 8\n")
+                    f.write("        axial_n_beta  30\n")
+                    f.write("    Slit_Width(0.05)\n")
+                elif "Co" in rad:
+                    f.write("    'Transmission Co Ka1 incident beam mono\n")
+                    f.write("    LP_Factor(!th2_monochromator, 26.4)\n")
+                    f.write("    CoKa1(0.0001)\n")
+                    f.write("    Radius(191)\n")
+                    f.write("    axial_conv\n")
+                    f.write("        filament_length 12\n")
+                    f.write("        sample_length @ 3\n")
+                    f.write("        receiving_slit_length 3\n")
+                    f.write("        axial_n_beta  30\n")
+                    f.write("    Slit_Width(0.05)\n")
+                elif "Ag" in rad:
+                    f.write("    'Transmission Ag Ka1 incident beam mono\n")
+                    f.write("    LP_Factor(!th2_monochromator, 9.82)\n")
+                    f.write("    AgKa1(0.0001)\n")
+                    f.write("    Radius(191)\n")
+                    f.write("    axial_conv\n")
+                    f.write("        filament_length 9\n")
+                    f.write("        sample_length @ 5\n")
+                    f.write("        receiving_slit_length 7\n")
+                    f.write("        axial_n_beta  30\n")
+                    f.write("    Slit_Width(0.05)\n")
+                else:
+                    f.write(f"    'User Defined radiation: {rad}\n")
+                    f.write(f"    lam ymin_on_ymax 0.0001 la 1.0 lo {lam:.5f} lh 0.5\n")
+                    f.write("    LP_Factor(0)\n")
+                    f.write("    axial_conv\n")
+                    f.write("        filament_length 12\n")
+                    f.write("        sample_length @ 3\n")
+                    f.write("        receiving_slit_length 3\n")
+                    f.write("        axial_n_beta  30\n")
+                    f.write("    Slit_Width(0.05)\n")
+
+                f.write("    'SS(shift, 0)\n")
+                f.write("    ZE(zero, 0) \n\n")
+
+                # Absorption correction comments
+                f.write("    '###Absorption correction for capillaries###\n")
+                f.write("        'prm !packing_density  0.50 min 0.1 max 1.0\n")
+                f.write("        'prm !capdia 0.5 'capillary diameter in mm\n")
+                f.write("        'prm !linab = Get(mixture_MAC) Get(mixture_density_g_on_cm3);:  97.1149244`_0.0257935235\n")
+                f.write("        'prm muR  = (capdia/20)*linab*packing_density;:  1.21393656`_0.000322419043\n")
+                f.write("        'Cylindrical_I_Correction(muR)          ' capillary linear absorption \n")
+                f.write("    \n")
+                f.write("    '###Absorption correction for transmission### \n")
+                f.write("        'Absorption_With_Sample_Thickness_mm_Shape_Intensity_Stoe (@, 10 , @ , 0.1)\n\n")
+
+                # Process each confirmed phase
+                for i, ph in enumerate(self.confirmed_phases, start=1):
+                    cid = str(ph.get("cod_id", ""))
+                    name = ph.get("name", f"Phase_{i}")
+
+                    clean_name = re.sub(r'[^a-zA-Z0-9_\s-]', '', name)
+                    clean_name = clean_name.strip()
+                    if not clean_name:
+                        clean_name = f"Phase_{i}"
+
+                    cif_text = cif_data.get(cid, "") or cif_data.get(str(cid), "")
+
+                    if cif_text and 'data_' in cif_text[:2000]:
+                        try:
+                            str_content = parse_cif_for_topas(cif_text, i)
+                            f.write(f"'Structural information from {cid}.cif\n")
+                            f.write(str_content)
+                            f.write("\n")
+                        except Exception as e:
+                            print(f"Error parsing CIF for {name}: {e}")
+                            missing_cifs.append(f"{name} (COD {cid}) - parsing error")
+                            f.write(f"'Phase: {name} (COD {cid}) - MINIMAL STRUCTURE\n")
+                            f.write(f"\tSTR(P1:{i}, \"{clean_name}\")\n")
+                            f.write(f"\t\tCubic(lpa{i} 5.000000)\n")
+                            f.write(f"\t\tMVW(0, 0, 0)\n")
+                            f.write(f"\t\tmacro ref{i} {{ }}\n")
+                            f.write(f"\t\tsite Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n")
+                            f.write("\n")
+                    else:
+                        missing_cifs.append(f"{name} (COD {cid})")
+                        f.write(f"'Phase: {name} (COD {cid}) - NO CIF FOUND\n")
+                        f.write(f"\tSTR(P1:{i}, \"{clean_name}\")\n")
+                        f.write(f"\t\tCubic(lpa{i} 5.000000)\n")
+                        f.write(f"\t\tMVW(0, 0, 0)\n")
+                        f.write(f"\t\tmacro ref{i} {{ }}\n")
+                        f.write(f"\t\tsite Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n")
+                        f.write("\n")
+
+                    f.write("    scale @ 0.0001\n")
+                    f.write("    r_bragg 0\n")
+                    f.write("    Phase_Density_g_on_cm3(0)\n\n")
+                    f.write(f"    local CIF_PHASE_ID {i}\n\n")
+                    f.write("    'Refine sample size/strain contributions from the pure Fundamental Parameters peak shape (Slit_Width above), not a fitted TCHZ\n")
+                    f.write(f"    LVol_FWHM_CS_G_L(1, 100, 0.89, 100, csgc{i}, 100, cslc{i}, 100)\n")
+                    f.write(f"    e0_from_Strain( 0.001, sgc{i}, 0.001, slc{i}, 0.001)\n\n")
+
+                # Instrument resolution function. TCHZ_Peak_Type is commented out by
+                # default and Slit_Width(0.05) is used instead (added above, in the
+                # radiation block): refining an empirical TCHZ profile alongside
+                # LVol_FWHM_CS_G_L/e0_from_Strain showed strong correlation with the
+                # fitted crystallite size and microstrain, biasing those results.
+                # Running pure Fundamental Parameters (no TCHZ) removed that
+                # correlation and gave a markedly better refinement on a Si standard.
+                # Uncomment the TCHZ_Peak_Type line below to go back to a fitted
+                # peak-shape profile if a given sample/instrument needs it.
+                tchz_profile = get_tchz_profile(o_fn)
+
+                if abs(U - 0.0059) < 0.0001 and abs(V + 0.0133) < 0.0001 and abs(W - 0.0037) < 0.0001:
+                    f.write("  for strs {\n")
+                    f.write(f"'    {tchz_profile}\n")
+                    f.write("  }\n\n")
+                else:
+                    f.write("  for strs {\n")
+                    f.write(f"'    TCHZ_Peak_Type(!pku, {U:.10f} min 0,!pkv, {V:.10f},!pkw, {W:.10f} min 0,!pkz, 0.0000,!pkx, 0.0182574707,!pky, 0.00287813284)\n")
+                    f.write("  }\n\n")
+
+                f.write("'Out_pdCIF(ciffile, \"proc\")\n")
+
+            msg = "TOPAS Project created successfully!"
+            msg += "\n\nIMPORTANT: The original data file was NOT modified."
+            msg += "\nThe CIF file will be generated by TOPAS during refinement."
+
+            if missing_cifs:
+                msg += f"\n\nWARNING: CIF not found or parsing error for:\n- " + "\n- ".join(missing_cifs[:10])
+                if len(missing_cifs) > 10:
+                    msg += f"\n- ... and {len(missing_cifs)-10} more"
+                msg += "\n\nThese phases will use minimal structures. Please add CIF manually."
+
+            QMessageBox.information(self, "Success", msg)
+
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            QMessageBox.warning(self, "Export Error", f"Failed:\n{e}")
+        finally:
+            self.btn_export_topas.setText("EXPORT TO TOPAS (.inp)")
+            self.btn_export_topas.setEnabled(True)
+
+    def _on_topas_error(self, err_msg):
+        """Handle TOPAS export error."""
+        QMessageBox.critical(self, "Error", f"Failed to download CIFs:\n{err_msg}")
+        self.btn_export_topas.setText("EXPORT TO TOPAS (.inp)")
+        self.btn_export_topas.setEnabled(True)
+
+    # ============================================================
+    # Kinetics and Thermal Extraction Methods
+    # ============================================================
+
+    def extract_kinetics(self):
+        """Extract peak evolution from in-situ datasets."""
+        if not self.datasets:
+            return QMessageBox.warning(self, "No Data", "Please load in-situ datasets first.")
+        targets = []
+        if self.chk_kin1.isChecked():
+            targets.append((1, self.spin_kin_t1.value()))
+        if self.chk_kin2.isChecked():
+            targets.append((2, self.spin_kin_t2.value()))
+        if self.chk_kin3.isChecked():
+            targets.append((3, self.spin_kin_t3.value()))
+        if not targets:
+            return QMessageBox.warning(self, "No Target", "Enable at least one target peak.")
+        window = self.spin_kin_window.value()
+        results = {t_id: {'temps': [], 'areas': [], 'shifts': []} for t_id, _ in targets}
+        try:
+            integrator = np.trapezoid
+        except AttributeError:
+            integrator = np.trapz
+
+        for i, ds in enumerate(self.datasets):
+            if not self.is_visible(i):
+                continue
+            x_raw = ds.get("current_x_raw")
+            if x_raw is None:
+                x_raw = ds["x"]
+            y_val = ds["y"]
+            min_len = min(len(x_raw), len(y_val))
+            if min_len < 2:
+                continue
+            x_raw = x_raw[:min_len]
+            y_val = y_val[:min_len]
+
+            match = re.search(r'(\d+)[KC]', ds['label'].upper())
+            temp = float(match.group(1)) if match else i + 1
+
+            for t_id, target in targets:
+                mask = (x_raw >= target - window) & (x_raw <= target + window)
+                if not np.any(mask):
+                    continue
+                xs = x_raw[mask]
+                ys = y_val[mask]
+
+                fallback_x0 = xs[np.argmax(ys)] if len(ys) > 0 else target
+                fallback_area = integrator(ys, x=xs) if len(ys) > 1 else 0.0
+
+                try:
+                    if len(xs) >= 5:
+                        idx_max = np.argmax(ys)
+                        x0_guess = xs[idx_max]
+                        I0_guess = max(ys[idx_max] - np.min(ys), 1e-5)
+                        bg_guess = np.min(ys)
+                        p0 = [x0_guess, I0_guess, 0.1, 0.5, 0.0, 0.0, bg_guess]
+                        b_lower = [x0_guess - window, 0, 0.01, 0.0, -0.9, -np.inf, -np.inf]
+                        b_upper = [x0_guess + window, np.inf, 2.0, 1.0, 0.9, np.inf, np.inf]
+                        popt, _ = curve_fit(multi_pseudo_voigt, xs, ys, p0=p0, bounds=(b_lower, b_upper), maxfev=2500)
+                        px0, pI0, pfwhm, peta, pA = popt[0:5]
+                        area = pI0 * (peta * (pfwhm/2) * np.pi + (1-peta) * (pfwhm/2) * np.sqrt(np.pi / np.log(2)))
+                        center = px0
+                    else:
+                        area, center = fallback_area, fallback_x0
+                except Exception:
+                    area, center = fallback_area, fallback_x0
+
+                results[t_id]['temps'].append(temp)
+                results[t_id]['areas'].append(area)
+                results[t_id]['shifts'].append(center)
+
+        self._last_kinetics_data = results
+        self.fig_kin.clf()
+        ax1 = self.fig_kin.add_subplot(111)
+        ax2 = ax1.twinx()
+        colors = {1: '#D32F2F', 2: '#1976D2', 3: '#388E3C'}
+        lines = []
+        for t_id, target in targets:
+            c = colors[t_id]
+            t_data = results[t_id]
+            if not t_data['temps']:
+                continue
+            l_area, = ax2.plot(t_data['temps'], t_data['areas'], 's-', color=c, label=f'Area (Peak ~{target}°)', linewidth=2)
+            l_shift, = ax1.plot(t_data['temps'], t_data['shifts'], 'o--', color=c, alpha=0.4, label=f'Pos ~{target}°', linewidth=1)
+            lines.extend([l_area, l_shift])
+        ax1.set_xlabel('Temperature / Scan Index', fontsize=self.spin_f_label.value())
+        ax1.set_ylabel('Peak Position (2θ)', color='#555555', fontsize=self.spin_f_label.value(), fontweight='bold')
+        ax2.set_ylabel('Integrated Area (a.u.)', color='#111111', fontsize=self.spin_f_label.value(), fontweight='bold')
+        if lines:
+            labels = [l.get_label() for l in lines]
+            ax1.legend(lines, labels, loc='best', frameon=False, fontsize=8)
+        ax1.grid(True, ls=':', alpha=0.6)
+        self.canvas_kin.draw_idle()
+        self.plot_tabs.setCurrentIndex(3)
+
+    def export_kinetics_csv(self):
+        """Export kinetics data to CSV file."""
+        if not getattr(self, '_last_kinetics_data', None):
+            return QMessageBox.warning(self, "No Data", "Extract peak kinetics first.")
+        f, _ = QFileDialog.getSaveFileName(self, "Export Kinetics Data", "Kinetics_Evolution.csv", "CSV Files (*.csv)")
+        if not f:
+            return
+        try:
+            with open(f, 'w', encoding='utf-8') as file:
+                results = self._last_kinetics_data
+                targets = sorted(results.keys())
+                header = ["Temperature_or_Scan"]
+                for t_id in targets:
+                    header.extend([f"T{t_id}_Position_2Theta", f"T{t_id}_Integrated_Area"])
+                file.write(",".join(header) + "\n")
+                valid_temps = []
+                for t_id in targets:
+                    if results[t_id]['temps']:
+                        valid_temps = results[t_id]['temps']
+                        break
+                for i, temp in enumerate(valid_temps):
+                    row = [f"{temp:.2f}"]
+                    for t_id in targets:
+                        if i < len(results[t_id]['shifts']):
+                            row.extend([f"{results[t_id]['shifts'][i]:.5f}", f"{results[t_id]['areas'][i]:.4f}"])
+                        else:
+                            row.extend(["", ""])
+                    file.write(",".join(row) + "\n")
+            QMessageBox.information(self, "Success", "Kinetics data exported.")
+        except Exception as e:
+            QMessageBox.warning(self, "Error", f"Failed to export data:\n{e}")
+
+    # ============================================================
+    # Microstructure Methods (WH Plot, Scherrer)
+    # ============================================================
+
+    def calculate_microstructure(self):
+        """Calculate microstructure using Williamson-Hall method."""
+        idx = self.combo_micro_ds.currentIndex()
+        if idx < 0 or idx >= len(self.datasets):
+            return
+        ds = self.datasets[idx]
+        if "fits" not in ds or len(ds["fits"]) == 0:
+            return QMessageBox.warning(self, "No Peaks", "Fit a peak first.")
+        K, lam = self.spin_k_factor.value(), self.spin_lambda.value()
+        U, V, W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
+        is_gauss = "Gaussian" in self.combo_profile_shape.currentText()
+        self.table_micro.setRowCount(0)
+        self.ax_wh.clear()
+        phase_groups = {}
+        for fit in ds["fits"]:
+            p_name = fit.get("combo").currentText() if fit.get("combo") else "Unknown"
+            direction = fit.get("combo_dir").currentText() if fit.get("combo_dir") else "Isotropic"
+            group_key = p_name if "Iso" in direction else f"{p_name} {direction.split(' ')[0]}"
+            if group_key not in phase_groups:
+                phase_groups[group_key] = {"x": [], "y": [], "th2": [], "beta": []}
+            obs_fwhm, th2 = fit["fwhm"], fit["x0"]
+            th_rad = np.radians(th2 / 2.0)
+            tan_th = np.tan(th_rad)
+            inst_fwhm = np.sqrt(max(U * (tan_th**2) + V * tan_th + W, 1e-9))
+            if is_gauss:
+                if obs_fwhm <= inst_fwhm:
+                    continue
+                beta_deg = np.sqrt(obs_fwhm**2 - inst_fwhm**2)
+            else:
+                beta_deg = obs_fwhm - inst_fwhm
+                if beta_deg <= 0:
+                    continue
+            beta_rad = np.radians(beta_deg)
+            x_val = 4.0 * np.sin(th_rad)
+            y_val = beta_rad * np.cos(th_rad)
+            phase_groups[group_key]["x"].append(x_val)
+            phase_groups[group_key]["y"].append(y_val)
+            phase_groups[group_key]["th2"].append(th2)
+            phase_groups[group_key]["beta"].append(beta_deg)
+            r = self.table_micro.rowCount()
+            self.table_micro.insertRow(r)
+            self.table_micro.setItem(r, 0, QTableWidgetItem(group_key[:20]))
+            self.table_micro.setItem(r, 1, QTableWidgetItem(f"{th2:.3f}"))
+            self.table_micro.setItem(r, 2, QTableWidgetItem(f"{beta_deg:.4f}"))
+            self.table_micro.setItem(r, 3, QTableWidgetItem(f"{y_val:.5f}"))
+            self.table_micro.setItem(r, 4, QTableWidgetItem(f"{x_val:.5f}"))
+        if not phase_groups:
+            return QMessageBox.warning(self, "Error", "No valid peaks for W-H.")
+        colors = ['blue', 'red', 'green', 'purple', 'orange', 'cyan', 'magenta']
+        res_text = "<b>Results W-H:</b><br>"
+        color_idx = 0
+        for g_key, data in phase_groups.items():
+            if not data["x"]:
+                continue
+            col = colors[color_idx % len(colors)]
+            color_idx += 1
+            X_wh, Y_wh = np.array(data["x"]), np.array(data["y"])
+            self.ax_wh.plot(X_wh, Y_wh, 'o', color=col, label=f'{g_key[:20]}', markersize=8)
+            if len(X_wh) == 1:
+                th_rad = np.radians(data["th2"][0] / 2.0)
+                beta_rad = np.radians(data["beta"][0])
+                D = (K * lam) / (beta_rad * np.cos(th_rad))
+                res_text += f"<font color='{col}'><b>{g_key[:15]}:</b></font> Size: {D/10.0:.1f} nm | Strain: N/A<br>"
+            else:
+                coefs = np.polyfit(X_wh, Y_wh, 1)
+                strain, intercept = coefs[0], coefs[1]
+                D_nm = (K * lam / intercept) / 10.0 if intercept > 0 else float('inf')
+                res_text += f"<font color='{col}'><b>{g_key[:15]}:</b></font> Size: {D_nm:.1f} nm | Strain: {strain*100.0:.3f}%<br>"
+                xf = np.linspace(0, max(X_wh)*1.1, 100)
+                self.ax_wh.plot(xf, np.polyval(coefs, xf), '--', color=col, alpha=0.7)
+        self.lbl_micro_res.setText(res_text)
+        self.ax_wh.set_xlabel(r'$4 \sin(\theta)$')
+        self.ax_wh.set_ylabel(r'$\beta \cos(\theta)$')
+        self.ax_wh.set_title("Williamson-Hall Plot (Anisotropic)")
+        self.ax_wh.legend()
+        self.ax_wh.grid(True, ls=':', alpha=0.6)
+        self.ax_wh.set_xlim(left=0)
+        self.ax_wh.set_ylim(bottom=0)
+        self.canvas_wh.draw_idle()
+        self.plot_tabs.setCurrentIndex(1)
+
+    def export_wh_csv(self):
+        """Export Williamson-Hall data to CSV."""
+        if self.table_micro.rowCount() == 0:
+            return QMessageBox.warning(self, "No Data", "Calculate W-H first.")
+        f, _ = QFileDialog.getSaveFileName(self, "Export W-H Data", "Microstructure_WH.csv", "CSV Files (*.csv)")
+        if not f:
+            return
+        try:
+            with open(f, 'w', encoding='utf-8') as file:
+                file.write("Phase,2Theta,FWHM_Corr,Beta_cos_theta,4_sin_theta\n")
+                for r in range(self.table_micro.rowCount()):
+                    file.write(",".join([self.table_micro.item(r, c).text() if self.table_micro.item(r, c) else "" for c in range(5)]) + "\n")
+            QMessageBox.information(self, "Success", "Williamson-Hall data exported.")
+        except Exception as e:
+            QMessageBox.warning(self, "Error", f"Failed to export data:\n{e}")
+
+    # ============================================================
+    # In-Situ Plotting Methods
+    # ============================================================
+
+    def update_insitu_plot(self):
+        """Update the in-situ plot (2D map, 3D waterfall, or 3D surface)."""
+        self.figure_insitu.clf()
+        if not self.datasets:
+            self.canvas_insitu.draw_idle()
+            return
+        plot_type = self.combo_insitu_type.currentText()
+        cmap = self.combo_insitu_cmap.currentText()
+        normalize = self.check_insitu_norm.isChecked()
+        common_x = self.datasets[0]["current_x_plot"]
+        Z = []
+        Y_indices = []
+        for i, ds in enumerate(self.datasets):
+            if not self.is_visible(i):
+                continue
+            x_data, y_data = ds["current_x_plot"], ds["current_y_plot"]
+            f_interp = interp1d(x_data, y_data, bounds_error=False, fill_value=0)
+            z_row = f_interp(common_x)
+            if normalize:
+                z_max = np.max(z_row)
+                if z_max > 0:
+                    z_row = z_row / z_max
+            Z.append(z_row)
+            match = re.search(r'(\d+)K|(\d+)C', ds['label'].upper())
+            Y_indices.append(float(match.group(1)) if match else i + 1)
+        if not Z:
+            return
+        Z = np.array(Z)
+        X, Y = np.meshgrid(common_x, Y_indices)
+        if "3D" in plot_type:
+            ax = self.figure_insitu.add_subplot(111, projection='3d')
+            if "Surface" in plot_type:
+                surf = ax.plot_surface(X, Y, Z, cmap=cmap, edgecolor='none')
+                self.figure_insitu.colorbar(surf, ax=ax, shrink=0.5, aspect=0.5)
+            else:
+                for i in range(len(Y_indices)):
+                    ax.plot(X[i], Z[i], zs=Y_indices[i], zdir='y', color=self.datasets[i]["color"])
+            ax.set_zlabel('Intensity' + (' (Norm)' if normalize else ''))
+            ax.set_ylabel('Scan / Temp')
+            ax.set_xlabel('2θ / d-spacing')
+        else:
+            ax = self.figure_insitu.add_subplot(111)
+            c = ax.pcolormesh(X, Y, Z, cmap=cmap, shading='auto')
+            self.figure_insitu.colorbar(c, ax=ax, label='Intensity' + (' (Norm)' if normalize else ''))
+            ax.set_ylabel('Scan Index / Temperature')
+            ax.set_xlabel('2θ / d-spacing')
+        self.canvas_insitu.draw_idle()
+        self.plot_tabs.setCurrentIndex(2)
+
+    def on_insitu_click(self, event):
+        """Handle click on in-situ plot to select kinetic targets."""
+        if event.inaxes is None or self.toolbar_insitu.mode != "":
+            return
+        if event.button == 1:
+            clicked_2th = round(event.xdata, 2)
+            if not self.chk_kin1.isChecked():
+                self.chk_kin1.setChecked(True)
+                self.spin_kin_t1.setValue(clicked_2th)
+            elif not self.chk_kin2.isChecked():
+                self.chk_kin2.setChecked(True)
+                self.spin_kin_t2.setValue(clicked_2th)
+            elif not self.chk_kin3.isChecked():
+                self.chk_kin3.setChecked(True)
+                self.spin_kin_t3.setValue(clicked_2th)
+            else:
+                self.spin_kin_t1.setValue(clicked_2th)
+            self.btn_kin_extract.setText(f"Target Set: {clicked_2th}° - Click to Extract")
+            self.btn_kin_extract.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;")
+            QTimer.singleShot(2000, lambda: self.btn_kin_extract.setText("Extract Peak Evolution"))
+            QTimer.singleShot(2000, lambda: self.btn_kin_extract.setStyleSheet("background-color: #E91E63; color: white; font-weight: bold;"))
+
+    # ============================================================
+    # Plot Interaction Methods
+    # ============================================================
+
+    def deactivate_mpl_tools(self):
+        """Deactivate matplotlib toolbar tools."""
+        if self.toolbar.mode == 'zoom rect':
+            self.toolbar.zoom()
+        elif self.toolbar.mode == 'pan/zoom':
+            self.toolbar.pan()
+
+    def update_plot_keep_zoom(self, *args):
+        """Update plot while preserving zoom state."""
+        self._keep_zoom = True
+        self.update_plot()
+
+#    def keyPressEvent(self, event):
+#        """Handle key press events at the window level - ULTRA SIMPLE version."""
+#        print(f"Key pressed: {event.key()}")
+#
+#        if not hasattr(self, "ax") or self.ax is None:
+#            super().keyPressEvent(event)
+#            return
+#
+#        try:
+#            x_min, x_max = self.ax.get_xlim()
+#            y_min, y_max = self.ax.get_ylim()
+#        except:
+#            super().keyPressEvent(event)
+#            return
+#
+#        # Movement amount (10% of current range)
+#        dx = (x_max - x_min) * 0.1
+#        dy = (y_max - y_min) * 0.1
+#
+#        # Handle arrow keys - DIRECTLY modify the axis limits
+#        if event.key() == Qt.Key.Key_Left:
+#            print(f"LEFT - moving from ({x_min:.3f}, {x_max:.3f}) to ({x_min - dx:.3f}, {x_max - dx:.3f})")
+#            self.ax.set_xlim(x_min - dx, x_max - dx)
+#            self._keep_zoom = True
+#            self.canvas.draw_idle()
+#            self._show_status(f"View: {self.ax.get_xlim()[0]:.3f} - {self.ax.get_xlim()[1]:.3f}", 2000)
+#
+#        elif event.key() == Qt.Key.Key_Right:
+#            print(f"RIGHT - moving from ({x_min:.3f}, {x_max:.3f}) to ({x_min + dx:.3f}, {x_max + dx:.3f})")
+#            self.ax.set_xlim(x_min + dx, x_max + dx)
+#            self._keep_zoom = True
+#            self.canvas.draw_idle()
+#            self._show_status(f"View: {self.ax.get_xlim()[0]:.3f} - {self.ax.get_xlim()[1]:.3f}", 2000)
+#
+#        elif event.key() == Qt.Key.Key_Up:
+#            self.ax.set_ylim(y_min + dy, y_max + dy)
+#            self._keep_zoom = True
+#            self.canvas.draw_idle()
+#
+#        elif event.key() == Qt.Key.Key_Down:
+#            self.ax.set_ylim(y_min - dy, y_max - dy)
+#            self._keep_zoom = True
+#            self.canvas.draw_idle()
+#        else:
+#            super().keyPressEvent(event)
+
+    def home(self):
+        """Reset plot to home view with full data range."""
+        self._keep_zoom = False
+        self.update_plot()
+        self.canvas.draw_idle()
+        self._show_status("Reset to home view", 1500)
+
+#    def on_key_press(self, event):
+#        """Handle keyboard events for navigation with zoom support."""
+#        # Debug: print the key being pressed
+#        print(f"Key pressed in matplotlib: {event.key}")
+#
+#        if not hasattr(self, "ax") or self.ax is None:
+#            print("No axis found")
+#            return
+#
+#        # Ctrl+Z resets to home view
+#        if event.key == 'ctrl+z':
+#            self.home()
+#            return
+#
+#        # Only handle arrow keys
+#        arrow_keys = ['left', 'right', 'up', 'down',
+#                      'shift+left', 'shift+right', 'shift+up', 'shift+down']
+#        if event.key not in arrow_keys:
+#            return
+#
+#        try:
+#            x_min, x_max = self.ax.get_xlim()
+#            y_min, y_max = self.ax.get_ylim()
+#        except Exception as e:
+#            print(f"Error getting limits: {e}")
+#            return
+#
+#        # Check if limits are valid
+#        if x_min >= x_max or y_min >= y_max:
+#            print(f"Invalid limits: x=({x_min},{x_max}), y=({y_min},{y_max})")
+#            return
+#
+#        # Calculate movement based on current zoom level (10% of range)
+#        dx = (x_max - x_min) * 0.1
+#        dy = (y_max - y_min) * 0.1
+#
+#        # Determine if we're in d-spacing or 1/Q mode (inverted axes)
+#        x_mode = self.combo_xaxis.currentText()
+#        is_inverted = "d" in x_mode or "1/Q" in x_mode
+#
+#        print(f"x_mode: {x_mode}, is_inverted: {is_inverted}")
+#        print(f"Current limits: x=({x_min:.3f},{x_max:.3f})")
+#
+#        # Handle arrow keys - ALWAYS move in the correct direction
+#        if event.key == "left":
+#            print("Left arrow pressed")
+#            if is_inverted:
+#                # In d-spacing or 1/Q mode, left goes to larger values
+#                new_xmin = x_min + dx
+#                new_xmax = x_max + dx
+#                print(f"Moving left (inverted): new limits=({new_xmin:.3f},{new_xmax:.3f})")
+#            else:
+#                new_xmin = x_min - dx
+#                new_xmax = x_max - dx
+#                print(f"Moving left: new limits=({new_xmin:.3f},{new_xmax:.3f})")
+#            self.ax.set_xlim(new_xmin, new_xmax)
+#
+#        elif event.key == "right":
+#            print("Right arrow pressed")
+#            if is_inverted:
+#                # In d-spacing or 1/Q mode, right goes to smaller values
+#                new_xmin = x_min - dx
+#                new_xmax = x_max - dx
+#                print(f"Moving right (inverted): new limits=({new_xmin:.3f},{new_xmax:.3f})")
+#            else:
+#                new_xmin = x_min + dx
+#                new_xmax = x_max + dx
+#                print(f"Moving right: new limits=({new_xmin:.3f},{new_xmax:.3f})")
+#            self.ax.set_xlim(new_xmin, new_xmax)
+#
+#        elif event.key == "up":
+#            new_ymin = y_min + dy
+#            new_ymax = y_max + dy
+#            self.ax.set_ylim(new_ymin, new_ymax)
+#
+#        elif event.key == "down":
+#            new_ymin = y_min - dy
+#            new_ymax = y_max - dy
+#            self.ax.set_ylim(new_ymin, new_ymax)
+#
+#        elif event.key == "shift+left":
+#            dx_fast = (x_max - x_min) * 0.3
+#            if is_inverted:
+#                self.ax.set_xlim(x_min + dx_fast, x_max + dx_fast)
+#            else:
+#                self.ax.set_xlim(x_min - dx_fast, x_max - dx_fast)
+#
+#        elif event.key == "shift+right":
+#            dx_fast = (x_max - x_min) * 0.3
+#            if is_inverted:
+#                self.ax.set_xlim(x_min - dx_fast, x_max - dx_fast)
+#            else:
+#                self.ax.set_xlim(x_min + dx_fast, x_max + dx_fast)
+#
+#        elif event.key == "shift+up":
+#            dy_fast = (y_max - y_min) * 0.3
+#            self.ax.set_ylim(y_min + dy_fast, y_max + dy_fast)
+#
+#        elif event.key == "shift+down":
+#            dy_fast = (y_max - y_min) * 0.3
+#            self.ax.set_ylim(y_min - dy_fast, y_max - dy_fast)
+#        else:
+#            return
+#
+#        # Keep zoom state and redraw
+#        self._keep_zoom = True
+#        self.canvas.draw_idle()
+#
+#        # Update status bar with current view info
+#        final_xlim = self.ax.get_xlim()
+#        final_ylim = self.ax.get_ylim()
+#
+#        # Format the status message based on x-mode
+#        if "2θ" in x_mode:
+#            x_label = "2θ"
+#        elif "d" in x_mode:
+#            x_label = "d"
+#        else:
+#            x_label = "1/Q"
+#
+#        self._show_status(
+#            f"View: {x_label} {final_xlim[0]:.3f} - {final_xlim[1]:.3f}, "
+#            f"Intensity {final_ylim[0]:.2f} - {final_ylim[1]:.2f}",
+#            2000
+#        )
+
+    def on_scroll(self, event):
+        """Handle mouse scroll for zoom with smooth scaling."""
+        if event.inaxes != self.ax or not event.xdata:
+            return
+
+        # Zoom factor - smaller for finer control
+        base_scale = 1.15
+        scale_factor = 1 / base_scale if event.button == 'up' else base_scale
+
+        xlim, ylim = self.ax.get_xlim(), self.ax.get_ylim()
+
+        # Calculate new limits centered on mouse position
+        x_center = event.xdata
+        y_center = event.ydata
+
+        new_width = (xlim[1] - xlim[0]) * scale_factor
+        new_height = (ylim[1] - ylim[0]) * scale_factor
+
+        # Set new limits centered on mouse position
+        self.ax.set_xlim([x_center - new_width * 0.5, x_center + new_width * 0.5])
+        self.ax.set_ylim([y_center - new_height * 0.5, y_center + new_height * 0.5])
+
+        self._keep_zoom = True
+        self.canvas.draw_idle()
+
+        # Show zoom level in status bar
+        new_xlim = self.ax.get_xlim()
+        self._show_status(f"Zoom: {new_xlim[1] - new_xlim[0]:.2f}° 2θ range", 1500)
+
+    # ============================================================
+    # Toggle Modes (Peak, Background, Fit)
+    # ============================================================
+
+    def toggle_peak_edit(self):
+        """Toggle manual peak editing mode."""
+        if self.btn_edit_peaks.isChecked():
+            self.deactivate_mpl_tools()
+            self.btn_edit_bg.setChecked(False)
+            self.btn_edit_bg.setText("Manual BG Edit: OFF")
+            self.btn_edit_bg.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
+            self.btn_fit_mode.setChecked(False)
+            self.btn_fit_mode.setText("Interactive Peak Fitting: OFF")
+            self.btn_fit_mode.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
+            self.btn_edit_peaks.setText("Manual Peak Edit: ON")
+            self.btn_edit_peaks.setStyleSheet("background-color: #ff9800; color: white; font-weight: bold;")
+            self.lbl_instr.setText("<i>Left Click: Add | Right Click: Remove</i>")
+            self.lbl_instr.setVisible(True)
+        else:
+            self.btn_edit_peaks.setText("Manual Peak Edit: OFF")
+            self.btn_edit_peaks.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
+            self.lbl_instr.setVisible(False)
+        self.update_plot_keep_zoom()
+
+    def toggle_bg_edit(self):
+        """Toggle manual background editing mode."""
+        if self.btn_edit_bg.isChecked():
+            self.deactivate_mpl_tools()
+            self.btn_edit_peaks.setChecked(False)
+            self.btn_edit_peaks.setText("Manual Peak Edit: OFF")
+            self.btn_edit_peaks.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
+            self.btn_fit_mode.setChecked(False)
+            self.btn_fit_mode.setText("Interactive Peak Fitting: OFF")
+            self.btn_fit_mode.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
+            self.btn_edit_bg.setText("Manual BG Edit: ON")
+            self.btn_edit_bg.setStyleSheet("background-color: #2196F3; color: white; font-weight: bold;")
+            self.lbl_instr.setText("<i>Left Click: Add/Drag point | Right Click: Remove</i>")
+            self.lbl_instr.setVisible(True)
+            self.check_apply_bg.setChecked(False)
+            self.check_apply_bg.setEnabled(False)
+        else:
+            self.btn_edit_bg.setText("Manual BG Edit: OFF")
+            self.btn_edit_bg.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
+            self.lbl_instr.setVisible(False)
+            self.check_apply_bg.setEnabled(True)
+        self.update_plot_keep_zoom()
+
+    def toggle_fit_mode(self):
+        """Toggle interactive peak fitting mode."""
+        if self.btn_fit_mode.isChecked():
+            self.deactivate_mpl_tools()
+            self.btn_edit_bg.setChecked(False)
+            self.btn_edit_bg.setText("Manual BG Edit: OFF")
+            self.btn_edit_bg.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
+            self.btn_edit_peaks.setChecked(False)
+            self.btn_edit_peaks.setText("Manual Peak Edit: OFF")
+            self.btn_edit_peaks.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
+            self.btn_fit_mode.setText("Interactive Peak Fitting: ON")
+            self.btn_fit_mode.setStyleSheet("background-color: #E91E63; color: white; font-weight: bold;")
+            self.lbl_instr.setText("<i>Left Click on a peak to Fit | Right Click to Remove Fit</i>")
+            self.lbl_instr.setVisible(True)
+            self.plot_tabs.setCurrentIndex(0)
+        else:
+            self.btn_fit_mode.setText("Interactive Peak Fitting: OFF")
+            self.btn_fit_mode.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
+            self.lbl_instr.setVisible(False)
+        self.update_plot_keep_zoom()
+
+    # ============================================================
+    # Fit Management Methods
+    # ============================================================
+
+    def clear_fits(self):
+        """Clear fitted peaks."""
+        selected_rows = sorted(list(set(item.row() for item in self.table_fits.selectedItems())), reverse=True)
+        if selected_rows:
+            for row in selected_rows:
+                item_x0 = self.table_fits.item(row, 0)
+                item_ds = self.table_fits.item(row, 7)
+                if item_x0 and item_ds:
+                    x0_str = item_x0.text()
+                    ds_label = item_ds.text()
+                    for ds in self.datasets:
+                        if ds["label"] == ds_label and "fits" in ds:
+                            ds["fits"] = [f for f in ds["fits"] if f"{f['x0']:.4f}" != x0_str]
+                self.table_fits.removeRow(row)
+            self.update_plot_keep_zoom()
+        else:
+            for ds in self.datasets:
+                if "fits" in ds:
+                    ds["fits"].clear()
+            self.table_fits.setRowCount(0)
+            self.update_plot_keep_zoom()
+
+    def recalc_scherrer(self):
+        """Recalculate Scherrer size for all fitted peaks."""
+        K_sch = self.spin_k_factor.value()
+        lam = self.spin_lambda.value()
+        U, V, W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
+        is_gauss = "Gaussian" in self.combo_profile_shape.currentText()
+        selected_idx = self.combo_micro_ds.currentIndex()
+        row = 0
+        for ds_idx, ds in enumerate(self.datasets):
+            if "fits" not in ds:
+                continue
+            if selected_idx >= 0 and ds_idx != selected_idx:
+                continue
+            for fit in ds["fits"]:
+                pfwhm = fit["fwhm"]
+                px0 = fit["x0"]
+                th_rad = np.radians(px0 / 2.0)
+                tan_th = np.tan(th_rad)
+                inst_fwhm = np.sqrt(max(U * (tan_th**2) + V * tan_th + W, 1e-9))
+                if is_gauss:
+                    beta_deg = np.sqrt(max(pfwhm**2 - inst_fwhm**2, 1e-6))
+                else:
+                    beta_deg = max(pfwhm - inst_fwhm, 1e-6)
+                beta_rad = np.radians(beta_deg)
+                size_nm = (K_sch * lam) / (beta_rad * np.cos(th_rad)) / 10.0 if beta_deg > 1e-5 else 0.0
+                if row < self.table_fits.rowCount():
+                    self.table_fits.setItem(row, 4, QTableWidgetItem(f"{size_nm:.1f}"))
+                row += 1
+
+    # ============================================================
+    # Mouse Event Handlers
+    # ============================================================
+
+    def on_click(self, event):
+        """Handle mouse click events on the plot with improved pan support."""
+        if event.inaxes != self.ax or self.toolbar.mode != "":
+            return
+
+        is_bg_mode = self.btn_edit_bg.isChecked()
+        is_peak_mode = self.btn_edit_peaks.isChecked()
+        is_fit_mode = self.btn_fit_mode.isChecked()
+
+        # Middle click or left click without edit mode = pan
+        if event.button == 2 or (event.button == 1 and not (is_bg_mode or is_peak_mode or is_fit_mode)):
+            self._pan_start = (event.x, event.y)
+            self._pan_start_xlim = self.ax.get_xlim()
+            self._pan_start_ylim = self.ax.get_ylim()
+            # Set cursor to hand for pan indication
+            self.canvas.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+
+        if not (is_bg_mode or is_peak_mode or is_fit_mode) or not self.datasets:
+            return
+        offset = self.spin_offset.value()
+        y_trans = self.combo_ys.currentText()
+        mouse_x, mouse_y = event.x, event.y
+        if event.button == 1:
+            best_ds_idx, best_anchor_idx, min_pixel_dist = -1, -1, float('inf')
+            if is_bg_mode:
+                for i, ds in enumerate(self.datasets):
+                    if not self.is_visible(i):
+                        continue
+                    if "current_x_plot" not in ds:
+                        continue
+                    x_raw, x_p = ds["current_x_raw"], ds["current_x_plot"]
+                    for j, (r_x, r_y) in enumerate(ds["bg_anchors"]):
+                        sort_idx = np.argsort(x_raw)
+                        px = np.interp(r_x, x_raw[sort_idx], x_p[sort_idx])
+                        if "Log10" in y_trans:
+                            py = np.log10(max(r_y, 1e-6))
+                        elif "sqrt" in y_trans:
+                            py = np.sqrt(max(r_y, 0))
+                        else:
+                            py = r_y
+                        py += (i * offset)
+                        screen_pt = self.ax.transData.transform((px, py))
+                        dist = np.sqrt((screen_pt[0] - mouse_x) ** 2 + (screen_pt[1] - mouse_y) ** 2)
+                        if dist < min_pixel_dist:
+                            min_pixel_dist, best_ds_idx, best_anchor_idx = dist, i, j
+                if min_pixel_dist < 15 and best_ds_idx != -1:
+                    self._drag_bg_pt = (best_ds_idx, best_anchor_idx)
+                    return
+            best_ds_idx, min_dy = -1, float('inf')
+            for i, ds in enumerate(self.datasets):
+                if not self.is_visible(i):
+                    continue
+                if "current_x_plot" not in ds:
+                    continue
+                x_p, y_p = ds["current_x_plot"], ds["current_y_plot"]
+                if not (min(x_p) <= event.xdata <= max(x_p)):
+                    continue
+                sort_idx = np.argsort(x_p)
+                interp_y = np.interp(event.xdata, x_p[sort_idx], y_p[sort_idx])
+                dy = abs(interp_y - event.ydata)
+                if dy < min_dy:
+                    min_dy, best_ds_idx = dy, i
+            if best_ds_idx != -1:
+                ds = self.datasets[best_ds_idx]
+                x_raw = ds["current_x_raw"]
+                sort_idx = np.argsort(ds["current_x_plot"])
+                click_x_raw = np.interp(event.xdata, ds["current_x_plot"][sort_idx], x_raw[sort_idx])
+                if is_bg_mode:
+                    clicked_trans_y = event.ydata - (best_ds_idx * offset)
+                    if "Log10" in y_trans:
+                        raw_y = 10 ** clicked_trans_y
+                    elif "sqrt" in y_trans:
+                        raw_y = max(clicked_trans_y, 0) ** 2
+                    else:
+                        raw_y = clicked_trans_y
+                    ds["bg_anchors"].append((click_x_raw, raw_y))
+                    self.update_plot_keep_zoom()
+                elif is_peak_mode:
+                    nearest_idx = np.argmin(np.abs(x_raw - click_x_raw))
+                    ds["peak_x_vals"].add(x_raw[nearest_idx])
+                    self.update_plot_keep_zoom()
+                elif is_fit_mode:
+                    if self.check_apply_bg.isChecked() and "current_bg_subtracted_y" in ds:
+                        y_raw = ds["current_bg_subtracted_y"]
+                    else:
+                        y_raw = ds["y"][ds["x"] > 0.001]
+                    mask = (x_raw > click_x_raw - 1.0) & (x_raw < click_x_raw + 1.0)
+                    if np.any(mask):
+                        x_slice, y_slice = x_raw[mask], y_raw[mask]
+                        local_peaks_idx, _ = find_peaks(y_slice, prominence=max(np.max(y_slice) * 0.02, 1e-5))
+                        if len(local_peaks_idx) == 0:
+                            local_peaks_idx = [np.argmin(np.abs(x_slice - click_x_raw))]
+                        if len(local_peaks_idx) > 3:
+                            sorted_idx = sorted(local_peaks_idx, key=lambda i: y_slice[i], reverse=True)[:3]
+                            local_peaks_idx = sorted(sorted_idx)
+                        p0 = []
+                        b_lower = []
+                        b_upper = []
+                        bg_guess = np.min(y_slice)
+                        max_I = np.max(y_slice)
+                        for idx in local_peaks_idx:
+                            x0_g = x_slice[idx]
+                            I0_g = max(y_slice[idx] - bg_guess, 1e-5)
+                            p0.extend([x0_g, I0_g, 0.15, 0.5, -0.1])
+                            b_lower.extend([x0_g - 0.25, 0, 0.01, 0.0, -0.9])
+                            b_upper.extend([x0_g + 0.25, max_I * 1.5, 3.0, 1.0, 0.9])
+                        p0.extend([0.0, bg_guess])
+                        b_lower.extend([-np.inf, -np.inf])
+                        b_upper.extend([np.inf, np.inf])
+                        try:
+                            popt, _ = curve_fit(multi_pseudo_voigt, x_slice, y_slice, p0=p0, bounds=(b_lower, b_upper), maxfev=2500)
+                            n_fitted_peaks = (len(popt) - 2) // 5
+                            best_peak_idx = -1
+                            min_dist = float('inf')
+                            for k in range(n_fitted_peaks):
+                                fit_x0 = popt[k * 5]
+                                dist = abs(fit_x0 - click_x_raw)
+                                if dist < min_dist:
+                                    min_dist = dist
+                                    best_peak_idx = k
+                            px0, pI0, pfwhm, peta, pA = popt[best_peak_idx * 5:(best_peak_idx + 1) * 5]
+                            area = pI0 * (peta * (pfwhm / 2) * np.pi + (1 - peta) * (pfwhm / 2) * np.sqrt(np.pi / np.log(2)))
+                            lam = self.spin_lambda.value()
+                            K_sch = self.spin_k_factor.value()
+                            U, V, W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
+                            is_gauss = "Gaussian" in self.combo_profile_shape.currentText()
+                            th_rad = np.radians(px0 / 2.0)
+                            tan_th = np.tan(th_rad)
+                            inst_fwhm = np.sqrt(max(U * (tan_th**2) + V * tan_th + W, 1e-9))
+                            if is_gauss:
+                                beta_deg = np.sqrt(max(pfwhm**2 - inst_fwhm**2, 1e-6))
+                            else:
+                                beta_deg = max(pfwhm - inst_fwhm, 1e-6)
+                            beta_rad = np.radians(beta_deg)
+                            size_nm = (K_sch * lam) / (beta_rad * np.cos(th_rad)) / 10.0 if beta_deg > 1e-5 else 0.0
+                            best_phase = "Unknown"
+                            min_diff = 0.5
+                            for ph in self.confirmed_phases:
+                                valid_d = ph["d"][ph["d"] > lam / 2.0]
+                                if len(valid_d) > 0:
+                                    th2_ph = np.degrees(2.0 * np.arcsin(lam / (2.0 * valid_d)))
+                                    diffs = np.abs(th2_ph - px0)
+                                    if np.min(diffs) < min_diff:
+                                        min_diff = np.min(diffs)
+                                        best_phase = ph["name"]
+                            cmb_phase = QComboBox()
+                            cmb_phase.addItems(["Unknown"] + [ph["name"] for ph in self.confirmed_phases])
+                            cmb_phase.setCurrentText(best_phase)
+                            cmb_dir = QComboBox()
+                            cmb_dir.addItems(["Isotropic", "[00l] (c-axis)", "[hk0] (ab-plane)"])
+                            if "fits" not in ds:
+                                ds["fits"] = []
+                            y_indiv_fit = pseudo_voigt(x_slice, px0, pI0, pfwhm, peta, pA)
+                            ds["fits"].append({"x0": px0, "I0": pI0, "fwhm": pfwhm, "eta": peta, "A": pA, "area": area,
+                                               "x_slice": x_slice, "y_fit": y_indiv_fit, "combo": cmb_phase,
+                                               "combo_dir": cmb_dir})
+                            r = self.table_fits.rowCount()
+                            self.table_fits.insertRow(r)
+                            self.table_fits.setItem(r, 0, QTableWidgetItem(f"{px0:.4f}"))
+                            self.table_fits.setItem(r, 1, QTableWidgetItem(f"{pfwhm:.4f}"))
+                            self.table_fits.setItem(r, 2, QTableWidgetItem(f"{area:.1f}"))
+                            self.table_fits.setItem(r, 3, QTableWidgetItem(f"{peta:.2f}"))
+                            self.table_fits.setItem(r, 4, QTableWidgetItem(f"{size_nm:.1f}"))
+                            self.table_fits.setCellWidget(r, 5, cmb_phase)
+                            self.table_fits.setCellWidget(r, 6, cmb_dir)
+                            self.table_fits.setItem(r, 7, QTableWidgetItem(ds["label"]))
+                            ds_idx = self.datasets.index(ds) if ds in self.datasets else -1
+                            if ds_idx >= 0:
+                                self.combo_micro_ds.setCurrentIndex(ds_idx)
+                            self.update_plot_keep_zoom()
+                        except Exception:
+                            pass
+        elif event.button == 3:
+            if event.xdata is None or event.ydata is None:
+                return
+            if is_bg_mode:
+                best_ds_idx, best_val, min_pixel_dist = -1, None, float('inf')
+                for i, ds in enumerate(self.datasets):
+                    if not self.is_visible(i):
+                        continue
+                    if "current_x_plot" not in ds:
+                        continue
+                    x_raw, x_p, y_p = ds["current_x_raw"], ds["current_x_plot"], ds["current_y_plot"]
+                    for j, (r_x, r_y) in enumerate(ds["bg_anchors"]):
+                        sort_idx = np.argsort(x_raw)
+                        px = np.interp(r_x, x_raw[sort_idx], x_p[sort_idx])
+                        if "Log10" in y_trans:
+                            py = np.log10(max(r_y, 1e-6))
+                        elif "sqrt" in y_trans:
+                            py = np.sqrt(max(r_y, 0))
+                        else:
+                            py = r_y
+                        py += (i * offset)
+                        screen_pt = self.ax.transData.transform((px, py))
+                        dist = np.sqrt((screen_pt[0] - mouse_x) ** 2 + (screen_pt[1] - mouse_y) ** 2)
+                        if dist < min_pixel_dist:
+                            min_pixel_dist, best_ds_idx, best_val = dist, i, j
+                if min_pixel_dist < 30 and best_ds_idx != -1:
+                    del self.datasets[best_ds_idx]["bg_anchors"][best_val]
+                    self.update_plot_keep_zoom()
+            else:
+                best_ds_idx, best_val, min_dist_x = -1, None, float('inf')
+                for i, ds in enumerate(self.datasets):
+                    if not self.is_visible(i):
+                        continue
+                    if is_peak_mode and "peak_x_vals" in ds:
+                        for p_val in list(ds["peak_x_vals"]):
+                            dist = abs(p_val - event.xdata)
+                            if dist < min_dist_x:
+                                min_dist_x, best_ds_idx, best_val = dist, i, p_val
+                    elif is_fit_mode and "fits" in ds:
+                        for j, fit in enumerate(ds["fits"]):
+                            dist = abs(fit["x0"] - event.xdata)
+                            if dist < min_dist_x:
+                                min_dist_x, best_ds_idx, best_val = dist, i, j
+                if min_dist_x < 1.0 and best_ds_idx != -1:
+                    if is_peak_mode:
+                        self.datasets[best_ds_idx]["peak_x_vals"].remove(best_val)
+                    elif is_fit_mode:
+                        deleted_fit = self.datasets[best_ds_idx]["fits"].pop(best_val)
+                        target_x0 = f"{deleted_fit['x0']:.4f}"
+                        target_ds_label = self.datasets[best_ds_idx]["label"]
+                        for row in range(self.table_fits.rowCount()):
+                            item_x0 = self.table_fits.item(row, 0)
+                            item_ds = self.table_fits.item(row, 7)
+                            if item_x0 and item_ds and item_x0.text() == target_x0 and item_ds.text() == target_ds_label:
+                                self.table_fits.removeRow(row)
+                                break
+                    self.update_plot_keep_zoom()
+
+    def on_mouse_move(self, event):
+        """Handle mouse move events for dragging and cursor updates."""
+        # Update cursor for pan mode
+        if hasattr(self, '_pan_start') and self._pan_start is not None:
+            if event.inaxes == self.ax:
+                self.canvas.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+
+        # Handle background point dragging - FIX: check if _drag_bg_pt is not None
+        if getattr(self, '_drag_bg_pt', None) is not None and event.inaxes == self.ax:
+            ds_idx, anchor_idx = self._drag_bg_pt
+            ds = self.datasets[ds_idx]
+            offset, y_trans = self.spin_offset.value(), self.combo_ys.currentText()
+            sort_idx = np.argsort(ds["current_x_plot"])
+            raw_x = np.interp(event.xdata, ds["current_x_plot"][sort_idx], ds["current_x_raw"][sort_idx])
+            clicked_trans_y = event.ydata - (ds_idx * offset)
+            if "Log10" in y_trans:
+                raw_y = 10 ** clicked_trans_y
+            elif "sqrt" in y_trans:
+                raw_y = max(clicked_trans_y, 0) ** 2
+            else:
+                raw_y = clicked_trans_y
+            ds["bg_anchors"][anchor_idx] = (raw_x, raw_y)
+            bg_method = self.combo_bg_method.currentText()
+            bg_deg = self.spin_bg_deg.value()
+            x_raw = ds["current_x_raw"]
+            bg_anchors = ds["bg_anchors"]
+            bg_anchors_sorted = sorted(bg_anchors, key=lambda pt: pt[0])
+            xa = np.array([pt[0] for pt in bg_anchors_sorted])
+            ya = np.array([pt[1] for pt in bg_anchors_sorted])
+            xa, unique_idx = np.unique(xa, return_index=True)
+            ya = ya[unique_idx]
+            if len(xa) > 1:
+                if "Poly" in bg_method:
+                    bg_line = np.polyval(np.polyfit(xa, ya, min(bg_deg, len(xa) - 1)), x_raw)
+                elif "Cubic" in bg_method:
+                    bg_line = CubicSpline(xa, ya, bc_type='natural')(x_raw) if len(xa) >= 4 else interp1d(xa, ya,
+                                                                                                          kind='linear',
+                                                                                                          fill_value="extrapolate")(
+                        x_raw)
+                elif "Linear" in bg_method:
+                    bg_line = interp1d(xa, ya, kind='linear', fill_value="extrapolate")(x_raw)
+            else:
+                bg_line = np.ones_like(x_raw) * ya[0]
+            ds["current_bg_line"] = bg_line
+            if "_bg_line_artist" in ds and ds["_bg_line_artist"]:
+                new_y = bg_line
+                if "Log10" in y_trans:
+                    new_y = np.log10(np.where(new_y <= 0, 1e-6, new_y))
+                elif "sqrt" in y_trans:
+                    new_y = np.sqrt(np.where(new_y < 0, 0, new_y))
+                ds["_bg_line_artist"].set_ydata(new_y + (ds_idx * offset))
+            if "_bg_scat_artist" in ds and ds["_bg_scat_artist"]:
+                anchor_plot_x, anchor_plot_y = [], []
+                x_plot = ds["current_x_plot"]
+                for ax_raw, ay_raw in bg_anchors:
+                    s_idx = np.argsort(x_raw)
+                    px = np.interp(ax_raw, x_raw[s_idx], x_plot[s_idx])
+                    if "Log10" in y_trans:
+                        py = np.log10(max(ay_raw, 1e-6))
+                    elif "sqrt" in y_trans:
+                        py = np.sqrt(max(ay_raw, 0))
+                    else:
+                        py = ay_raw
+                    anchor_plot_x.append(px)
+                    anchor_plot_y.append(py + (ds_idx * offset))
+                ds["_bg_scat_artist"].set_data(anchor_plot_x, anchor_plot_y)
+            self.canvas.draw_idle()
+            return
+
+        # Update cursor for different modes
+        if event.inaxes == self.ax:
+            is_bg_mode = self.btn_edit_bg.isChecked()
+            is_peak_mode = self.btn_edit_peaks.isChecked()
+            is_fit_mode = self.btn_fit_mode.isChecked()
+
+            if is_bg_mode or is_peak_mode or is_fit_mode:
+                self.canvas.setCursor(Qt.CursorShape.CrossCursor)
+            else:
+                self.canvas.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def on_release(self, event):
+        """Handle mouse release events."""
+        self._drag_bg_pt = None
+        self._shift_pressed = False
+
+        # Reset pan cursor
+        if hasattr(self, '_pan_start'):
+            self._pan_start = None
+            self.canvas.setCursor(Qt.CursorShape.ArrowCursor)
+
+        # If we were panning, redraw with zoom preserved
+        if hasattr(self, '_pan_start_xlim') and hasattr(self, '_pan_start_ylim'):
+            self._keep_zoom = True
+            self.canvas.draw_idle()
+
+    def eventFilter(self, obj, event):
+        """Filter events to capture keyboard events before matplotlib."""
+        if obj == self.canvas and event.type() == event.Type.KeyPress:
+            key = event.key()
+
+            if key == Qt.Key.Key_Left:
+                self._move_plot(-1, 0)
+                return True
+            elif key == Qt.Key.Key_Right:
+                self._move_plot(1, 0)
+                return True
+            elif key == Qt.Key.Key_Up:
+                self._move_plot(0, 1)
+                return True
+            elif key == Qt.Key.Key_Down:
+                self._move_plot(0, -1)
+                return True
+            elif key == Qt.Key.Key_Shift:
+                self._shift_pressed = True
+                return False
+        elif obj == self.canvas and event.type() == event.Type.KeyRelease:
+            if event.key() == Qt.Key.Key_Shift:
+                self._shift_pressed = False
+                return False
+
+        return super().eventFilter(obj, event)
+
+    def _move_plot(self, dx_dir, dy_dir):
+        """Move the plot in the specified direction."""
+        if not hasattr(self, "ax") or self.ax is None:
+            return
+
+        try:
+            x_min, x_max = self.ax.get_xlim()
+            y_min, y_max = self.ax.get_ylim()
+        except:
+            return
+
+        # Speed: 10% normal, 30% with Shift
+        speed_factor = 0.3 if self._shift_pressed else 0.1
+
+        dx = (x_max - x_min) * speed_factor
+        dy = (y_max - y_min) * speed_factor
+
+        if dx_dir != 0:
+            # Check inverted mode (d-spacing or 1/Q)
+            x_mode = self.combo_xaxis.currentText()
+            is_inverted = "d" in x_mode or "1/Q" in x_mode
+
+            if is_inverted:
+                dx_dir = -dx_dir
+
+            new_xmin = x_min + (dx * dx_dir)
+            new_xmax = x_max + (dx * dx_dir)
+            self.ax.set_xlim(new_xmin, new_xmax)
+
+        if dy_dir != 0:
+            new_ymin = y_min + (dy * dy_dir)
+            new_ymax = y_max + (dy * dy_dir)
+            self.ax.set_ylim(new_ymin, new_ymax)
+
+        self._keep_zoom = True
+        self.canvas.draw_idle()
+
+        # Update status bar
+        x_mode = self.combo_xaxis.currentText()
+        if "2θ" in x_mode:
+            x_label = "2θ"
+        elif "d" in x_mode:
+            x_label = "d"
+        else:
+            x_label = "1/Q"
+
+        final_xlim = self.ax.get_xlim()
+        final_ylim = self.ax.get_ylim()
+        self._show_status(
+            f"View: {x_label} {final_xlim[0]:.3f} - {final_xlim[1]:.3f}, "
+            f"Intensity {final_ylim[0]:.2f} - {final_ylim[1]:.2f}",
+            2000
+        )
+
+    # ============================================================
+    # Main Update Plot Method
+    # ============================================================
+
+    def update_plot(self):
+        """Update the main XRD plot with zoom preservation."""
+        # Save current limits before clearing
+        if self._keep_zoom and getattr(self, 'ax', None) is not None:
+            try:
+                saved_xlim = self.ax.get_xlim()
+                saved_ylim = self.ax.get_ylim()
+            except:
+                saved_xlim, saved_ylim = None, None
+        else:
+            saved_xlim, saved_ylim = None, None
+
+        self.ax.clear()
+
+        if not self.datasets:
+            self.canvas.draw_idle()
+            return
+
+        try:
+            offset = self.spin_offset.value()
+            lam = self.spin_lambda.value()
+            y_trans = self.combo_ys.currentText()
+            x_mode = self.combo_xaxis.currentText()
+            bg_method = self.combo_bg_method.currentText()
+            bg_deg = self.spin_bg_deg.value()
+            apply_bg = self.check_apply_bg.isChecked()
+            show_crosses = self.check_show_peak_marks.isChecked()
+            show_labels = self.check_show_peak_labels.isChecked()
+
+            if "2θ" in x_mode:
+                xlabel = f"2θ (°, λ = {lam:.5f} Å)"
+            elif "d" in x_mode:
+                xlabel = "d (Å)"
+            elif "1/Q" in x_mode:
+                xlabel = "1/Q (Å)"
+
+            global_max_y = 0
+            global_min_x, global_max_x = float('inf'), float('-inf')
+            visible_count = 0
+            lowest_tick = 0
+            tick_height = 0
+            tick_step = 0
+
+            for i, data in enumerate(self.datasets):
+                if not self.is_visible(i):
+                    continue
+                visible_count += 1
+                table_item = self.table.item(i, 2)
+                label_text = table_item.text() if table_item else data["label"]
+                mask = data["x"] > 0.001
+                x_raw, y_raw = data["x"][mask], data["y"][mask]
+                y_val = np.copy(y_raw)
+                bg_line = np.zeros_like(y_val)
+                bg_anchors = data.get("bg_anchors", [])
+
+                if len(bg_anchors) > 0:
+                    bg_anchors_sorted = sorted(bg_anchors, key=lambda pt: pt[0])
+                    xa = np.array([pt[0] for pt in bg_anchors_sorted])
+                    ya = np.array([pt[1] for pt in bg_anchors_sorted])
+                    xa, unique_idx = np.unique(xa, return_index=True)
+                    ya = ya[unique_idx]
+                    if len(xa) > 1:
+                        if "Poly" in bg_method:
+                            bg_line = np.polyval(np.polyfit(xa, ya, min(bg_deg, len(xa) - 1)), x_raw)
+                        elif "Cubic" in bg_method:
+                            bg_line = CubicSpline(xa, ya, bc_type='natural')(x_raw) if len(xa) >= 4 else interp1d(xa,
+                                                                                                                  ya,
+                                                                                                                  kind='linear',
+                                                                                                                  fill_value="extrapolate")(
+                                x_raw)
+                        elif "Linear" in bg_method:
+                            bg_line = interp1d(xa, ya, kind='linear', fill_value="extrapolate")(x_raw)
+                    else:
+                        bg_line = np.ones_like(x_raw) * ya[0]
+                    data["current_bg_line"] = bg_line
+
+                if len(bg_anchors) > 0:
+                    data["current_bg_subtracted_y"] = np.maximum(y_val - bg_line, 0)
+                else:
+                    data["current_bg_subtracted_y"] = y_val
+
+                if apply_bg and len(bg_anchors) > 0:
+                    y_val = data["current_bg_subtracted_y"]
+
+                if "Log10" in y_trans:
+                    y_val = np.log10(np.where(y_val <= 0, 1e-6, y_val))
+                    if not apply_bg and len(bg_anchors) > 0:
+                        bg_line = np.log10(np.where(bg_line <= 0, 1e-6, bg_line))
+                elif "sqrt" in y_trans:
+                    y_val = np.sqrt(np.where(y_val < 0, 0, y_val))
+                    if not apply_bg and len(bg_anchors) > 0:
+                        bg_line = np.sqrt(np.where(bg_line < 0, 0, bg_line))
+
+                if "2θ" in x_mode:
+                    x_plot = x_raw
+                elif "d" in x_mode:
+                    x_plot = lam / (2.0 * np.sin(np.radians(x_raw / 2.0)))
+                elif "1/Q" in x_mode:
+                    x_plot = lam / (4.0 * np.pi * np.sin(np.radians(x_raw / 2.0)))
+
+                base_y = y_val + (i * offset)
+                data["current_x_plot"], data["current_y_plot"], data["current_x_raw"] = x_plot, base_y, x_raw
+
+                if len(x_plot) > 0:
+                    global_min_x = min(global_min_x, np.min(x_plot))
+                    global_max_x = max(global_max_x, np.max(x_plot))
+                if max(base_y) > global_max_y:
+                    global_max_y = max(base_y)
+
+                x_vis, y_vis = downsample(x_plot, base_y, max_points=4000)
+                self.ax.plot(x_vis, y_vis, label=label_text, color=data["color"], linewidth=self.spin_line_w.value())
+
+                if not apply_bg and len(bg_anchors) > 0:
+                    line_artist, = self.ax.plot(x_plot, bg_line + (i * offset), '--', color='gray', linewidth=1.5,
+                                                alpha=0.8)
+                    anchor_plot_x, anchor_plot_y = [], []
+                    for ax_raw, ay_raw in bg_anchors:
+                        sort_idx = np.argsort(x_raw)
+                        px = np.interp(ax_raw, x_raw[sort_idx], x_plot[sort_idx])
+                        if "Log10" in y_trans:
+                            py = np.log10(max(ay_raw, 1e-6))
+                        elif "sqrt" in y_trans:
+                            py = np.sqrt(max(ay_raw, 0))
+                        else:
+                            py = ay_raw
+                        anchor_plot_x.append(px)
+                        anchor_plot_y.append(py + (i * offset))
+                    scat_artist, = self.ax.plot(anchor_plot_x, anchor_plot_y, 's', color='#2196F3', markersize=6)
+                    data["_bg_line_artist"] = line_artist
+                    data["_bg_scat_artist"] = scat_artist
+
+                peak_indices = [np.argmin(np.abs(x_raw - p_val)) for p_val in data["peak_x_vals"]]
+                if peak_indices:
+                    if show_crosses:
+                        self.ax.plot(x_plot[peak_indices], base_y[peak_indices], "x", color="red", markersize=6)
+                    if show_labels:
+                        for p in peak_indices:
+                            self.ax.annotate(f"{x_plot[p]:.2f}", xy=(x_plot[p], base_y[p]), xytext=(0, 5),
+                                             textcoords="offset points", ha='center', va='bottom', fontsize=8,
+                                             rotation=90)
+
+                if "fits" in data:
+                    for fit in data["fits"]:
+                        fx_raw, fy_raw = fit["x_slice"], fit["y_fit"]
+                        if "2θ" in x_mode:
+                            fx_plot = fx_raw
+                        elif "d" in x_mode:
+                            fx_plot = lam / (2.0 * np.sin(np.radians(fx_raw / 2.0)))
+                        elif "1/Q" in x_mode:
+                            fx_plot = lam / (4.0 * np.pi * np.sin(np.radians(fx_raw / 2.0)))
+                        f_bg = None
+                        if not apply_bg and len(bg_anchors) > 0:
+                            f_bg = interp1d(x_raw, bg_line, bounds_error=False, fill_value="extrapolate")
+                            fy_raw = fy_raw + f_bg(fx_raw)
+                        if "Log10" in y_trans:
+                            fy_raw = np.log10(np.where(fy_raw <= 0, 1e-6, fy_raw))
+                        elif "sqrt" in y_trans:
+                            fy_raw = np.sqrt(np.where(fy_raw < 0, 0, fy_raw))
+                        fy_plot = fy_raw + (i * offset)
+                        self.ax.plot(fx_plot, fy_plot, color='#E91E63', linewidth=2.0)
+                        if apply_bg or f_bg is None:
+                            fill_base = np.full_like(fy_raw, i * offset, dtype=float)
+                        else:
+                            base_raw = f_bg(fx_raw)
+                            if "Log10" in y_trans:
+                                base_raw = np.log10(np.where(base_raw <= 0, 1e-6, base_raw))
+                            elif "sqrt" in y_trans:
+                                base_raw = np.sqrt(np.where(base_raw < 0, 0, base_raw))
+                            fill_base = base_raw + (i * offset)
+                        self.ax.fill_between(fx_plot, fill_base, fy_plot, color='#E91E63', alpha=0.3)
+
+            if global_min_x == float('inf'):
+                global_min_x, global_max_x = 0, 180
+
+            # Plot confirmed phases
+            if self.confirmed_phases:
+                tick_height = global_max_y * 0.03
+                tick_step = global_max_y * 0.05
+                lowest_tick = - (len(self.confirmed_phases) + 1) * tick_step
+                tick_colors = ['#e41a1c', '#377eb8', '#4daf4a', '#984ea3', '#ff7f00', '#ffff33']
+                trans_blended = transforms.blended_transform_factory(self.ax.transAxes, self.ax.transData)
+                xlim = self.ax.get_xlim()
+                for k, phase in enumerate(self.confirmed_phases):
+                    color, y_base = tick_colors[k % len(tick_colors)], - (k + 1) * tick_step
+                    plot_x = []
+                    for d, intensity in zip(phase["d"], phase["i"]):
+                        if intensity < 50.0:
+                            continue
+                        val = None
+                        if "2θ" in x_mode and d > lam / 2.0:
+                            val = np.degrees(2.0 * np.arcsin(lam / (2.0 * d)))
+                        elif "d" in x_mode:
+                            val = d
+                        elif "1/Q" in x_mode:
+                            val = d / (2.0 * np.pi)
+                        if val is not None and xlim[0] <= val <= xlim[1]:
+                            plot_x.append(val)
+                    if plot_x:
+                        self.ax.vlines(x=plot_x, ymin=y_base, ymax=y_base + tick_height, color=color, linewidth=1.5)
+                        self.ax.text(0.98, y_base + tick_height / 2, f"{phase['name'][:25]}", color=color, va='center',
+                                     ha='right', fontsize=9, transform=trans_blended)
+            else:
+                lowest_tick = 0
+
+            # Plot overlay from search results
+            if self.overlay_lines is not None and self.table_matches.selectedItems():
+                phase_name = self.table_matches.item(self.table_matches.selectedItems()[0].row(), 0).text()
+                if phase_name in self.search_results_memory:
+                    db_d, db_i, _ = self.search_results_memory[phase_name]
+                    plot_x, plot_y = [], []
+                    xlim = self.ax.get_xlim()
+                    for d, intensity in zip(db_d, db_i):
+                        val = None
+                        if "2θ" in x_mode and d > lam / 2.0:
+                            val = np.degrees(2.0 * np.arcsin(lam / (2.0 * d)))
+                        elif "d" in x_mode:
+                            val = d
+                        elif "1/Q" in x_mode:
+                            val = d / (2.0 * np.pi)
+                        if val is not None and xlim[0] <= val <= xlim[1]:
+                            plot_x.append(val)
+                            plot_y.append((intensity / 1000.0) * global_max_y)
+                    if plot_x:
+                        self.overlay_lines = self.ax.vlines(x=plot_x, ymin=0, ymax=plot_y, color='purple', linewidth=2,
+                                                            alpha=0.7)
+
+            # Axis labels and formatting
+            self.ax.set_xlabel(xlabel, fontsize=self.spin_f_label.value())
+            unit_str = "arb. units" if (offset > 0 and visible_count > 1) else "counts"
+            if "Log10" in y_trans:
+                ylbl_final = f"Log10 Intensity ({unit_str})"
+            elif "sqrt" in y_trans:
+                ylbl_final = f"Sqrt Intensity ({unit_str})"
+            else:
+                ylbl_final = f"Intensity ({unit_str})"
+            self.ax.set_ylabel(ylbl_final, fontsize=self.spin_f_label.value())
+
+            aw = self.spin_axis_w.value()
+            self.ax.tick_params(which='both', direction='in', top=True, right=True, labelsize=self.spin_f_ticks.value(),
+                                width=aw)
+            for spine in self.ax.spines.values():
+                spine.set_linewidth(aw)
+
+            if self.check_minor.isChecked():
+                self.ax.xaxis.set_minor_locator(AutoMinorLocator())
+                self.ax.yaxis.set_minor_locator(AutoMinorLocator())
+                self.ax.tick_params(which='minor', direction='in', length=3, top=True, right=True)
+
+            # Set limits - with zoom preservation
+            if self._keep_zoom and saved_xlim is not None and saved_ylim is not None:
+                try:
+                    # Ensure limits are valid (min < max)
+                    if saved_xlim[0] < saved_xlim[1] and saved_ylim[0] < saved_ylim[1]:
+                        self.ax.set_xlim(saved_xlim[0], saved_xlim[1])
+                        self.ax.set_ylim(saved_ylim[0], saved_ylim[1])
+                        self._keep_zoom = False
+                except Exception as e:
+                    print(f"Error restoring zoom: {e}")
+                    self._keep_zoom = False
+            else:
+                # Auto-scale if no zoom preserved
+                self.ax.autoscale(enable=True, axis='both', tight=None)
+
+                # Adjust bottom for confirmed phases
+                if self.confirmed_phases and tick_height > 0:
+                    current_bottom = self.ax.get_ylim()[0]
+                    new_bottom = min(current_bottom, lowest_tick - tick_height * 0.5)
+                    self.ax.set_ylim(bottom=new_bottom)
+
+                # Apply user-defined ranges if set
+                try:
+                    if self.x_range.text().strip():
+                        x_range = list(map(float, self.x_range.text().split(',')))
+                        if len(x_range) == 2 and x_range[0] < x_range[1]:
+                            self.ax.set_xlim(x_range[0], x_range[1])
+                    if self.y_range.text().strip():
+                        y_range = list(map(float, self.y_range.text().split(',')))
+                        if len(y_range) == 2 and y_range[0] < y_range[1]:
+                            self.ax.set_ylim(y_range[0], y_range[1])
+                except Exception:
+                    pass
+
+            # Legend
+            try:
+                leg_size = self.spin_leg_font.value()
+                leg_style = self.combo_leg_style.currentText()
+                leg_mode = self.combo_leg_mode.currentText()
+                wgt = 'bold' if leg_style == 'bold' else 'normal'
+                sty = 'italic' if leg_style == 'italic' else 'normal'
+                legend_handles, legend_labels = self.ax.get_legend_handles_labels()
+                if legend_handles:
+                    if getattr(self.ax, 'legend_', None):
+                        self.ax.legend_.remove()
+                    leg = None
+                    ncol = self.spin_leg_ncol.value()
+                    if leg_mode == 'Auto':
+                        auto_ncol = max(1, visible_count // 12)
+                        leg = self.ax.legend(legend_handles, legend_labels, loc='upper right',
+                                             frameon=self.check_leg_frame.isChecked(), ncol=max(ncol, auto_ncol),
+                                             prop={'size': leg_size, 'weight': wgt, 'style': sty}, borderaxespad=0.3,
+                                             handlelength=1.6, labelspacing=0.25)
+                    elif leg_mode == 'Inset Right':
+                        x0 = self.spin_leg_x.value()
+                        y0 = self.spin_leg_y.value()
+                        leg = self.ax.legend(legend_handles, legend_labels, loc='upper right', bbox_to_anchor=(x0, y0),
+                                             bbox_transform=self.ax.transAxes, frameon=self.check_leg_frame.isChecked(),
+                                             ncol=ncol, prop={'size': leg_size, 'weight': wgt, 'style': sty},
+                                             borderaxespad=0.15, handlelength=1.4, labelspacing=0.2)
+                    elif leg_mode == 'Inset Left':
+                        x0 = self.spin_leg_x.value()
+                        y0 = self.spin_leg_y.value()
+                        leg = self.ax.legend(legend_handles, legend_labels, loc='upper left', bbox_to_anchor=(x0, y0),
+                                             bbox_transform=self.ax.transAxes, frameon=self.check_leg_frame.isChecked(),
+                                             ncol=ncol, prop={'size': leg_size, 'weight': wgt, 'style': sty},
+                                             borderaxespad=0.15, handlelength=1.4, labelspacing=0.2)
+                    elif leg_mode == 'Top Outside':
+                        leg = self.ax.legend(legend_handles, legend_labels, loc='lower center',
+                                             bbox_to_anchor=(0.5, 1.02), bbox_transform=self.ax.transAxes,
+                                             frameon=self.check_leg_frame.isChecked(),
+                                             ncol=max(ncol, min(4, max(1, visible_count // 8))),
+                                             prop={'size': leg_size, 'weight': wgt, 'style': sty}, borderaxespad=0.2,
+                                             handlelength=1.5, columnspacing=0.8, labelspacing=0.25)
+                    if leg:
+                        leg.set_in_layout(False)
+                        try:
+                            leg.get_frame().set_alpha(0.85)
+                        except Exception:
+                            pass
+                        if self.check_drag_leg.isChecked():
+                            leg.set_draggable(True)
+            except AttributeError:
+                self.ax.legend(loc='upper right', fontsize=10, frameon=False)
+
+            self.canvas.draw_idle()
+        except Exception as e:
+            print(f"Plot error: {e}")
+
+    # ============================================================
+    # Export Methods
+    # ============================================================
+
+    def export_plot(self):
+        """Export the current plot to file."""
+        if not self.datasets:
+            return
+        f, _ = QFileDialog.getSaveFileName(self, "Export Plot", "xrd_plot.png", "PNG (*.png);;PDF (*.pdf);;SVG (*.svg)")
+        if f:
+            try:
+                orig_size = self.figure.get_size_inches()
+                self.figure.set_size_inches(self.spin_fig_w.value() / 25.4, self.spin_fig_h.value() / 25.4)
+                self.figure.savefig(f, dpi=600)
+                self.figure.set_size_inches(orig_size)
+                self.canvas.draw_idle()
+                QMessageBox.information(self, "Success", "Plot exported successfully at 600 DPI.")
+            except Exception as e:
+                QMessageBox.warning(self, "Error", f"Export failed:\n{e}")
+
+    def export_pdf_report(self):
+        """Generate a full PDF report with all plots and tables."""
+        if not self.datasets:
+            return QMessageBox.warning(self, "Empty", "Please load and analyze data before generating a report.")
+        f, _ = QFileDialog.getSaveFileName(self, "Export PDF Report", "XRD_Analysis_Report.pdf", "PDF Files (*.pdf)")
+        if not f:
+            return
+        self.btn_export_pdf.setText("Generating PDF...")
+        self.btn_export_pdf.setEnabled(False)
+        QApplication.processEvents()
+        from matplotlib.backends.backend_pdf import PdfPages
+        try:
+            with PdfPages(f) as pdf:
+                for fig, s_w, s_h in [(self.figure, 11.69, 8.27), (self.fig_wh, 8.27, 6.0), (self.figure_insitu, 11.69, 8.27), (self.fig_kin, 8.27, 6.0)]:
+                    if getattr(self, 'fig_kin', None) == fig and not (len(fig.axes) > 0 and len(fig.axes[0].lines) > 0):
+                        continue
+                    if getattr(self, 'figure_insitu', None) == fig and not (len(fig.axes) > 0 and (len(fig.axes[0].lines) > 0 or len(fig.axes[0].collections) > 0)):
+                        continue
+                    if getattr(self, 'fig_wh', None) == fig and not (len(fig.axes) > 0 and len(fig.axes[0].lines) > 0):
+                        continue
+                    orig = fig.get_size_inches()
+                    fig.set_size_inches(s_w, s_h)
+                    pdf.savefig(fig, dpi=300, bbox_inches='tight')
+                    fig.set_size_inches(orig)
+                fig_tab, (ax1, ax2) = plt.subplots(2, 1, figsize=(8.27, 11.69))
+                ax1.axis('off')
+                ax2.axis('off')
+                ax1.text(0.5, 1.0, f"XRD Analysis Report\n\nDate: {dt.now().strftime('%Y-%m-%d %H:%M')}\nRadiation: {self.combo_rad.currentText()}", fontsize=14, fontweight='bold', ha='center', va='top')
+                if self.table_rir.rowCount() > 0:
+                    ax1.text(0.5, 0.8, "Semi-Quantitative Analysis (RIR)", fontsize=12, fontweight='bold', ha='center')
+                    tab1 = ax1.table(cellText=[[self.table_rir.item(r, c).text() if self.table_rir.item(r, c) else "" for c in range(4)] for r in range(self.table_rir.rowCount())], colLabels=["Phase Name", "Intensity (I)", "RIR Value", "Weight (Wt%)"], loc='center', bbox=[0.0, 0.2, 1.0, 0.5])
+                    tab1.auto_set_font_size(False)
+                    tab1.set_fontsize(9)
+                if self.table_micro.rowCount() > 0:
+                    ax2.text(0.5, 0.9, "Microstructure (Williamson-Hall)", fontsize=12, fontweight='bold', ha='center')
+                    tab2 = ax2.table(cellText=[[self.table_micro.item(r, c).text() if self.table_micro.item(r, c) else "" for c in range(5)] for r in range(self.table_micro.rowCount())], colLabels=["Phase", "2θ", "FWHM (Corr)", "β*cos(θ)", "4*sin(θ)"], loc='center', bbox=[0.0, 0.3, 1.0, 0.5])
+                    tab2.auto_set_font_size(False)
+                    tab2.set_fontsize(9)
+                pdf.savefig(fig_tab)
+                plt.close(fig_tab)
+            QMessageBox.information(self, "Success", "PDF Report successfully generated!")
+        except Exception as e:
+            QMessageBox.warning(self, "Export Error", f"Failed to generate PDF:\n{e}")
+        finally:
+            self.btn_export_pdf.setText("GENERATE FULL PDF REPORT")
+            self.btn_export_pdf.setEnabled(True)
+
+    # ============================================================
+    # Database and STR Loading Methods
+    # ============================================================
+
+    def load_sqlite_database(self):
+        """Load SQLite database files."""
+        files, _ = QFileDialog.getOpenFileNames(self, "Open Databases", "", "SQLite Database (*.sq *.sqlite *.db)")
+        if files:
+            for f in files:
+                if f not in self.db_paths:
+                    self.db_paths.append(f)
+                    self.migrate_database_to_compact(f)
+            self.settings.setValue("db_paths", self.db_paths)
+            self.update_db_labels(silent=False)
+
+    def clear_databases(self):
+        """Clear all loaded databases."""
+        self.db_paths.clear()
+        self.settings.setValue("db_paths", [])
+        self.lbl_dbs.setText("No DBs loaded")
+        self.lbl_dbs.setStyleSheet("color: #555; font-style: italic; font-weight: bold;")
+        if hasattr(self, 'btn_run_search'):
+            self.btn_run_search.setEnabled(False)
+        QMessageBox.information(self, "Databases", "Database list cleared.")
+
+    # ============================================================
+    # Quick Search Methods
+    # ============================================================
+
+    def quick_search_db(self):
+        """Quick search the database for a phase."""
+        if not self.db_paths:
+            return QMessageBox.warning(self, "Missing Database", "Please load at least one DB first.")
+        query = self.input_quick_search.text().strip()
+        if not query:
+            return
+        self.table_quick_results.setRowCount(0)
+        self.search_results_memory.clear()
+        added_count = 0
+        try:
+            for db in self.db_paths:
+                if added_count >= 100:
+                    break
+                db_prefix = os.path.basename(db).split('.')[0][:3].upper()
+                conn = sqlite3.connect(db)
+                try:
+                    conn.execute("PRAGMA query_only = ON")
+                    conn.execute("PRAGMA temp_store = MEMORY")
+                    conn.execute("PRAGMA busy_timeout = 1500")
+                except Exception:
+                    pass
+                c = conn.cursor()
+                formula_col = None
+                name_col = None
+                has_blob = False
+                c.execute("PRAGMA table_info(id)")
+                for col in c.fetchall():
+                    col_name = col[1]
+                    col_lower = col_name.lower()
+                    if col_lower in ('chemical_formula', 'formula', 'chem_formula', 'sum_formula', 'formula_sum'):
+                        formula_col = col_name
+                    if col_lower in ('mineralname', 'mineral_name', 'name', 'phase_name', 'commonname', 'common_name'):
+                        name_col = col_name
+                    if col_lower == 'peaks_blob':
+                        has_blob = True
+                search_terms = []
+                sql_parts = []
+                if formula_col:
+                    sql_parts.append(f"{formula_col} LIKE ? COLLATE NOCASE")
+                    search_terms.append(f"%{query}%")
+                if name_col:
+                    sql_parts.append(f"{name_col} LIKE ? COLLATE NOCASE")
+                    search_terms.append(f"%{query}%")
+                if not sql_parts:
+                    conn.close()
+                    continue
+                remaining = 100 - added_count
+                blob_expr = "peaks_blob" if has_blob else "NULL"
+                pattern_clause = "((dvalue IS NOT NULL AND TRIM(dvalue) != '') OR peaks_blob IS NOT NULL)" if has_blob else "(dvalue IS NOT NULL AND TRIM(dvalue) != '')"
+                c.execute(
+                    f"SELECT rowid, {formula_col or 'NULL'}, {name_col or 'NULL'}, dvalue, intensita, {blob_expr} "
+                    f"FROM id WHERE ({' OR '.join(sql_parts)}) "
+                    f"AND {pattern_clause} "
+                    "LIMIT ?",
+                    tuple(search_terms + [remaining])
+                )
+                for row in c:
+                    cod_id = row[0]
+                    formula = row[1] if row[1] else "Unknown"
+                    mineral = row[2] if row[2] else ""
+                    name_key = f"[{db_prefix}] {mineral} - {formula}" if mineral else f"[{db_prefix}] {formula}"
+                    if name_key in self.search_results_memory:
+                        name_key = f"{name_key} [ID {cod_id}]"
+                    r = self.table_quick_results.rowCount()
+                    self.table_quick_results.insertRow(r)
+                    self.table_quick_results.setItem(r, 0, QTableWidgetItem(formula))
+                    self.table_quick_results.setItem(r, 1, QTableWidgetItem(mineral))
+                    self.table_quick_results.setItem(r, 2, QTableWidgetItem(f"{db_prefix}-{cod_id}"))
+                    parsed_blob = _blob_to_peak_arrays(row[5])
+                    if parsed_blob is None:
+                        d_arr = _parse_peak_string(row[3])
+                        i_arr = _parse_peak_string(row[4])
+                    else:
+                        d_arr, i_arr, _ = parsed_blob
+                    self.search_results_memory[name_key] = (d_arr, i_arr, cod_id)
+                    added_count += 1
+                    if added_count >= 100:
+                        break
+                conn.close()
+        except Exception as e:
+            QMessageBox.warning(self, "Error", str(e))
+
+    def plot_quick_phase(self):
+        """Plot the selected quick search phase."""
+        selected = self.table_quick_results.selectedItems()
+        if not selected:
+            return
+        r = selected[0].row()
+        formula = self.table_quick_results.item(r, 0).text()
+        mineral = self.table_quick_results.item(r, 1).text()
+        db_prefix = self.table_quick_results.item(r, 2).text().split('-')[0]
+        name_key = f"[{db_prefix}] {mineral} - {formula}" if mineral else f"[{db_prefix}] {formula}"
+        self._plot_phase_from_memory(name_key)
+
+    def add_quick_phase(self):
+        """Add selected quick search phase to confirmed phases."""
+        selected = self.table_quick_results.selectedItems()
+        if not selected:
+            return
+        r = selected[0].row()
+        formula = self.table_quick_results.item(r, 0).text()
+        mineral = self.table_quick_results.item(r, 1).text()
+        full_id_str = self.table_quick_results.item(r, 2).text()
+        db_prefix = full_id_str.split('-')[0]
+        cod_id = full_id_str.split('-')[1]
+        name_key = f"[{db_prefix}] {mineral} - {formula}" if mineral != "Unknown" else f"[{db_prefix}] {formula}"
+        if name_key not in self.search_results_memory:
+            return
+        db_d, db_i, _ = self.search_results_memory[name_key]
+        existing_items = [self.list_confirmed.item(i).text() for i in range(self.list_confirmed.count())]
+        if name_key in existing_items:
+            return
+        self.confirmed_phases = [p for p in self.confirmed_phases if p["name"] != name_key]
+        self.confirmed_phases.append({"name": name_key, "d": db_d, "i": db_i, "cod_id": cod_id})
+        self.list_confirmed.addItem(name_key)
+        self._keep_zoom = False
+        self.update_plot()
+
+    # ============================================================
+    # Sync, Build, Enrich, and Molecule Methods
+    # ============================================================
+
+    def abort_sync(self):
+        """Signal every running sync/build worker to stop.
+
+        Deliberately does NOT call QThread.wait() here: wait() blocks the calling
+        thread (the GUI thread, since this runs in a button click handler) until
+        the target thread actually returns from run() -- and a worker mid-download
+        or mid-compile can legitimately take a while to notice self._is_running
+        went False (up to the compile timeout, 120s, or a network timeout). That
+        used to freeze the ENTIRE UI (unresponsive, no repaint) for however long
+        that took. Each worker already emits its own finished/error signal
+        (connected to on_incremental_error, on_db_error, on_enrich_error, etc.)
+        when it actually stops, and those handlers already do the button
+        re-enabling, label refresh, and "stopped" messaging -- so there is
+        nothing left for this method to block on.
+        """
+        workers = []
+        if hasattr(self, 'cif_worker') and self.cif_worker is not None and self.cif_worker.isRunning():
+            workers.append(self.cif_worker)
+        if hasattr(self, '_incremental_worker') and self._incremental_worker is not None and self._incremental_worker.isRunning():
+            workers.append(self._incremental_worker)
+        if hasattr(self, '_enrich_worker') and self._enrich_worker is not None and self._enrich_worker.isRunning():
+            workers.append(self._enrich_worker)
+
+        if not workers:
+            self.btn_abort_sync.setText("Abort")
+            self.btn_abort_sync.setEnabled(False)
+            return
+
+        self.btn_abort_sync.setEnabled(False)
+        self.btn_abort_sync.setText("Stopping...")
+
+        for w in workers:
+            w.stop()
+
+        self._show_status(
+            "Stopping... this can take a little while if a download or pattern compile "
+            "is already in progress; the button and labels will update once it actually stops.",
+            8000
+        )
+
+    def show_sync_status(self):
+        """Show the current sync status in a message box."""
+        status = self.check_sync_status()
+        QMessageBox.information(self, "Sync Status", status)
+
+    def reset_sync_checkpoint(self):
+        """Reset the sync checkpoint to force a full re-sync."""
+        if not self.db_paths:
+            QMessageBox.warning(self, "Error", "No database loaded.")
+            return
+
+        db_path = self.db_paths[0]
+        checkpoint_id, checkpoint_date = self._get_checkpoint_summary(db_path)
+        if checkpoint_id:
+            current_state = f"Current checkpoint: COD ID {int(checkpoint_id):,} (last synced {checkpoint_date or 'unknown date'})."
+        else:
+            current_state = "There is no checkpoint yet, so this has no effect right now."
+
+        reply = QMessageBox.question(
+            self,
+            "Reset Checkpoint",
+            "NOT a routine step -- do not click this before every Incremental Update.\n\n"
+            f"{current_state}\n\n"
+            "Resetting throws that away and forces the NEXT Incremental Update to re-scan the "
+            "entire COD ID range from 0, which can take many hours even though already-downloaded "
+            "entries are still skipped. Normal usage is to just click 'Incremental Update from COD' "
+            "directly -- it resumes automatically.\n\n"
+            "Only reset if you specifically suspect the checkpoint is wrong or want to re-verify "
+            "full coverage.\n\nAre you sure you want to reset it?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+            cur.execute("DELETE FROM sync_checkpoint WHERE key = 'last_processed_id'")
+            cur.execute("DELETE FROM sync_checkpoint WHERE key = 'last_sync_date'")
+            conn.commit()
+            conn.close()
+            QMessageBox.information(self, "Success",
+                                    "Sync checkpoint has been reset. The next sync will start from the beginning.")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to reset checkpoint:\n{e}")
+
+    def build_db_from_cifs(self):
+        """Build database from local CIF files."""
+        cif_folder = QFileDialog.getExistingDirectory(self, "Select Folder containing CSD/ICSD .cif files")
+        if not cif_folder:
+            return
+        db_path, _ = QFileDialog.getSaveFileName(self, "Save New Database As", "My_Local_Database.sq",
+                                                 "SQLite Database (*.sq *.db)")
+        if not db_path:
+            return
+
+        if hasattr(self, 'cif_worker') and self.cif_worker.isRunning():
+            self.cif_worker.stop()
+            self.cif_worker.wait()
+
+        self.btn_build_local_cifs.setEnabled(False)
+        self.btn_build_local_cifs.setStyleSheet("background-color: #FF9800; color: white; font-weight: bold; height: 40px;")
+        self.btn_abort_sync.setEnabled(True)
+        self.db_progress.setValue(0)
+
+        self.cif_worker = LocalCIFBuilderWorker(cif_folder, db_path)
+        self.cif_worker.progress.connect(self.on_cif_build_progress)
+        self.cif_worker.finished_build.connect(self.on_cif_build_finished)
+        self.cif_worker.error.connect(self.on_cif_build_error)
+        self.cif_worker.start()
+
+    def on_cif_build_progress(self, current, total, text):
+        """Handle CIF build progress."""
+        self.btn_build_local_cifs.setText(f"{current}/{total} | {text[:20]}")
+        self.db_progress.setValue(int((current / total) * 100))
+
+    def on_cif_build_finished(self, added, msg):
+        """Handle CIF build completion."""
+        self.btn_build_local_cifs.setText("Build DB from Local CIF Folder (CSD/ICSD)")
+        self.btn_build_local_cifs.setStyleSheet("background-color: #3F51B5; color: white; font-weight: bold; height: 40px;")
+        self.btn_build_local_cifs.setEnabled(True)
+        self.btn_abort_sync.setEnabled(False)
+        self.db_progress.setValue(0)
+        self.cif_worker = None
+        QMessageBox.information(self, "Database Built!", f"Successfully compiled {added} structural files into the database.\n\nYou can now load this database in the 'Phase ID & Quant' tab.")
+
+    def on_cif_build_error(self, err_msg):
+        """Handle CIF build error."""
+        self.btn_build_local_cifs.setText("Build DB from Local CIF Folder (CSD/ICSD)")
+        self.btn_build_local_cifs.setStyleSheet("background-color: #3F51B5; color: white; font-weight: bold; height: 40px;")
+        self.btn_build_local_cifs.setEnabled(True)
+        self.btn_abort_sync.setEnabled(False)
+        self.db_progress.setValue(0)
+        self.cif_worker = None
+        QMessageBox.critical(self, "Error", f"Failed to build local DB:\n{err_msg}")
+
+    def enrich_current_database_patterns(self):
+        """Enrich current database with XRPD patterns."""
+        if not self.db_paths:
+            QMessageBox.warning(self, "Missing Database", "Please load at least one DB first.")
+            return
+
+        if len(self.db_paths) == 1:
+            db_path = self.db_paths[0]
+        else:
+            items = [os.path.basename(p) for p in self.db_paths]
+            item, ok = QInputDialog.getItem(self, "Select DB to Enrich",
+                                             "Choose which SQLite DB should be enriched with XRPD patterns:",
+                                             items, 0, False)
+            if not ok:
+                return
+            idx = items.index(item)
+            db_path = self.db_paths[idx]
+
+        overwrite = QMessageBox.question(self, "Overwrite?",
+                                         "Reprocess entries even if they already have XRPD patterns (flag has_pattern=1)?",
+                                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                         QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+
+        maxrows, ok = QInputDialog.getInt(self, "Batch Size",
+                                          "Maximum entries to process in this run (0 = all eligible):",
+                                          2000, 0, 1000000, 1)
+        if not ok:
+            return
+
+        self.btn_enrich_current_db.setEnabled(False)
+        self.btn_build_local_cifs.setEnabled(False)
+        self.btn_abort_sync.setEnabled(True)
+        self.db_progress.setValue(0)
+        self._show_status(f"Enriching DB '{os.path.basename(db_path)}' with XRPD patterns...")
+
+        self._enrich_worker = DBPatternEnricherWorker(db_path, wavelength=None, overwrite=overwrite, maxrows=maxrows)
+        self._enrich_worker.progress.connect(self.on_enrich_progress)
+        self._enrich_worker.finished_enrich.connect(self.on_enrich_finished)
+        self._enrich_worker.error.connect(self.on_enrich_error)
+        self._enrich_worker.start()
+
+    def on_enrich_progress(self, current, total, message):
+        """Handle enrichment progress with UI updates."""
+        if total > 0:
+
+            progress_pct = int(current / total * 100)
+            self.db_progress.setValue(progress_pct)
+
+            status_msg = f"Enriching: {current:,}/{total:,} ({progress_pct}%)"
+            self._show_status(status_msg, 5000)
+
+            if current % 50 == 0 or current == total:
+                self.update_db_labels(silent=True)
+                # Force UI event processing
+                QApplication.processEvents()
+
+            if current % 100 == 0:
+                print(f"Progress: {current:,}/{total:,} ({progress_pct}%) - {message}")
+
+    def on_enrich_finished(self, done, failed, message):
+        """Handle enrichment completion."""
+        self.btn_enrich_current_db.setEnabled(True)
+        self.btn_build_local_cifs.setEnabled(True)
+        self.btn_abort_sync.setEnabled(False)
+        self.db_progress.setValue(100)
+        self._show_status("Enrich DB finished.")
+        QMessageBox.information(self, "XRPD Pattern Enrichment", message)
+        self.update_db_labels(silent=True)
+        for db_path in self.db_paths:
+            self.migrate_database_to_compact(db_path)
+        self._enrich_worker = None
+
+    def on_enrich_error(self, msg):
+        """Handle enrichment error."""
+        self.btn_enrich_current_db.setEnabled(True)
+        self.btn_build_local_cifs.setEnabled(True)
+        self.btn_abort_sync.setEnabled(False)
+        self.db_progress.setValue(0)
+        self._show_status("Error in XRPD enrichment.")
+        self._enrich_worker = None
+        QMessageBox.warning(self, "Error", str(msg))
+
+    def load_molecule_rb(self):
+        """Load 3D molecule file for rigid body import."""
+        f, _ = QFileDialog.getOpenFileName(self, "Open 3D Molecule", "", "Molecule Files (*.xyz *.pdb *.mol);;All Files (*)")
+        if f:
+            self.process_molecule_file(f)
+
+    def process_molecule_file(self, filepath):
+        """Process molecule file and generate TOPAS rigid body code."""
+        try:
+            from pymatgen.core import Molecule
+            ext = filepath.lower().split('.')[-1]
+            if ext == 'mol':
+                with open(filepath, 'r', encoding='utf-8') as f:
+                    lines = f.readlines()
+                if len(lines) < 4:
+                    raise ValueError("Invalid .mol file structure.")
+                num_atoms = int(lines[3][0:3].strip())
+                species, coords_list = [], []
+                for i in range(4, 4+num_atoms):
+                    line = lines[i]
+                    if len(line) < 32:
+                        continue
+                    x, y, z = float(line[0:10]), float(line[10:20]), float(line[20:30])
+                    sym = line[31:34].strip()
+                    species.append(sym)
+                    coords_list.append([x, y, z])
+                mol = Molecule(species, coords_list)
+            else:
+                mol = Molecule.from_file(filepath)
+            out = [f"' === Rigid Body Z-Matrix for {os.path.basename(filepath)} ===", ""]
+            out.append("rigid")
+            coords = [site.coords for site in mol]
+            labels = [f"{site.species_string}{i+1}" for i, site in enumerate(mol)]
+            for i in range(len(mol)):
+                if i == 0:
+                    out.append(f"    z_matrix {labels[i]}")
+                elif i == 1:
+                    d = np.linalg.norm(coords[1] - coords[0])
+                    out.append(f"    z_matrix {labels[1]:<6} {labels[0]:<6} {d:.5f}")
+                elif i == 2:
+                    d = np.linalg.norm(coords[2] - coords[1])
+                    v1 = coords[2] - coords[1]
+                    v2 = coords[0] - coords[1]
+                    cos_a = np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2))
+                    ang = np.degrees(np.arccos(np.clip(cos_a, -1.0, 1.0)))
+                    out.append(f"    z_matrix {labels[2]:<6} {labels[1]:<6} {d:.5f}  {labels[0]:<6} {ang:.5f}")
+                else:
+                    r1, r2, r3 = i-1, i-2, i-3
+                    d = np.linalg.norm(coords[i] - coords[r1])
+                    v1 = coords[i] - coords[r1]
+                    v2 = coords[r2] - coords[r1]
+                    n1_norm_v = np.linalg.norm(v1) * np.linalg.norm(v2)
+                    if n1_norm_v > 1e-8:
+                        cos_a = np.dot(v1, v2) / n1_norm_v
+                        ang = np.degrees(np.arccos(np.clip(cos_a, -1.0, 1.0)))
+                    else:
+                        ang = 0.0
+                    b1 = coords[r1] - coords[i]
+                    b2 = coords[r2] - coords[r1]
+                    b3 = coords[r3] - coords[r2]
+                    n1 = np.cross(b1, b2)
+                    n2 = np.cross(b2, b3)
+                    n1_norm = np.linalg.norm(n1)
+                    n2_norm = np.linalg.norm(n2)
+                    if n1_norm < 1e-5 or n2_norm < 1e-5:
+                        dih = 0.0
+                    else:
+                        n1 /= n1_norm
+                        n2 /= n2_norm
+                        b2_unit = b2 / np.linalg.norm(b2)
+                        m1 = np.cross(n1, b2_unit)
+                        x_val = np.dot(n1, n2)
+                        y_val = np.dot(m1, n2)
+                        dih = np.degrees(np.arctan2(y_val, x_val))
+                    out.append(f"    z_matrix {labels[i]:<6} {labels[r1]:<6} {d:.5f}  {labels[r2]:<6} {ang:.5f}  {labels[r3]:<6} {dih:.5f}")
+            out.append("")
+            out.append("    ' Translation and Rotation of the Rigid Body in the unit cell")
+            out.append("    Translate(0, 0, 0)")
+            out.append("    Rotate(0, 0, 0)")
+            out.append("")
+            out.append(f"' Total atoms mathematically translated: {len(mol)}")
+            self.text_rb_out.setPlainText("\n".join(out))
+            self.tabs.setCurrentIndex(7)
+            QMessageBox.information(self, "Success", f"Rigid Body successfully created!\nGenerated Z-Matrix for {len(mol)} atoms.")
+        except Exception as e:
+            QMessageBox.warning(self, "Import Error", f"Failed to parse molecule file:\n{e}")
+
+    def closeEvent(self, event):
+        """Handle window close event - ensure all threads are stopped."""
+        # Stop all worker threads
+        workers = [
+            self.cif_worker,
+            self._incremental_worker,
+            self._enrich_worker,
+            self.search_match_worker,
+            self._topas_worker,
+            self._startup_stats_worker,
+            self._checkpoint_fetch_worker,
+        ]
+
+        for worker in workers:
+            if worker is not None and worker.isRunning():
+                worker.stop()
+                worker.wait(2000)  # Wait up to 2 seconds for each worker
+
+        # Accept the close event
+        event.accept()
+
+if __name__ == "__main__":
+    # Must be the very first thing that runs, before QApplication or anything
+    # else. Without this, a frozen (PyInstaller) build re-launches the WHOLE
+    # app -- a new GUI window each time -- for every worker process spawned by
+    # any multiprocessing.Pool (used by CODIncrementalUpdaterWorker and
+    # DBPatternEnricherWorker to compile XRPD patterns across CPU cores). A
+    # frozen executable has no separate "python interpreter" to re-exec as a
+    # plain worker, so multiprocessing re-invokes the executable itself; this
+    # call is what lets it recognize "I was launched as a Pool worker" and
+    # run just that, instead of falling through to the code below and opening
+    # a full new instance. Confirmed as the cause of a multi-instance storm
+    # (10+ windows) triggered by starting an Incremental Update.
+    multiprocessing.freeze_support()
+
+    # macOS (and Linux) launch GUI apps via launchd with a default open-file
+    # ceiling of just 256 (`launchctl limit maxfiles` -- confirmed directly),
+    # regardless of the much higher default a Terminal shell gets. XRD Pro's
+    # Incremental Update can have several concurrent HTTP connections, a
+    # SQLite connection, and a multiprocessing.Pool's worker pipes open at
+    # once, and after enough hours of heavy sync/retry activity in a single
+    # session this ceiling is reachable -- observed directly as "Execution
+    # Error / Database Locked: [Errno 24] Too many open files" from a run
+    # that had nothing wrong with it other than the process having been open
+    # a long time. Raising the soft limit to the hard limit (reported as
+    # "unlimited" on this platform, but resource.getrlimit still returns a
+    # large concrete number for it) removes that ceiling for the rest of the
+    # process's life. Windows has no such module/concept, hence the guard.
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    except Exception:
+        pass
+
+    # sys, traceback, os, QApplication, Qt, and QIcon are already imported above.
+    from PyQt6.QtCore import QCoreApplication
+
+    try:
+        try:
+            QCoreApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+        except AttributeError:
+            pass
+
+        app = QApplication(sys.argv)
+        app.setStyle("Fusion")
+
+        # PyQt6's default behavior for an unhandled Python exception raised
+        # inside a Qt slot (e.g. a button click handler) is to call qFatal(),
+        # which aborts the ENTIRE process (SIGABRT) with no Python traceback
+        # recoverable afterwards -- unlike PyQt5, which just printed and kept
+        # going. Installing a custom sys.excepthook is PyQt6's own documented
+        # way to opt out of that: log the error and keep the app running
+        # instead of losing all in-memory state (e.g. a multi-day sync run)
+        # to a single unhandled exception in one button handler.
+        def _qt_exception_hook(exc_type, exc_value, exc_tb):
+            try:
+                tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+                print(tb_text, file=sys.stderr)
+                try:
+                    crash_log = os.path.join(base_dir, "xrd_pro_crash.log")
+                    with open(crash_log, "a") as f:
+                        f.write(f"\n--- {dt.now().strftime('%Y-%m-%d %H:%M:%S')} ---\n{tb_text}")
+                except Exception:
+                    pass
+                try:
+                    QMessageBox.critical(
+                        None, "Unexpected Error",
+                        f"{exc_type.__name__}: {exc_value}\n\n"
+                        "The application will keep running, but this action may not have "
+                        "completed. See xrd_pro_crash.log next to the app for details."
+                    )
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        sys.excepthook = _qt_exception_hook
+
+        # xrd_icon.* is bundled into the executable's own directory by the
+        # PyInstaller spec (datas), so unlike starter_db.sqlite this should NOT
+        # walk up to the folder containing the .app -- it lives inside
+        # Contents/MacOS/ on macOS, or next to XRD_Pro.exe on Windows.
+        if getattr(sys, 'frozen', False):
+            base_dir = os.path.dirname(sys.executable)
+        else:
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+
+        # Try multiple icon formats for better compatibility
+        icon_paths = [
+            os.path.join(base_dir, "xrd_icon.icns"),  # macOS prefers .icns
+            os.path.join(base_dir, "xrd_icon.png"),  # Fallback to .png
+            os.path.join(base_dir, "xrd_icon.ico"),  # Windows
+            os.path.join(base_dir, "xrd_icon.iconset/icon_256x256.png"),  # From iconset folder
+        ]
+
+        icon_loaded = False
+        for icon_path in icon_paths:
+            if os.path.exists(icon_path):
+                try:
+                    icon = QIcon(icon_path)
+                    if not icon.isNull():
+                        app.setWindowIcon(icon)
+                        print(f"Icon loaded: {icon_path}")
+                        icon_loaded = True
+                        break
+                except Exception as e:
+                    print(f"Failed to load icon from {icon_path}: {e}")
+
+        if not icon_loaded:
+            print("Warning: No icon file found. Using default icon.")
+
+        win = XRDOriginPro()
+        win.show()
+
+        if len(sys.argv) > 1:
+            win.process_loaded_files(sys.argv[1:])
+
+        sys.exit(app.exec())
+    except Exception as e:
+        traceback.print_exc()
+        input("Press Enter to exit...")
