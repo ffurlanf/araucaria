@@ -9,7 +9,12 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      debug_console:
+        description: "Build with a console window (shows print()/DEBUG output) for diagnosing a silent hang -- do not use for a real release"
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -37,6 +42,8 @@ jobs:
           pip install -r requirements.txt
 
       - name: Build
+        env:
+          XRD_DEBUG_CONSOLE: ${{ (inputs.debug_console && '1') || '0' }}
         run: python build.py --ci
 
       - name: Package macOS app bundle

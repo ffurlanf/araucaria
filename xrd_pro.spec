@@ -112,6 +112,14 @@ elif sys.platform == 'win32' and os.path.exists('xrd_icon.ico'):
 # decompression cost to every single launch, which fights the goal of a fast
 # cold start. (upx isn't even installed on the current build machine, so this
 # was already a no-op -- set explicitly so it stays that way if it ever is.)
+#
+# console: normally False (no console window, needed for a proper double-
+# clickable desktop app). Set XRD_DEBUG_CONSOLE=1 in the build environment to
+# flip it on for a one-off diagnostic build -- with console=False on Windows,
+# stdout/stderr (all of this app's print()-based DEBUG logging) go nowhere at
+# all, even if the .exe is launched from an existing terminal, which makes a
+# silent hang impossible to diagnose without this.
+console = os.environ.get('XRD_DEBUG_CONSOLE') == '1'
 exe = EXE(
     pyz,
     a.scripts,
@@ -122,7 +130,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=False,
+    console=console,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
