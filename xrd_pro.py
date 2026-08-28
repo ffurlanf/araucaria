@@ -4421,7 +4421,10 @@ class XRDOriginPro(QMainWindow):
         if not files:
             return
 
-        # Expand file sets
+        # Detect whether the selected file(s) belong to a numbered series
+        # (e.g. sample_001.xy, sample_002.xy, ... -- typical of an in-situ /
+        # temperature-series run) by finding sibling files in the same folder
+        # matching the same prefix/extension pattern.
         expanded_files = set(files)
         for f in files:
             dir_name, base_name = os.path.dirname(f), os.path.basename(f)
@@ -4436,7 +4439,29 @@ class XRDOriginPro(QMainWindow):
         def natural_sort_key(s):
             return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', s)]
 
-        sorted_files = sorted(list(expanded_files), key=natural_sort_key)
+        # Only ask when there's actually a choice to make: additional sibling
+        # files were found beyond what the user explicitly selected. This
+        # used to expand silently and unconditionally, which surprised users
+        # who genuinely wanted just the one file they picked (e.g. loading a
+        # single reference scan named like a series member).
+        if len(expanded_files) > len(files):
+            n_extra = len(expanded_files) - len(files)
+            box = QMessageBox(self)
+            box.setWindowTitle("Numbered File Series Detected")
+            box.setText(
+                f"The file(s) you selected appear to be part of a numbered series "
+                f"({n_extra} additional matching file{'s' if n_extra != 1 else ''} found in the same folder, "
+                f"e.g. an in-situ/temperature series)."
+            )
+            btn_series = box.addButton(f"Load Entire Series ({len(expanded_files)} files)", QMessageBox.ButtonRole.AcceptRole)
+            btn_selected = box.addButton(f"Load Only Selected ({len(files)} file{'s' if len(files) != 1 else ''})", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_series)
+            box.exec()
+            files_to_load = sorted(list(expanded_files), key=natural_sort_key) if box.clickedButton() is btn_series else sorted(files, key=natural_sort_key)
+        else:
+            files_to_load = sorted(list(expanded_files), key=natural_sort_key)
+
+        sorted_files = files_to_load
 
         # Show radiation dialog if no data loaded
         if len(self.datasets) == 0:

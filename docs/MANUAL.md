@@ -19,7 +19,7 @@ This is where you load your diffraction data and tell the app what radiation was
   - **File** — the file name.
   - **Legend** — editable text shown in the plot legend.
   - **Color** — click the button in this column to open a color picker and recolor that dataset's plotted line.
-- **Add Files (or Drag & Drop)** — opens a file picker for `.xyd`, `.xy`, `.xye`, `.txt`, `.csv`, `.dat`, `.raw`. If files share a numeric suffix pattern (e.g. `sample_001.xy`, `sample_002.xy`), the rest of the series in the same folder is picked up automatically. The very first time you load data into an empty workspace, a **Confirm Radiation** dialog appears first (same controls as below) — cancel it to abort the load. STOE `.raw`/`.xyd` files automatically set the Kα2/Kα1 ratio (Tab 2) to 0.
+- **Add Files (or Drag & Drop)** — opens a file picker for `.xyd`, `.xy`, `.xye`, `.txt`, `.csv`, `.dat`, `.raw`. If the file(s) you pick share a numeric suffix pattern (e.g. `sample_001.xy`, `sample_002.xy`) with other files in the same folder — typical of an in-situ/temperature series — you'll be asked whether to load only what you selected or the entire detected series. The very first time you load data into an empty workspace, a **Confirm Radiation** dialog appears first (same controls as below) — cancel it to abort the load. STOE `.raw`/`.xyd` files automatically set the Kα2/Kα1 ratio (Tab 2) to 0.
 - **Remove Selected** — removes the selected dataset and any peaks/fits/RIR rows tied to it. If it was the last dataset, the whole workspace resets.
 
 ### Physical Parameters
