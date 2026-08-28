@@ -1048,7 +1048,14 @@ class SearchMatchWorker(QThread):
             coarse_score = self._coarse_score(th2_top, norm_i_top)
             if coarse_score is None:
                 continue
-            display_name = f"[{db_pfx}] {mineral} - {formula}" if mineral else f"[{db_pfx}] {formula}"
+            # No longer prefixed with the source database's abbreviated
+            # filename (e.g. "[STA]") -- that prefix leaked all the way into
+            # confirmed-phase names, the Williamson-Hall phase groupings, and
+            # any exported figures, with no benefit for the common case of a
+            # single loaded database. The `unique_name`/`[ID ...]` fallback
+            # below already disambiguates genuine name collisions across
+            # multiple loaded databases without needing this on every result.
+            display_name = f"{mineral} - {formula}" if mineral else formula
             self._serial += 1
             payload = (coarse_score, self._serial, display_name, cod_id, d_vals.copy(), i_vals.copy(), th2_top, norm_i_top)
             if len(shortlist) < self.shortlist_limit:
@@ -1108,7 +1115,7 @@ class SearchMatchWorker(QThread):
             if coarse_score is None:
                 continue
             total_shortlisted += 1
-            display_name = f"[{db_pfx}] {mineral} - {formula}" if mineral else f"[{db_pfx}] {formula}"
+            display_name = f"{mineral} - {formula}" if mineral else formula
             self._serial += 1
             payload = (coarse_score, self._serial, display_name, cod_id, db_d, db_i, th2_eval, i_eval)
             if len(shortlist) < self.shortlist_limit:
@@ -7163,7 +7170,7 @@ class XRDOriginPro(QMainWindow):
                     cod_id = row[0]
                     formula = row[1] if row[1] else "Unknown"
                     mineral = row[2] if row[2] else ""
-                    name_key = f"[{db_prefix}] {mineral} - {formula}" if mineral else f"[{db_prefix}] {formula}"
+                    name_key = f"{mineral} - {formula}" if mineral else formula
                     if name_key in self.search_results_memory:
                         name_key = f"{name_key} [ID {cod_id}]"
                     r = self.table_quick_results.rowCount()
@@ -7193,8 +7200,7 @@ class XRDOriginPro(QMainWindow):
         r = selected[0].row()
         formula = self.table_quick_results.item(r, 0).text()
         mineral = self.table_quick_results.item(r, 1).text()
-        db_prefix = self.table_quick_results.item(r, 2).text().split('-')[0]
-        name_key = f"[{db_prefix}] {mineral} - {formula}" if mineral else f"[{db_prefix}] {formula}"
+        name_key = f"{mineral} - {formula}" if mineral else formula
         self._plot_phase_from_memory(name_key)
 
     def add_quick_phase(self):
@@ -7206,9 +7212,8 @@ class XRDOriginPro(QMainWindow):
         formula = self.table_quick_results.item(r, 0).text()
         mineral = self.table_quick_results.item(r, 1).text()
         full_id_str = self.table_quick_results.item(r, 2).text()
-        db_prefix = full_id_str.split('-')[0]
         cod_id = full_id_str.split('-')[1]
-        name_key = f"[{db_prefix}] {mineral} - {formula}" if mineral != "Unknown" else f"[{db_prefix}] {formula}"
+        name_key = f"{mineral} - {formula}" if mineral != "Unknown" else formula
         if name_key not in self.search_results_memory:
             return
         db_d, db_i, _ = self.search_results_memory[name_key]
