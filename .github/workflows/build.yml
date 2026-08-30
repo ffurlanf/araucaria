@@ -84,6 +84,14 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: dist/${{ matrix.artifact_name }}.zip
           if-no-files-found: error
+          # Short-lived: these are per-push build artifacts for quick
+          # verification, not distribution -- a tagged release's build
+          # instead gets attached to a GitHub Release (see the `release`
+          # job below), which doesn't count against Actions storage. The
+          # default 90-day retention on 3 platform zips per push (each
+          # ~100-300MB) exhausted the account's free 0.5GB Actions storage
+          # quota after only a handful of pushes.
+          retention-days: 2
 
   release:
     # Only runs when a version tag (e.g. v1.0.1) is pushed -- attaches both
