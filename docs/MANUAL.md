@@ -37,7 +37,7 @@ Signal treatment, background subtraction, and peak detection — everything you 
 ### 1. Signal Treatment
 
 - **Window / Poly** + **Apply Savitzky-Golay Smoothing** — smooths every visible dataset with a Savitzky–Golay filter. Window must be odd and larger than the polynomial order.
-- **Kα2/Kα1 Ratio** + **Strip Kα2 (Rachinger Method)** — removes the Kα2 contribution using the Rachinger method. Only works for the four named radiations (Cu/Mo/Co/Ag); this becomes the new baseline for further processing.
+- **Kα2/Kα1 Ratio** + **Strip Kα2 (Rachinger Method)** — removes the Kα2 contribution using the Rachinger method. Only works for the four named radiations (Cu/Mo/Co/Ag); this becomes the new baseline for further processing. Near strong, narrow peaks you may notice a small non-monotonic "shoulder" immediately after the peak on the high-angle side — this is a known characteristic of the classical point-by-point Rachinger method (present in any software using it), not an error in this implementation; it does not meaningfully affect peak position, and a correct fix would require full Kα1/Kα2 doublet profile fitting rather than this subtraction method. Use **Restore Original Raw Data** if you want to undo stripping and try a different ratio.
 - **Crop Data (2θ) Min/Max** + **Crop Data Range** — permanently trims all datasets (and any peaks/fits/background points outside the range) to the given 2θ window.
 - **Restore Original Raw Data** — reverts visible datasets to exactly what was loaded from disk, discarding smoothing/stripping/cropping and clearing background points.
 
@@ -93,18 +93,18 @@ A fast, simple lookup separate from full search-match — useful when you alread
 
 **Database controls** (in the order you'll normally use them):
 
-- **Incremental Update from COD** — the main way to build and grow your local reference database. If nothing is loaded yet, offers to create a new empty database first. Opens an **Update Options** dialog showing your current sync checkpoint (so you can see it's resuming, not starting over) plus:
+- **Incremental Update from COD** — the main way to build and grow your local reference database. If nothing is loaded yet, offers to create a new empty database first. Opens an **Update Options** dialog showing your last sync's informational summary (so you can see it's resuming, not starting over) plus:
   - **Entry limit** (0 = unlimited) — how many new/retry entries to process this run.
   - **Batch size** — how many entries are grouped per download/compile cycle.
   - **Parallel workers** — how many entries to process concurrently (caps out around your CPU's core count).
 
-  This can run for hours unattended. It is safe to stop (**Abort**) and resume later — progress is checkpointed, and entries that fail to download or compile are automatically retried on the next run (up to 5 attempts each).
+  Each run compares the complete, current list of COD entries against everything already in your database, so nothing new is ever missed regardless of where COD assigns its ID. On a machine with `rsync` available (macOS and Linux; not typically present on Windows), that list comes from a full listing of COD's own file tree -- confirmed directly to cover COD's collection far more completely than the plain web-search query used as a fallback where `rsync` isn't available. This can run for hours unattended. It is safe to stop (**Abort**) and resume later — progress is recorded, and entries that fail to download or compile are automatically retried on the next run (up to 5 attempts each).
 - **Add Database (.sq, .db)** — load one or more existing SQLite databases to search against.
 - **Clear DBs** — unloads all databases.
 - **Enrich Current DB with XRPD Patterns** — for entries *already* in a loaded database that don't yet have a computed diffraction pattern (e.g. imported from CIFs without one), computes and stores it. Does not fetch anything new from COD.
 - **Build DB from Local CIF Folder (CSD/ICSD)** — compiles a folder of your own `.cif` files (e.g. from a commercial database export) into a new, searchable XRD Pro database.
 - **Check Sync Status** — shows total entries, last processed COD ID, and last sync date for the loaded database.
-- **Reset Sync Checkpoint** — ⚠️ *not* a routine step. Forces the next Incremental Update to re-scan the entire COD ID range from the beginning, which can take many hours. Only use it if you suspect the checkpoint itself is wrong.
+- **Reset Sync Checkpoint** — clears the informational "last processed ID / last sync date" record shown in Check Sync Status. Since every Incremental Update already compares the complete current COD list against your database, this has no effect on what gets scanned or how long it takes — it's purely a display reset.
 - **Abort** — stops whatever database operation (sync, build, or enrich) is currently running. Enabled only while one is active.
 
 ### 4. Search-Match Results and Confirmed Phases
@@ -178,9 +178,11 @@ For series of scans collected over time or temperature (e.g. in-situ heating exp
 
 **Kinetic / Thermal Extraction**
 - **Target 1/2/3 (2θ)** — up to three peak positions to track across the whole series, each with its own checkbox and 2θ value. You can also just click directly on the In-Situ/3D Maps plot to fill in the next unset target.
-- **Search Window (±2θ)** — how far around each target position to look when fitting/measuring per scan.
-- **Extract Peak Evolution** — fits (or measures) each enabled target across every visible scan and plots peak position + integrated area vs. temperature/scan index.
-- **Export Kinetics Data (.csv)** — saves the extracted position/area series.
+- **Search Window (±2θ)** — how far around each target position to look when fitting/measuring per scan. This window is fixed and applied identically to every scan — it is *not* re-centered scan by scan.
+- **Extract Peak Evolution** — fits (or measures) each enabled target across every visible scan and plots peak position + integrated area vs. temperature/scan index. With a single target enabled, the plot shows absolute peak position (2θ) and absolute integrated area. With two or three targets enabled at once, the plot instead shows *relative* change from the first scan — Δ2θ and % of initial area — for every target, so phases with very different 2θ positions or peak intensities remain directly comparable on the same pair of axes instead of visually colliding.
+- **Export Kinetics Data (.csv)** — saves the extracted position/area series (always in absolute values, regardless of how the plot displays them).
+
+*Tip: when clicking on the In-Situ plot to set a target, click directly on the diffraction line itself (not blank space), and prefer a scan near the middle of the series rather than the first or last. Because the peak position shifts across the series (that's the whole point of tracking it) but the Search Window stays fixed, clicking mid-series minimizes how far the peak has to drift from your click point at either end — reducing the chance it drifts outside the window. Size the window to comfortably cover the total expected shift across the whole series (e.g. if you expect the peak to move ~0.3° from one end to the other, a ±0.4-0.5° window keeps it well inside at both extremes); after extracting, check that the position curve in the Kinetic Evolution plot moves smoothly with no abrupt jumps, which is the tell-tale sign the peak briefly left the window.*
 
 ---
 

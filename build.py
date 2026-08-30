@@ -93,7 +93,14 @@ def run_pyinstaller():
     print("=" * 60)
     print(f"BUILDING WITH PyInstaller ({SPEC_FILE})")
     print("=" * 60)
-    cmd = ['pyinstaller', '--clean', '--noconfirm', SPEC_FILE]
+    # Invoke PyInstaller as "python -m PyInstaller" using THIS SAME interpreter
+    # (sys.executable), not a bare "pyinstaller" resolved via PATH. A bare
+    # command-name lookup can silently resolve to a pyinstaller console script
+    # installed in a completely different (e.g. base/system) environment than
+    # the one just sanity-checked above, defeating the whole point of running
+    # this script from a clean venv -- confirmed by an actual build that
+    # silently used base env's PyInstaller/scipy instead of the venv's.
+    cmd = [sys.executable, '-m', 'PyInstaller', '--clean', '--noconfirm', SPEC_FILE]
     print(f"Running: {' '.join(cmd)}")
     result = subprocess.run(cmd)
     if result.returncode != 0:

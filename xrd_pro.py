@@ -7,6 +7,7 @@ import os
 import traceback
 import multiprocessing
 import threading
+import faulthandler
 
 
 # Add this at the very beginning to catch errors
@@ -37,6 +38,15 @@ def setup_error_logging():
         sys.stderr = open(log_file, 'w')
         sys.stdout = open(os.path.join(base_dir, 'xrd_pro_output.log'), 'w')
 
+        # A native crash (SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE -- e.g. a bug
+        # in a C extension like Qt/PyQt6) produces only a native macOS crash
+        # report, with no Python-level line numbers in it. faulthandler
+        # installs signal handlers that dump every thread's Python stack to
+        # this same log file at the moment of the fault, so the next such
+        # crash is actually diagnosable instead of showing only opaque
+        # Qt/CoreGraphics frames.
+        faulthandler.enable(file=sys.stderr, all_threads=True)
+
         print(f"XRD Pro starting...")
         print(f"Python version: {sys.version}")
         print(f"Executable: {sys.executable}")
@@ -47,7 +57,7 @@ def setup_error_logging():
         try:
             with open('/tmp/xrd_pro_error.log', 'w') as f:
                 f.write(f"Error in setup_error_logging: {e}\n")
-        except:
+        except Exception:
             pass
 
 
@@ -56,12 +66,14 @@ setup_error_logging()
 
 
 import heapq
-#import os
+import math
 import re
+import shutil
+import subprocess
 import sys
 import time
 import warnings
-from datetime import datetime as dt, timedelta
+from datetime import datetime as dt
 from collections import OrderedDict
 from multiprocessing import Pool, cpu_count
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -73,7 +85,7 @@ import requests
 import sqlite3
 
 from PyQt6.QtCore import Qt, QSettings, QThread, pyqtSignal, QTimer
-from PyQt6.QtGui import QColor, QIcon
+from PyQt6.QtGui import QColor, QIcon, QCursor
 from PyQt6.QtWidgets import *
 
 # PdfPages (matplotlib.backends.backend_pdf) is also deferred to its one call site
@@ -206,42 +218,42 @@ except Exception:
                         if len(parts) > 1:
                             try:
                                 a = float(parts[1].split('(')[0])
-                            except:
+                            except Exception:
                                 pass
                     elif '_cell_length_b' in line_lower:
                         parts = line.split()
                         if len(parts) > 1:
                             try:
                                 b = float(parts[1].split('(')[0])
-                            except:
+                            except Exception:
                                 pass
                     elif '_cell_length_c' in line_lower:
                         parts = line.split()
                         if len(parts) > 1:
                             try:
                                 c = float(parts[1].split('(')[0])
-                            except:
+                            except Exception:
                                 pass
                     elif '_cell_angle_alpha' in line_lower:
                         parts = line.split()
                         if len(parts) > 1:
                             try:
                                 al = float(parts[1].split('(')[0])
-                            except:
+                            except Exception:
                                 pass
                     elif '_cell_angle_beta' in line_lower:
                         parts = line.split()
                         if len(parts) > 1:
                             try:
                                 be = float(parts[1].split('(')[0])
-                            except:
+                            except Exception:
                                 pass
                     elif '_cell_angle_gamma' in line_lower:
                         parts = line.split()
                         if len(parts) > 1:
                             try:
                                 ga = float(parts[1].split('(')[0])
-                            except:
+                            except Exception:
                                 pass
 
                 # Guess space group from lattice parameters
@@ -267,42 +279,42 @@ except Exception:
                     if len(parts) > 1:
                         try:
                             cell_params['a'] = float(parts[1].split('(')[0])
-                        except:
+                        except Exception:
                             pass
                 elif '_cell_length_b' in line_lower:
                     parts = line.split()
                     if len(parts) > 1:
                         try:
                             cell_params['b'] = float(parts[1].split('(')[0])
-                        except:
+                        except Exception:
                             pass
                 elif '_cell_length_c' in line_lower:
                     parts = line.split()
                     if len(parts) > 1:
                         try:
                             cell_params['c'] = float(parts[1].split('(')[0])
-                        except:
+                        except Exception:
                             pass
                 elif '_cell_angle_alpha' in line_lower:
                     parts = line.split()
                     if len(parts) > 1:
                         try:
                             cell_params['alpha'] = float(parts[1].split('(')[0])
-                        except:
+                        except Exception:
                             pass
                 elif '_cell_angle_beta' in line_lower:
                     parts = line.split()
                     if len(parts) > 1:
                         try:
                             cell_params['beta'] = float(parts[1].split('(')[0])
-                        except:
+                        except Exception:
                             pass
                 elif '_cell_angle_gamma' in line_lower:
                     parts = line.split()
                     if len(parts) > 1:
                         try:
                             cell_params['gamma'] = float(parts[1].split('(')[0])
-                        except:
+                        except Exception:
                             pass
 
             # Extract chemical formula - get full formula
@@ -428,7 +440,7 @@ except Exception:
                                     'z': z_val,
                                     'occ': occ_val
                                 })
-                            except:
+                            except Exception:
                                 continue
 
             # If no atoms found, try alternative parsing
@@ -447,7 +459,7 @@ except Exception:
                                 'z': float(z.split('(')[0]),
                                 'occ': float(occ.split('(')[0]) if occ else 1.0
                             })
-                        except:
+                        except Exception:
                             pass
 
             # Helper functions
@@ -496,9 +508,36 @@ except Exception:
                                 return f"{ref_name} {num}/{denom}"
                     return f"{ref_name} {value:.6f}"
 
+            TWO_LETTER_ELEMENTS = {
+                'He', 'Li', 'Be', 'Ne', 'Na', 'Mg', 'Al', 'Si', 'Cl', 'Ar', 'Ca', 'Sc', 'Ti',
+                'Cr', 'Mn', 'Fe', 'Co', 'Ni', 'Cu', 'Zn', 'Ga', 'Ge', 'As', 'Se', 'Br', 'Kr',
+                'Rb', 'Sr', 'Zr', 'Nb', 'Mo', 'Tc', 'Ru', 'Rh', 'Pd', 'Ag', 'Cd', 'In', 'Sn',
+                'Sb', 'Te', 'Xe', 'Cs', 'Ba', 'La', 'Ce', 'Pr', 'Nd', 'Pm', 'Sm', 'Eu', 'Gd',
+                'Tb', 'Dy', 'Ho', 'Er', 'Tm', 'Yb', 'Lu', 'Hf', 'Ta', 'Re', 'Os', 'Ir', 'Pt',
+                'Au', 'Hg', 'Tl', 'Pb', 'Bi', 'Po', 'At', 'Rn', 'Fr', 'Ra', 'Ac', 'Th', 'Pa',
+                'Np', 'Pu', 'Am', 'Cm', 'Bk', 'Cf', 'Es', 'Fm', 'Md', 'No', 'Lr', 'Rf', 'Db',
+                'Sg', 'Bh', 'Hs', 'Mt', 'Ds', 'Rg', 'Cn', 'Nh', 'Fl', 'Mc', 'Lv', 'Ts', 'Og',
+            }
+
             def extract_element_charge(type_symbol):
                 type_symbol = type_symbol.strip()
                 type_symbol = re.sub(r'\([^)]*\)', '', type_symbol)
+
+                # Some depositors (notably several AMCSD-mirrored CIF entries) write
+                # atom-site labels/type symbols in ALL CAPS, e.g. "NA1", "CL2", instead
+                # of the usual Titlecase convention ("Na1", "Cl2"). The regexes below all
+                # assume Titlecase (one uppercase letter followed by zero+ lowercase
+                # letters), so an all-caps two-letter symbol would otherwise be truncated
+                # to just its first letter (e.g. "NA1" -> element "N" instead of "Na").
+                # Normalize the leading all-caps alphabetic run to proper element casing
+                # first, checking against real element symbols so this doesn't misfire on
+                # ordinary single-letter elements (e.g. "N1", "O1") already in that form.
+                alpha_match = re.match(r'^([A-Z]{2,})(.*)$', type_symbol)
+                if alpha_match:
+                    alpha, rest = alpha_match.group(1), alpha_match.group(2)
+                    two_letter = alpha[:2].capitalize()
+                    if two_letter in TWO_LETTER_ELEMENTS:
+                        type_symbol = two_letter + alpha[2:].lower() + rest
 
                 match = re.match(r'^([A-Z][a-z]*)([0-9]*)([+-])([0-9]*)$', type_symbol)
                 if match:
@@ -556,6 +595,7 @@ except Exception:
 
             # Build output lines
             lines_out = []
+            sg = sg.replace(':', '')  # TOPAS rejects the CIF ":H"/":R" setting-suffix notation (e.g. "R-3c:H" must be "R-3cH")
             lines_out.append(f"STR({sg}, \"{formula}\")")
 
             if is_cubic:
@@ -690,11 +730,22 @@ def _compile_pattern_job(args):
         from pymatgen.analysis.diffraction.xrd import XRDCalculator
         from pymatgen.core import Structure
 
-        # Parse with pymatgen.
+        # Parse with pymatgen. occupancy_tolerance=1.1 (default is 1.0):
+        # real refined site occupancies routinely come out marginally above
+        # 1.0 (e.g. 1.01-1.04) from ordinary measurement/refinement
+        # uncertainty -- common for neutron/deuterium structures in
+        # particular -- and pymatgen's CifParser rejects the WHOLE structure
+        # outright if any single site occupancy exceeds occupancy_tolerance,
+        # regardless of how small the excess is. Confirmed directly against
+        # real COD entries that were failing under the default tolerance
+        # (e.g. COD 1566647, ice XIII, with D-site occupancies up to 1.037)
+        # and compile successfully once accepted. 1.1 still rejects genuinely
+        # wrong data (grossly over-full sites), it only forgives the small
+        # overshoot expected from real experimental refinement.
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                s = Structure.from_str(cif_txt, fmt="cif")
+                s = Structure.from_str(cif_txt, fmt="cif", occupancy_tolerance=1.1)
         except Exception as e:
             print(f"CIF parse error: {e}")
             return False, None, None, 0, None
@@ -792,6 +843,27 @@ def multi_pseudo_voigt(x, *params):
     return y + params[-2] * (x - np.mean(x)) + params[-1]
 
 def _rachinger_vectorized(x_arr, y_arr, lam1, lam2, ratio):
+    # Known limitation of the classical point-by-point Rachinger method
+    # (not specific to this implementation): near a strong, narrow peak, a
+    # small non-monotonic "shoulder" can appear on the high-angle side of
+    # the stripped profile immediately after the main peak. Root cause,
+    # confirmed empirically against real data (a Y2O3 pattern): the
+    # subtracted Kalpha2 term is read back off the already-corrected profile
+    # itself (y_pure[:j]) at a position that maps non-linearly to x_arr[j]
+    # via Bragg's law -- across the peak's steepest flank, that non-linear
+    # mapping makes the subtracted amount shrink faster than the raw signal
+    # decays, producing a small rebound. Two standard mitigations were tried
+    # and rejected: resampling onto a finer grid before stripping did not
+    # reduce the artifact (ruling out interpolation coarseness as the
+    # cause), and post-hoc smoothing only suppressed it at the cost of
+    # eroding real peak height by up to ~13% in testing -- unacceptable
+    # since peak height/width here feeds Scherrer and Williamson-Hall
+    # analysis elsewhere in the app. A correct fix would mean replacing this
+    # method with full Kalpha1/Kalpha2 doublet profile fitting, which is a
+    # different algorithm, not a tweak to this one. Left as-is: this
+    # function already implements the standard textbook method correctly,
+    # and any XRD software using classical Rachinger stripping exhibits the
+    # same characteristic near strong peaks.
     y_pure = np.copy(y_arr)
     sin_vals = (lam1 / lam2) * np.sin(np.radians(x_arr / 2.0))
     valid = sin_vals <= 1.0
@@ -810,7 +882,7 @@ def downsample(x, y, max_points=4000):
 
 class SearchMatchWorker(QThread):
     progress = pyqtSignal(str)
-    finished = pyqtSignal(list, str)
+    finished_search = pyqtSignal(list, str)
     error = pyqtSignal(str)
 
     def __init__(self, exp_2th, exp_int, db_paths, tol_2th, lam, include_elements=None, exclude_elements=None,
@@ -842,7 +914,14 @@ class SearchMatchWorker(QThread):
         self.exp_min = float(np.min(self.exp_2th))
         self.exp_max = float(np.max(self.exp_2th))
         self.d_min = self.lam / (2.0 * np.sin(np.radians((self.exp_max + 2.0) / 2.0))) if self.exp_max < 180 else 0.001
-        self.d_max = self.lam / (2.0 * np.sin(np.radians((self.exp_min - 2.0) / 2.0))) if self.exp_min > 0 else float('inf')
+        # Guard is on (exp_min - 2.0), not exp_min itself: for a dataset whose
+        # lowest peak falls below ~2 degrees 2-theta, exp_min - 2.0 goes
+        # negative, and sin() of a negative angle silently makes d_max
+        # negative too. Every downstream filter uses `d <= d_max`, so a
+        # negative d_max would silently reject every single candidate --
+        # search-match reporting "no matches" instead of erroring, for any
+        # dataset with a peak in that narrow low-angle window.
+        self.d_max = self.lam / (2.0 * np.sin(np.radians((self.exp_min - 2.0) / 2.0))) if self.exp_min - 2.0 > 0 else float('inf')
         self.resolution = 2000
         self.max_idx = int(180.0 * self.resolution) + 1
         self.dist_table = np.full(self.max_idx, 999.0, dtype=float)
@@ -854,6 +933,12 @@ class SearchMatchWorker(QThread):
             idx_arr = np.arange(left, right)
             dists = np.abs(idx_arr / float(self.resolution) - p)
             self.dist_table[left:right] = np.minimum(self.dist_table[left:right], dists)
+        # Plain-Python mirror of dist_table for _coarse_score's per-row scalar
+        # lookups (see that method for why: numpy's per-call dispatch overhead
+        # dominates actual compute time on arrays this small, run millions of
+        # times over a large database, so that hot loop uses native Python
+        # floats/ints throughout instead of numpy scalars).
+        self.dist_table_list = self.dist_table.tolist()
         self.strong_exp_threshold = max(180.0, float(np.max(self.exp_int_norm)) * 0.22)
         self.match_sigma = max(self.tol_2th / 2.0, 0.03)
         self._schema_cache = {}
@@ -914,41 +999,81 @@ class SearchMatchWorker(QThread):
         return True
 
     def _prepare_candidate(self, db_d, db_i):
+        # Pure-Python per-point filtering + Bragg conversion instead of the
+        # ~13 numpy calls the vectorized version needed (isfinite x2,
+        # comparisons, boolean ANDs, count_nonzero, clip/arcsin/degrees,
+        # isfinite again, more comparisons, nanmax, argpartition, fancy
+        # indexing x2). Called once per legacy-format database row -- same
+        # per-call-dispatch-dominates-at-this-size tradeoff as _coarse_score
+        # and _fast_search_blob's row loop (see their comments).
         if db_d.size < 3 or db_d.size != db_i.size:
             return None
-        valid = np.isfinite(db_d) & np.isfinite(db_i) & (db_d >= self.d_min) & (db_d <= self.d_max) & (db_d > self.lam / 2.0)
-        if np.count_nonzero(valid) < 3:
+        lam = self.lam
+        d_min, d_max = self.d_min, self.d_max
+        lam_half = lam / 2.0
+        th_lo, th_hi = self.exp_min - 0.75, self.exp_max + 0.75
+        filtered = []
+        for d, i in zip(db_d.tolist(), db_i.tolist()):
+            if not (math.isfinite(d) and math.isfinite(i)):
+                continue
+            if d < d_min or d > d_max or d <= lam_half:
+                continue
+            ratio = lam / (2.0 * d)
+            if ratio > 1.0:
+                ratio = 1.0
+            elif ratio < -1.0:
+                ratio = -1.0
+            th2 = math.degrees(2.0 * math.asin(ratio))
+            if not math.isfinite(th2) or th2 < th_lo or th2 > th_hi:
+                continue
+            filtered.append((th2, i))
+        if len(filtered) < 3:
             return None
-        db_d = db_d[valid]
-        db_i = db_i[valid]
-        with np.errstate(invalid='ignore', divide='ignore'):
-            th2 = np.degrees(2.0 * np.arcsin(np.clip(self.lam / (2.0 * db_d), -1, 1)))
-        in_window = np.isfinite(th2) & (th2 >= self.exp_min - 0.75) & (th2 <= self.exp_max + 0.75)
-        if np.count_nonzero(in_window) < 3:
+        i_max = max(t[1] for t in filtered)
+        if i_max <= 0:
             return None
-        th2 = th2[in_window]
-        db_i = db_i[in_window]
-        if th2.size < 3 or np.nanmax(db_i) <= 0:
-            return None
-        norm_i = (db_i / np.nanmax(db_i)) * 1000.0
-        top_n = min(24, norm_i.size)
-        top_idx = np.argpartition(norm_i, -top_n)[-top_n:]
-        th2 = th2[top_idx]
-        norm_i = norm_i[top_idx]
-        return th2, norm_i
+        top_n = 24 if len(filtered) > 24 else len(filtered)
+        top = heapq.nlargest(top_n, filtered, key=lambda t: t[1])
+        scale = 1000.0 / i_max
+        th2_top = np.asarray([t[0] for t in top], dtype=float)
+        norm_i_top = np.asarray([t[1] * scale for t in top], dtype=float)
+        return th2_top, norm_i_top
 
     def _coarse_score(self, th2, norm_i):
-        top_n = min(8, norm_i.size)
-        top_idx = np.argpartition(norm_i, -top_n)[-top_n:]
-        top_th2 = th2[top_idx]
-        top_i = norm_i[top_idx]
-        table_idx = np.clip(np.rint(top_th2 * self.resolution).astype(int), 0, self.max_idx - 1)
-        dists = self.dist_table[table_idx]
-        matched = dists <= self.tol_2th
-        matched_count = int(np.count_nonzero(matched))
+        # Deliberately pure Python from here down (no numpy), operating on
+        # at most ~24 elements: this runs once per candidate row that passes
+        # the earlier vectorized filtering, i.e. potentially hundreds of
+        # thousands of times per search over a large database. Profiling
+        # showed numpy's per-call dispatch overhead (argpartition, clip,
+        # rint, astype, boolean masking, fancy indexing) dominates actual
+        # compute time at this array size -- a plain Python loop over lists
+        # is faster here even though it looks like a step backwards.
+        th2_list = th2.tolist() if hasattr(th2, 'tolist') else list(th2)
+        i_list = norm_i.tolist() if hasattr(norm_i, 'tolist') else list(norm_i)
+        n = len(th2_list)
+        top_n = 8 if n > 8 else n
+        if top_n < n:
+            order = sorted(range(n), key=lambda k: i_list[k])[n - top_n:]
+        else:
+            order = range(n)
+        dist_table = self.dist_table_list
+        resolution = self.resolution
+        max_idx_m1 = self.max_idx - 1
+        tol = self.tol_2th
+        matched_count = 0
+        intensity_term = 0.0
+        for k in order:
+            idx = int(round(th2_list[k] * resolution))
+            if idx < 0:
+                idx = 0
+            elif idx > max_idx_m1:
+                idx = max_idx_m1
+            d = dist_table[idx]
+            if d <= tol:
+                matched_count += 1
+                intensity_term += i_list[k] * (1.0 - (d / tol))
         if matched_count < 2:
             return None
-        intensity_term = float(np.sum(top_i[matched] * (1.0 - (dists[matched] / self.tol_2th))))
         return (matched_count * 1000.0) + intensity_term
 
     def _final_score(self, th2, norm_i):
@@ -1009,6 +1134,8 @@ class SearchMatchWorker(QThread):
             f"SELECT {id_expr}, {formula_expr}, {name_expr}, peaks_blob "
             "FROM id WHERE peaks_blob IS NOT NULL"
         )
+        d_min, d_max = self.d_min, self.d_max
+        th_lo, th_hi = self.exp_min - 0.75, self.exp_max + 0.75
         for step, row in enumerate(cur, start=1):
             if not self._is_running:
                 break
@@ -1019,35 +1146,50 @@ class SearchMatchWorker(QThread):
             if not self._formula_allowed(formula):
                 continue
             mineral = row[2] if row[2] else ""
-            parsed = _blob_to_peak_arrays(row[3])
-            if parsed is None:
+            blob = row[3]
+            if blob is None:
                 continue
-            d_vals, i_vals, th2_vals = parsed
-            valid = (
-                np.isfinite(d_vals) &
-                np.isfinite(i_vals) &
-                np.isfinite(th2_vals) &
-                (d_vals >= self.d_min) &
-                (d_vals <= self.d_max) &
-                (th2_vals >= self.exp_min - 0.75) &
-                (th2_vals <= self.exp_max + 0.75)
-            )
-            if np.count_nonzero(valid) < 3:
+            try:
+                arr = np.frombuffer(blob, dtype=np.float32).reshape(-1, 3)
+            except Exception:
                 continue
-            d_eval = d_vals[valid]
-            i_eval = i_vals[valid]
-            th2_eval = th2_vals[valid]
-            i_max = float(np.nanmax(i_eval)) if i_eval.size else 0.0
+            if arr.size == 0 or arr.shape[1] != 3:
+                continue
+            d_vals = arr[:, 0]
+            i_vals = arr[:, 1]
+            # Filtering + top-24-by-intensity selection done in pure Python
+            # (one .tolist() call) instead of the ~15 numpy calls the
+            # vectorized version needed per row (isfinite x3, comparisons,
+            # boolean ANDs, count_nonzero, fancy indexing, nanmax,
+            # argpartition). This loop runs once per database row -- hundreds
+            # of thousands of times per search over a large database -- where
+            # numpy's per-call dispatch overhead dominates actual compute
+            # time on arrays this small (same tradeoff as _coarse_score,
+            # see its comment).
+            filtered = []
+            for d, i, th2 in arr.tolist():
+                if not (math.isfinite(d) and math.isfinite(i) and math.isfinite(th2)):
+                    continue
+                if d < d_min or d > d_max:
+                    continue
+                if th2 < th_lo or th2 > th_hi:
+                    continue
+                filtered.append((d, i, th2))
+            if len(filtered) < 3:
+                continue
+            i_max = max(t[1] for t in filtered)
             if i_max <= 0:
                 continue
-            norm_i = (i_eval / i_max) * 1000.0
-            top_n = min(24, norm_i.size)
-            top_idx = np.argpartition(norm_i, -top_n)[-top_n:]
-            th2_top = th2_eval[top_idx]
-            norm_i_top = norm_i[top_idx]
-            coarse_score = self._coarse_score(th2_top, norm_i_top)
+            top_n = 24 if len(filtered) > 24 else len(filtered)
+            top = heapq.nlargest(top_n, filtered, key=lambda t: t[1])
+            scale = 1000.0 / i_max
+            th2_top_list = [t[2] for t in top]
+            norm_i_top_list = [t[1] * scale for t in top]
+            coarse_score = self._coarse_score(th2_top_list, norm_i_top_list)
             if coarse_score is None:
                 continue
+            th2_top = np.asarray(th2_top_list, dtype=float)
+            norm_i_top = np.asarray(norm_i_top_list, dtype=float)
             # No longer prefixed with the source database's abbreviated
             # filename (e.g. "[STA]") -- that prefix leaked all the way into
             # confirmed-phase names, the Williamson-Hall phase groupings, and
@@ -1155,52 +1297,54 @@ class SearchMatchWorker(QThread):
                 db_pfx = os.path.basename(db_path).split('.')[0][:3].upper()
                 self.progress.emit(f"Checking {db_pfx}...")
                 conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True, timeout=2.0)
-                cur = conn.cursor()
                 try:
-                    cur.execute("PRAGMA query_only = ON")
-                    cur.execute("PRAGMA temp_store = MEMORY")
-                    cur.execute("PRAGMA cache_size = -200000")
-                    cur.execute("PRAGMA mmap_size = 268435456")
-                    cur.execute("PRAGMA busy_timeout = 1500")
-                except Exception:
-                    pass
-                cur.execute("PRAGMA table_info(id)")
-                cols = [row[1] for row in cur.fetchall()]
-                has_blob = 'peaks_blob' in cols
-                has_blob_data = False
-                if has_blob:
-                    cur.execute("SELECT COUNT(*) FROM id WHERE peaks_blob IS NOT NULL")
-                    blob_count = cur.fetchone()[0]
-                    has_blob_data = blob_count > 0
-                # NOTE: a database can contain a mix of rows that already have a
-                # peaks_blob and rows that only have legacy dvalue/intensita strings
-                # (e.g. partially migrated or not yet enriched). Run both paths and
-                # exclude blob rows from the legacy pass so nothing is scored twice
-                # and nothing is silently dropped from the search.
-                if has_blob_data:
-                    self.progress.emit(f"Using fast search (BLOB) on {db_pfx}")
-                    results = self._fast_search_blob(conn, db_pfx, exp_peaks)
-                    all_results.extend(results)
-                    legacy_results = self._legacy_search(conn, db_pfx, exclude_blob=True)
-                    if legacy_results:
-                        self.progress.emit(f"Also scanning {db_pfx} entries without a BLOB pattern")
-                        all_results.extend(legacy_results)
-                else:
-                    self.progress.emit(f"Falling back to legacy method on {db_pfx}")
-                    results = self._legacy_search(conn, db_pfx)
-                    all_results.extend(results)
-                conn.close()
+                    cur = conn.cursor()
+                    try:
+                        cur.execute("PRAGMA query_only = ON")
+                        cur.execute("PRAGMA temp_store = MEMORY")
+                        cur.execute("PRAGMA cache_size = -200000")
+                        cur.execute("PRAGMA mmap_size = 268435456")
+                        cur.execute("PRAGMA busy_timeout = 1500")
+                    except Exception:
+                        pass
+                    cur.execute("PRAGMA table_info(id)")
+                    cols = [row[1] for row in cur.fetchall()]
+                    has_blob = 'peaks_blob' in cols
+                    has_blob_data = False
+                    if has_blob:
+                        cur.execute("SELECT COUNT(*) FROM id WHERE peaks_blob IS NOT NULL")
+                        blob_count = cur.fetchone()[0]
+                        has_blob_data = blob_count > 0
+                    # NOTE: a database can contain a mix of rows that already have a
+                    # peaks_blob and rows that only have legacy dvalue/intensita strings
+                    # (e.g. partially migrated or not yet enriched). Run both paths and
+                    # exclude blob rows from the legacy pass so nothing is scored twice
+                    # and nothing is silently dropped from the search.
+                    if has_blob_data:
+                        self.progress.emit(f"Using fast search (BLOB) on {db_pfx}")
+                        results = self._fast_search_blob(conn, db_pfx, exp_peaks)
+                        all_results.extend(results)
+                        legacy_results = self._legacy_search(conn, db_pfx, exclude_blob=True)
+                        if legacy_results:
+                            self.progress.emit(f"Also scanning {db_pfx} entries without a BLOB pattern")
+                            all_results.extend(legacy_results)
+                    else:
+                        self.progress.emit(f"Falling back to legacy method on {db_pfx}")
+                        results = self._legacy_search(conn, db_pfx)
+                        all_results.extend(results)
+                finally:
+                    conn.close()
             all_results.sort(key=lambda x: x[1], reverse=True)
             final_results = all_results[:self.results_limit]
             summary = f"Scanned {db_count} DB(s). Found {len(final_results)} matching phases."
-            self.finished.emit(final_results, summary)
+            self.finished_search.emit(final_results, summary)
         except Exception as e:
             self.error.emit(str(e))
 
 
 class TopasExportWorker(QThread):
     progress = pyqtSignal(int, int, str)
-    finished = pyqtSignal(dict, dict, str)  # 3 arguments: cif_data, ds, fdir
+    finished_export = pyqtSignal(dict, dict, str)  # 3 arguments: cif_data, ds, fdir
     error = pyqtSignal(str)
 
     def __init__(self, phases, ds, fdir, db_paths=None, str_folders=None):
@@ -1363,21 +1507,174 @@ class TopasExportWorker(QThread):
                 return
 
             # Emit with 3 arguments: cif_data, ds, fdir
-            self.finished.emit(cif_data, self.ds, self.fdir)
+            self.finished_export.emit(cif_data, self.ds, self.fdir)
 
         except Exception as e:
             self.error.emit(str(e))
+
+
+class HklLookupWorker(QThread):
+    """Computes hkl-labeled reflections for a single confirmed phase.
+
+    Search-match already computes hkl indices for every simulated peak via
+    pymatgen's XRDCalculator (see _compile_pattern_job), but that computation
+    discards hkl before the pattern is stored in the reference database (only
+    d-spacing/intensity are persisted, to keep the ~520k-entry sync fast).
+    Recomputing the pattern here -- once per phase the user actually confirms,
+    not for every database entry -- is what makes a per-reflection hkl lookup
+    (e.g. on hover) possible without a database schema change.
+    """
+    finished_hkl = pyqtSignal(str, list)  # cod_id, [(d_spacing, two_theta, hkl_str), ...]
+    error = pyqtSignal(str, str)  # cod_id, message
+
+    def __init__(self, cod_id, db_paths=None, wavelength=None):
+        super().__init__()
+        # Always a str: cod_id may arrive as an int from the database, and the
+        # finished/error signals below are declared str -- emitting a mismatched
+        # type from a background thread raises, and that second exception (not
+        # the original one) is what a caller's except-block around emit() won't
+        # catch, since it happens inside the emit call itself.
+        self.cod_id = str(cod_id) if cod_id is not None else ""
+        self.db_paths = list(db_paths or [])
+        self.wavelength = wavelength or "CuKa"
+
+    def stop(self):
+        # Short, one-shot, no natural interruption point (like
+        # StartupStatsWorker.stop()) -- exists only so closeEvent's uniform
+        # "worker.stop(); worker.wait(2000)" cleanup doesn't need a special
+        # case for it.
+        pass
+
+    def _download_cif_from_cod(self, codid):
+        if not codid:
+            return None
+        urls = [
+            f'https://www.crystallography.net/cod/{codid}.cif',
+            f'https://www.crystallography.net/cod/{int(codid)}.cif' if str(codid).isdigit() else None,
+        ]
+        for url in urls:
+            if not url:
+                continue
+            try:
+                r = requests.get(url, timeout=20)
+                if r.ok and 'data_' in r.text[:2000]:
+                    return r.text
+            except Exception:
+                continue
+        return None
+
+    def _load_cif_from_db(self, codid):
+        if not self.db_paths or not codid:
+            return None
+        for dbpath in self.db_paths:
+            conn = None
+            try:
+                if not dbpath or not os.path.exists(dbpath):
+                    continue
+                uri = f"file:{os.path.abspath(dbpath)}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+                cur = conn.cursor()
+                try:
+                    cur.execute("PRAGMA query_only = ON")
+                    cur.execute("PRAGMA busy_timeout = 1500")
+                except Exception:
+                    pass
+                cur.execute("PRAGMA table_info(id)")
+                cols = [r[1] for r in cur.fetchall()]
+                low = {c.lower(): c for c in cols}
+                cif_col = None
+                for cand in ['cif', 'cif_text', 'cif_txt', 'cifdata', 'cif_content', 'contents']:
+                    if cand in low:
+                        cif_col = low[cand]
+                        break
+                if not cif_col:
+                    conn.close()
+                    continue
+                id_cols = [low[k] for k in low if k in ['id', 'codid', 'cod_id', 'entryid', 'entry_id', 'cod']]
+                if id_cols:
+                    where = ' OR '.join([f'{c} = ?' for c in id_cols])
+                    params = [str(codid)] * len(id_cols)
+                else:
+                    where = 'rowid = ?'
+                    params = [str(codid)]
+                cur.execute(f"SELECT {cif_col} FROM id WHERE {where} LIMIT 1", params)
+                row = cur.fetchone()
+                conn.close()
+                if row and row[0] and 'data_' in str(row[0])[:2000]:
+                    return row[0]
+            except Exception:
+                try:
+                    if conn:
+                        conn.close()
+                except Exception:
+                    pass
+                continue
+        return None
+
+    def run(self):
+        try:
+            cif_txt = self._load_cif_from_db(self.cod_id) or self._download_cif_from_cod(self.cod_id)
+            if not cif_txt or 'data_' not in cif_txt[:2000]:
+                self._safe_emit(self.error, self.cod_id, "CIF not found for hkl lookup.")
+                return
+
+            from pymatgen.analysis.diffraction.xrd import XRDCalculator
+            from pymatgen.core import Structure
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                # occupancy_tolerance=1.1: see _compile_pattern_job's comment --
+                # real refined occupancies routinely come out marginally over 1.0.
+                s = Structure.from_str(cif_txt, fmt="cif", occupancy_tolerance=1.1)
+
+            calc = XRDCalculator(wavelength=self.wavelength)
+            patt = calc.get_pattern(s)
+
+            results = []
+            for two_theta, d, hkl_group in zip(patt.x, patt.d_hkls, patt.hkls):
+                indices = set()
+                for h in hkl_group:
+                    idx = tuple(int(round(v)) for v in h['hkl'])
+                    if len(idx) == 4:
+                        # Trigonal/hexagonal settings give Miller-Bravais (h k i l),
+                        # with i = -(h+k) fully redundant. Drop it so the label
+                        # matches the conventional 3-index hkl used on ICDD/PDF
+                        # cards and other XRD software (HighScore, Jade, TOPAS),
+                        # which is what users compare against.
+                        idx = (idx[0], idx[1], idx[3])
+                    indices.add(idx)
+                # Joining digits with no separator (e.g. "3-1-21") is ambiguous
+                # for negative or multi-digit indices -- a space keeps each
+                # index legible regardless of sign or magnitude.
+                hkl_strs = sorted(" ".join(str(v) for v in idx) for idx in indices)
+                results.append((float(d), float(two_theta), ", ".join(hkl_strs[:3])))
+
+            self._safe_emit(self.finished_hkl, self.cod_id, results)
+        except Exception as e:
+            self._safe_emit(self.error, self.cod_id, str(e))
+
+    def _safe_emit(self, signal, *args):
+        # emit() itself can raise (e.g. an argument that doesn't match the
+        # signal's declared C++ types). Letting THAT escape run() -- especially
+        # from inside an `except` handler, where there is no outer try/except
+        # left to catch it -- reaches PyQt6's default unhandled-exception path
+        # from a background thread, which is unsafe (see _qt_exception_hook's
+        # own comment on this). Swallow it and log instead of crashing.
+        try:
+            signal.emit(*args)
+        except Exception as e:
+            print(f"HklLookupWorker: failed to emit result for {self.cod_id}: {e}")
+
 
 class LocalCIFBuilderWorker(QThread):
     progress = pyqtSignal(int, int, str)
     finished_build = pyqtSignal(int, str)
     error = pyqtSignal(str)
 
-    def __init__(self, cif_folder, db_path, wavelength="CuKa"):
+    def __init__(self, cif_folder, db_path):
         super().__init__()
         self.cif_folder = cif_folder
         self.db_path = db_path
-        self.wavelength = wavelength
         self._is_running = True
 
     def stop(self):
@@ -1392,51 +1689,53 @@ class LocalCIFBuilderWorker(QThread):
                 self.error.emit("No database path provided.")
                 return
             conn = sqlite3.connect(self.db_path)
-            c = conn.cursor()
-            c.execute("""
-                CREATE TABLE IF NOT EXISTS id (
-                    id INTEGER PRIMARY KEY,
-                    chemical_formula TEXT,
-                    mineralname TEXT,
-                    dvalue TEXT,
-                    intensita TEXT,
-                    n INTEGER,
-                    cif TEXT,
-                    has_pattern INTEGER DEFAULT 0,
-                    peaks_blob BLOB
-                )
-            """)
-            c.execute("CREATE INDEX IF NOT EXISTS idx_has_pattern ON id(has_pattern)")
-            c.execute("CREATE INDEX IF NOT EXISTS idx_dvalue_notnull ON id(dvalue) WHERE dvalue IS NOT NULL AND TRIM(dvalue) != ''")
-            c.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_notnull ON id(id) WHERE peaks_blob IS NOT NULL")
-            c.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_isnull ON id(id) WHERE peaks_blob IS NULL")
-            conn.commit()
-            cifs = [f for f in os.listdir(self.cif_folder) if f.lower().endswith('.cif')]
-            total = len(cifs)
-            if total == 0:
-                self.error.emit("No .cif files found in folder.")
-                return
-            added = 0
-            for i, cif_file in enumerate(cifs, start=1):
-                if not self._is_running:
-                    break
-                self.progress.emit(i, total, f"Processing {cif_file[:30]}")
-                full_path = os.path.join(self.cif_folder, cif_file)
-                with open(full_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    cif_txt = f.read()
-                formula = "Unknown"
-                mineral = cif_file.replace('.cif', '')
-                mf = re.search(r'_chemical_formula_sum\s+[\'\"]?([^\n\r]+)', cif_txt)
-                mm = re.search(r'_chemical_name_mineral\s+[\'\"]?([^\n\r]+)', cif_txt)
-                if mf:
-                    formula = mf.group(1).strip().strip("'\"")[:120]
-                if mm:
-                    mineral = mm.group(1).strip().strip("'\"")[:120]
-                c.execute("INSERT INTO id (chemical_formula, mineralname, cif) VALUES (?, ?, ?)",
-                          (formula, mineral, cif_txt))
-                added += 1
-            conn.commit()
-            conn.close()
+            try:
+                c = conn.cursor()
+                c.execute("""
+                    CREATE TABLE IF NOT EXISTS id (
+                        id INTEGER PRIMARY KEY,
+                        chemical_formula TEXT,
+                        mineralname TEXT,
+                        dvalue TEXT,
+                        intensita TEXT,
+                        n INTEGER,
+                        cif TEXT,
+                        has_pattern INTEGER DEFAULT 0,
+                        peaks_blob BLOB
+                    )
+                """)
+                c.execute("CREATE INDEX IF NOT EXISTS idx_has_pattern ON id(has_pattern)")
+                c.execute("CREATE INDEX IF NOT EXISTS idx_dvalue_notnull ON id(dvalue) WHERE dvalue IS NOT NULL AND TRIM(dvalue) != ''")
+                c.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_notnull ON id(id) WHERE peaks_blob IS NOT NULL")
+                c.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_isnull ON id(id) WHERE peaks_blob IS NULL")
+                conn.commit()
+                cifs = [f for f in os.listdir(self.cif_folder) if f.lower().endswith('.cif')]
+                total = len(cifs)
+                if total == 0:
+                    self.error.emit("No .cif files found in folder.")
+                    return
+                added = 0
+                for i, cif_file in enumerate(cifs, start=1):
+                    if not self._is_running:
+                        break
+                    self.progress.emit(i, total, f"Processing {cif_file[:30]}")
+                    full_path = os.path.join(self.cif_folder, cif_file)
+                    with open(full_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        cif_txt = f.read()
+                    formula = "Unknown"
+                    mineral = cif_file.replace('.cif', '')
+                    mf = re.search(r'_chemical_formula_sum\s+[\'\"]?([^\n\r]+)', cif_txt)
+                    mm = re.search(r'_chemical_name_mineral\s+[\'\"]?([^\n\r]+)', cif_txt)
+                    if mf:
+                        formula = mf.group(1).strip().strip("'\"")[:120]
+                    if mm:
+                        mineral = mm.group(1).strip().strip("'\"")[:120]
+                    c.execute("INSERT INTO id (chemical_formula, mineralname, cif) VALUES (?, ?, ?)",
+                              (formula, mineral, cif_txt))
+                    added += 1
+                conn.commit()
+            finally:
+                conn.close()
             self.finished_build.emit(added, f"Database built with {added} entries from CIFs.")
         except Exception as e:
             self.error.emit(str(e))
@@ -1588,156 +1887,158 @@ class DBPatternEnricherWorker(QThread):
     def run(self):
         try:
             conn = sqlite3.connect(self.db_path)
-            cur = conn.cursor()
-            id_col, cols = self.resolve_id_col(cur)
-            self.ensure_columns(cur, cols)
-            cur.execute("SELECT COUNT(*) FROM id")
-            total_rows = int(cur.fetchone()[0])
-            cur.execute("SELECT * FROM id")
-            all_rows = cur.fetchall()
-            if not all_rows:
-                conn.close()
-                self.error.emit("The selected SQLite has no rows in table id.")
-                return
-            self.progress.emit(0, 1, f"Scanning {total_rows:,} rows for eligible entries...")
-            candidates = []
-            for idx, row in enumerate(all_rows, start=1):
-                if not self._is_running:
-                    break
-                if idx == 1 or idx % 10000 == 0 or idx == total_rows:
-                    self.progress.emit(idx, total_rows, f"Scanning rows {idx:,}/{total_rows:,} for CIF-bearing entries...")
-                codid = self.pick_codid(row, cols)
-                if not codid:
-                    continue
-                if self.needs_pattern(row, cols):
-                    candidates.append((codid, row))
-            if not candidates:
-                conn.close()
-                self.finished_enrich.emit(0, 0, "Pattern enrichment finished.\n\nNothing to do.")
-                return
-            total_candidates = len(candidates)
-            maxrows = total_candidates if self.maxrows <= 0 else min(self.maxrows, total_candidates)
-            selected = candidates[:maxrows]
-            done = 0
-            failed = 0
-            skipped_nocif = 0
-            skipped_compile = 0
-            from_cache = 0
-            from_local = 0
-            from_remote = 0
-            where = self.id_where(cols)
-            jobs = []
-            index_map = []
-            total_selected = len(selected)
-            for idx, (codid, row) in enumerate(selected, start=1):
-                if not self._is_running:
-                    break
-                self.progress.emit(idx, total_selected, f"Preparing CIFs {idx:,}/{total_selected:,}")
-                try:
-                    cif_txt, origin = self.load_cif_for_entry(cur, codid, row, cols)
-                    if origin == "cache":
-                        from_cache += 1
-                    elif origin == "local":
-                        from_local += 1
-                    elif origin == "remote" and cif_txt:
-                        from_remote += 1
-                    if not cif_txt:
+            try:
+                cur = conn.cursor()
+                id_col, cols = self.resolve_id_col(cur)
+                self.ensure_columns(cur, cols)
+                cur.execute("SELECT COUNT(*) FROM id")
+                total_rows = int(cur.fetchone()[0])
+                cur.execute("SELECT * FROM id")
+                all_rows = cur.fetchall()
+                if not all_rows:
+                    conn.close()
+                    self.error.emit("The selected SQLite has no rows in table id.")
+                    return
+                self.progress.emit(0, 1, f"Scanning {total_rows:,} rows for eligible entries...")
+                candidates = []
+                for idx, row in enumerate(all_rows, start=1):
+                    if not self._is_running:
+                        break
+                    if idx == 1 or idx % 10000 == 0 or idx == total_rows:
+                        self.progress.emit(idx, total_rows, f"Scanning rows {idx:,}/{total_rows:,} for CIF-bearing entries...")
+                    codid = self.pick_codid(row, cols)
+                    if not codid:
+                        continue
+                    if self.needs_pattern(row, cols):
+                        candidates.append((codid, row))
+                if not candidates:
+                    conn.close()
+                    self.finished_enrich.emit(0, 0, "Pattern enrichment finished.\n\nNothing to do.")
+                    return
+                total_candidates = len(candidates)
+                maxrows = total_candidates if self.maxrows <= 0 else min(self.maxrows, total_candidates)
+                selected = candidates[:maxrows]
+                done = 0
+                failed = 0
+                skipped_nocif = 0
+                skipped_compile = 0
+                from_cache = 0
+                from_local = 0
+                from_remote = 0
+                where = self.id_where(cols)
+                jobs = []
+                index_map = []
+                total_selected = len(selected)
+                for idx, (codid, row) in enumerate(selected, start=1):
+                    if not self._is_running:
+                        break
+                    self.progress.emit(idx, total_selected, f"Preparing CIFs {idx:,}/{total_selected:,}")
+                    try:
+                        cif_txt, origin = self.load_cif_for_entry(cur, codid, row, cols)
+                        if origin == "cache":
+                            from_cache += 1
+                        elif origin == "local":
+                            from_local += 1
+                        elif origin == "remote" and cif_txt:
+                            from_remote += 1
+                        if not cif_txt:
+                            skipped_nocif += 1
+                            failed += 1
+                            cur.execute(f"UPDATE id SET has_pattern = 2 WHERE {where}", (codid,))
+                            continue
+                        jobs.append((cif_txt, self.wavelength))
+                        index_map.append(codid)
+                    except Exception:
                         skipped_nocif += 1
                         failed += 1
                         cur.execute(f"UPDATE id SET has_pattern = 2 WHERE {where}", (codid,))
                         continue
-                    jobs.append((cif_txt, self.wavelength))
-                    index_map.append(codid)
-                except Exception:
-                    skipped_nocif += 1
-                    failed += 1
-                    cur.execute(f"UPDATE id SET has_pattern = 2 WHERE {where}", (codid,))
-                    continue
-            conn.commit()
-            n_workers = max(1, min(cpu_count(), 16))
-            results = []
-            if jobs and self._is_running:
-                total_jobs = len(jobs)
-                self.progress.emit(0, total_jobs, f"Compiling XRPD patterns 0/{total_jobs} (using {n_workers} workers)...")
-                # Submitted and consumed in bounded batches, with a per-CIF timeout,
-                # instead of one big pool.imap_unordered() over all jobs. Two
-                # independent problems with the original approach:
-                # 1. imap_unordered() yields results in COMPLETION order, but the
-                #    code paired the j-th yielded result with jobs[j-1]/index_map[j-1]
-                #    (submission order) -- whenever jobs finished out of order (the
-                #    normal case), a compiled pattern could get written to the WRONG
-                #    COD entry's row.
-                # 2. No timeout: pymatgen's symmetry analysis (spglib) can hang or
-                #    run for a very long time on a pathological structure, and
-                #    pool.imap_unordered()'s iterator blocks forever waiting for
-                #    that one result, stalling the whole enrichment run with zero
-                #    progress and no error.
-                # Batching bounds how many in-flight results get discarded when a
-                # stuck job forces the pool to be recreated (Pool has no way to
-                # cancel a single in-flight task).
-                batch_size = max(n_workers * 4, 20)
-                pool = Pool(processes=n_workers)
-                done = 0
-                try:
-                    for batch_start in range(0, total_jobs, batch_size):
-                        if not self._is_running:
-                            break
-                        batch_indices = list(range(batch_start, min(batch_start + batch_size, total_jobs)))
-                        async_results = {idx: pool.apply_async(_compile_pattern_job, (jobs[idx],)) for idx in batch_indices}
-                        stuck = False
-                        for idx in batch_indices:
-                            if not self._is_running or stuck:
-                                break
-                            tag = str(index_map[idx])[:24]
-                            try:
-                                res = async_results[idx].get(timeout=self.compile_timeout)
-                                results.append((idx, res))
-                            except multiprocessing.TimeoutError:
-                                print(f"DEBUG: Pattern compilation for {tag} exceeded {self.compile_timeout}s, discarding this batch's worker pool.")
-                                stuck = True
-                            except Exception as exc:
-                                print(f"DEBUG: Pattern compilation for {tag} raised {exc!r}.")
-                            done += 1
-                            self.progress.emit(done, total_jobs, f"Compiling {done}/{total_jobs}: {tag}")
-                        if stuck:
-                            pool.terminate()
-                            pool.join()
-                            pool = Pool(processes=n_workers)
-                finally:
-                    pool.terminate()
-                    pool.join()
-            for idx, res in results:
-                codid = index_map[idx]
-                ok, d_str, i_str, npts, formula = res
-                if not ok or not d_str or not i_str or npts == 0:
-                    skipped_compile += 1
-                    failed += 1
-                    cur.execute(f"UPDATE id SET has_pattern = 2 WHERE {where}", (codid,))
-                    continue
-                cur.execute(f"UPDATE id SET dvalue = ?, intensita = ?, n = ?, has_pattern = 1 WHERE {where}", (d_str, i_str, npts, codid))
-                cur.execute(f"SELECT rowid FROM id WHERE {where}", (codid,))
-                rowid_row = cur.fetchone()
-                if rowid_row:
-                    phase_rowid = rowid_row[0]
-                    self.store_peaks_as_blob(cur, phase_rowid, d_str, i_str, self.lam)
-                chem_col = self.has_col(cols, ("chemical_formula", "formula", "chem_formula", "sum_formula", "formula_sum"))
-                if formula and chem_col:
+                conn.commit()
+                n_workers = max(1, min(cpu_count(), 16))
+                results = []
+                if jobs and self._is_running:
+                    total_jobs = len(jobs)
+                    self.progress.emit(0, total_jobs, f"Compiling XRPD patterns 0/{total_jobs} (using {n_workers} workers)...")
+                    # Submitted and consumed in bounded batches, with a per-CIF timeout,
+                    # instead of one big pool.imap_unordered() over all jobs. Two
+                    # independent problems with the original approach:
+                    # 1. imap_unordered() yields results in COMPLETION order, but the
+                    #    code paired the j-th yielded result with jobs[j-1]/index_map[j-1]
+                    #    (submission order) -- whenever jobs finished out of order (the
+                    #    normal case), a compiled pattern could get written to the WRONG
+                    #    COD entry's row.
+                    # 2. No timeout: pymatgen's symmetry analysis (spglib) can hang or
+                    #    run for a very long time on a pathological structure, and
+                    #    pool.imap_unordered()'s iterator blocks forever waiting for
+                    #    that one result, stalling the whole enrichment run with zero
+                    #    progress and no error.
+                    # Batching bounds how many in-flight results get discarded when a
+                    # stuck job forces the pool to be recreated (Pool has no way to
+                    # cancel a single in-flight task).
+                    batch_size = max(n_workers * 4, 20)
+                    pool = Pool(processes=n_workers)
+                    done = 0
                     try:
-                        cur.execute(f"UPDATE id SET {chem_col} = COALESCE(NULLIF(TRIM({chem_col}), ''), ?) WHERE {where}", (formula, codid))
-                    except Exception:
-                        pass
-                done += 1
-            conn.commit()
-            remaining = 0
-            try:
-                cur = conn.cursor()
-                cur.execute("SELECT * FROM id")
-                for row in cur:
-                    if self.needs_pattern(row, cols):
-                        remaining += 1
-            except Exception:
-                remaining = max(total_candidates - maxrows, 0)
-            conn.close()
+                        for batch_start in range(0, total_jobs, batch_size):
+                            if not self._is_running:
+                                break
+                            batch_indices = list(range(batch_start, min(batch_start + batch_size, total_jobs)))
+                            async_results = {idx: pool.apply_async(_compile_pattern_job, (jobs[idx],)) for idx in batch_indices}
+                            stuck = False
+                            for idx in batch_indices:
+                                if not self._is_running or stuck:
+                                    break
+                                tag = str(index_map[idx])[:24]
+                                try:
+                                    res = async_results[idx].get(timeout=self.compile_timeout)
+                                    results.append((idx, res))
+                                except multiprocessing.TimeoutError:
+                                    print(f"DEBUG: Pattern compilation for {tag} exceeded {self.compile_timeout}s, discarding this batch's worker pool.")
+                                    stuck = True
+                                except Exception as exc:
+                                    print(f"DEBUG: Pattern compilation for {tag} raised {exc!r}.")
+                                done += 1
+                                self.progress.emit(done, total_jobs, f"Compiling {done}/{total_jobs}: {tag}")
+                            if stuck:
+                                pool.terminate()
+                                pool.join()
+                                pool = Pool(processes=n_workers)
+                    finally:
+                        pool.terminate()
+                        pool.join()
+                for idx, res in results:
+                    codid = index_map[idx]
+                    ok, d_str, i_str, npts, formula = res
+                    if not ok or not d_str or not i_str or npts == 0:
+                        skipped_compile += 1
+                        failed += 1
+                        cur.execute(f"UPDATE id SET has_pattern = 2 WHERE {where}", (codid,))
+                        continue
+                    cur.execute(f"UPDATE id SET dvalue = ?, intensita = ?, n = ?, has_pattern = 1 WHERE {where}", (d_str, i_str, npts, codid))
+                    cur.execute(f"SELECT rowid FROM id WHERE {where}", (codid,))
+                    rowid_row = cur.fetchone()
+                    if rowid_row:
+                        phase_rowid = rowid_row[0]
+                        self.store_peaks_as_blob(cur, phase_rowid, d_str, i_str, self.lam)
+                    chem_col = self.has_col(cols, ("chemical_formula", "formula", "chem_formula", "sum_formula", "formula_sum"))
+                    if formula and chem_col:
+                        try:
+                            cur.execute(f"UPDATE id SET {chem_col} = COALESCE(NULLIF(TRIM({chem_col}), ''), ?) WHERE {where}", (formula, codid))
+                        except Exception:
+                            pass
+                    done += 1
+                conn.commit()
+                remaining = 0
+                try:
+                    cur = conn.cursor()
+                    cur.execute("SELECT * FROM id")
+                    for row in cur:
+                        if self.needs_pattern(row, cols):
+                            remaining += 1
+                except Exception:
+                    remaining = max(total_candidates - maxrows, 0)
+            finally:
+                conn.close()
             processed = len(selected)
             message = (f"Pattern enrichment finished.\n\nProcessed this run: {processed} of {total_candidates} eligible entries.\n"
                        f"Updated with XRPD patterns: {done}.\nSkipped / failed: {failed}.\n- Without available CIF: {skipped_nocif}.\n"
@@ -1801,26 +2102,11 @@ class CODIncrementalUpdaterWorker(QThread):
         self.compile_timeout = 120
         self.max_retry_attempts = 5
         self._is_running = True
-        self.download_cache = {}
-        self.debug_dir = os.path.join(os.path.dirname(db_path), "debug_cifs")
-        os.makedirs(self.debug_dir, exist_ok=True)
-
-        # Statistics
-        self.stats = {
-            'processed': 0,
-            'added': 0,
-            'failed': 0,
-            'skipped': 0
-        }
-
-        # Checkpoint tracking (loaded from database during run)
-        self.last_processed_id = 0
-        self.last_sync_date = None
 
     def stop(self):
         self._is_running = False
 
-    def _fetch_one_url(self, url, since_id, headers, result):
+    def _fetch_one_url(self, url, headers, result):
         """Downloads and parses the COD master ID list from a single mirror.
         Meant to run in its own daemon thread (see _fetch_all_cod_ids): writes
         into `result` instead of returning, since the caller may give up
@@ -1848,22 +2134,138 @@ class CODIncrementalUpdaterWorker(QThread):
                         if line_str.isdigit():
                             cid = int(line_str)
                             lines_read += 1
-                            # Only add IDs greater than the last processed ID
-                            if cid > since_id and cid > 0:
+                            # NOT filtered by since_id: COD does not assign IDs
+                            # in strictly increasing order over time (new
+                            # entries can land in numerically "old" blocks,
+                            # e.g. an AMCSD-sourced block gets entries added
+                            # later that are still numerically below IDs from
+                            # other blocks already downloaded). Filtering here
+                            # by "greater than the last processed ID" silently
+                            # and permanently hid any such entry from every
+                            # future incremental update. The caller already
+                            # does a proper set-difference against every
+                            # locally-existing ID (run()'s `new_ids` list), so
+                            # there is no need -- or way to do it correctly --
+                            # to pre-filter by ID value here; the full list is
+                            # downloaded either way, so this costs no extra
+                            # bandwidth.
+                            if cid > 0:
                                 ids.append(cid)
                     now_t = time.monotonic()
                     if now_t - last_emit_t > 2:
-                        self.progress.emit(0, 1, f"Fetching new IDs after {since_id}... ({lines_read:,} scanned, {len(ids):,} new so far)")
+                        self.progress.emit(0, 1, f"Fetching COD master ID list... ({lines_read:,} scanned, {len(ids):,} valid so far)")
                         last_emit_t = now_t
                 r.close()
                 result['ids'] = ids
         except Exception as e:
             result['error'] = str(e)
 
-    def _fetch_all_cod_ids(self, since_id=0):
+    def _fetch_all_cod_ids(self):
         """
-        Fetches COD IDs greater than the last processed ID (incremental update).
-        Only returns IDs that are newer than the checkpoint.
+        Fetches the full current live COD master ID list, preferring the
+        authoritative rsync file-tree listing (see
+        _fetch_all_cod_ids_rsync's docstring) and falling back to the HTTP
+        search endpoint only if rsync is unavailable or fails. The caller
+        (run()) diffs this against every locally-existing ID to find what's
+        actually new -- see _fetch_one_url's comment on why this can't be
+        narrowed by a "last processed ID" checkpoint: COD doesn't assign IDs
+        in strictly increasing order over time.
+        """
+        if shutil.which('rsync'):
+            ids = self._fetch_all_cod_ids_rsync()
+            if ids:
+                return ids
+            print("DEBUG: rsync-based COD listing unavailable or failed, falling back to HTTP search.")
+        return self._fetch_all_cod_ids_http()
+
+    def _fetch_all_cod_ids_rsync(self):
+        """
+        Enumerates every COD ID from a full recursive rsync listing of the
+        live cif/ tree (rsync://www.crystallography.net/cif/) rather than
+        the HTTP search endpoint's `result.php?text=%25` wildcard query.
+        Confirmed directly: the HTTP search endpoint silently omits a real,
+        several-thousand-entry subset of the database -- e.g. COD 1000000,
+        a real, currently-downloadable, IUCr-sourced entry, never appears in
+        its results -- found by cross-checking against COD's own
+        self-reported total and a third-party tool's (QUALX) independently
+        obtained ID list. This rsync listing matched COD's self-reported
+        total to within 0.03% in that same comparison, and is the method
+        COD's own documentation recommends for mirroring the database.
+        `--list-only` is a metadata listing, not a download: confirmed
+        directly to complete in well under a minute even for the full,
+        current ~535k-entry tree.
+        """
+        self.progress.emit(0, 1, "Listing full COD file tree via rsync (complete, authoritative ID list)...")
+        print("DEBUG: Fetching COD ID list via rsync (rsync://www.crystallography.net/cif/)")
+        # The listing is tens of MB of text for the full tree -- run it via
+        # subprocess.run (which drains stdout/stderr on its own threads,
+        # avoiding the classic PIPE deadlock where the child blocks writing
+        # to a full pipe nobody is reading) inside a daemon thread, and poll
+        # that thread's liveness here so an abort request is still noticed
+        # within ~1s instead of only after the process exits or the 180s
+        # timeout fires. Same structure as _fetch_all_cod_ids_http's own
+        # per-mirror thread-polling, for the same reason.
+        result = {'proc': None, 'error': None}
+
+        def _run_rsync():
+            try:
+                result['proc'] = subprocess.run(
+                    ['rsync', '-a', '-r', '--list-only', 'rsync://www.crystallography.net/cif/'],
+                    capture_output=True, text=True, timeout=180
+                )
+            except Exception as e:
+                result['error'] = str(e)
+
+        th = threading.Thread(target=_run_rsync, daemon=True)
+        th.start()
+        while th.is_alive() and self._is_running:
+            th.join(timeout=1)
+        if not self._is_running:
+            # The rsync child is left to finish and exit on its own (harmless,
+            # matches _fetch_all_cod_ids_http's own "abandoned thread" note);
+            # we just stop waiting on it.
+            return []
+        if result['error']:
+            print(f"DEBUG: rsync listing failed: {result['error']}")
+            return []
+        proc = result['proc']
+        if proc is None or proc.returncode != 0:
+            stderr = proc.stderr[:300] if proc is not None else ''
+            print(f"DEBUG: rsync listing failed: {stderr}")
+            return []
+        ids = []
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line.endswith('.cif'):
+                continue
+            path = line.rsplit(' ', 1)[-1]
+            stem = path.rsplit('/', 1)[-1][:-4]
+            if stem.isdigit():
+                ids.append(int(stem))
+        # A near-empty result almost certainly means the listing was cut off
+        # or malformed rather than COD genuinely having under 1000 entries --
+        # treat it as a failure so the caller falls back to the HTTP method
+        # instead of reporting "database empty" or wiping out a real sync.
+        if len(ids) < 1000:
+            print(f"DEBUG: rsync listing returned suspiciously few IDs ({len(ids)}), treating as failure.")
+            return []
+        ids.sort()
+        local_file = os.path.join(os.path.dirname(self.db_path), "cod_ids.txt")
+        try:
+            with open(local_file, 'w') as f:
+                for cid in ids:
+                    f.write(f"{cid}\n")
+        except Exception:
+            pass
+        return ids
+
+    def _fetch_all_cod_ids_http(self):
+        """
+        Fallback for when rsync is unavailable (e.g. not installed) or the
+        rsync listing fails for some other reason: the original HTTP
+        search-endpoint method. Known to miss a real subset of entries (see
+        _fetch_all_cod_ids_rsync's docstring) but still far better than
+        nothing on a system without rsync.
         """
         # The COD search endpoint now requires an explicit `text` search term
         # (an empty/absent one returns HTTP 200 with a zero-byte body instead
@@ -1904,11 +2306,11 @@ class CODIncrementalUpdaterWorker(QThread):
                 return []
 
             host = url.split('/')[2] if '//' in url else url
-            self.progress.emit(0, 1, f"Fetching new IDs after {since_id}... (connecting to mirror {i}/{len(urls)}: {host})")
+            self.progress.emit(0, 1, f"Fetching COD master ID list... (connecting to mirror {i}/{len(urls)}: {host})")
             print(f"DEBUG: Fetching live COD master list from: {url}")
 
             result = {'ids': None, 'error': None}
-            th = threading.Thread(target=self._fetch_one_url, args=(url, since_id, headers, result), daemon=True)
+            th = threading.Thread(target=self._fetch_one_url, args=(url, headers, result), daemon=True)
             th.start()
 
             deadline = time.monotonic() + per_url_deadline_s
@@ -1940,12 +2342,15 @@ class CODIncrementalUpdaterWorker(QThread):
                     pass
                 return ids
 
-        # Fallback: try to load from local cache
+        # Fallback: try to load from local cache (same "no since_id filter"
+        # reasoning as _fetch_one_url -- this cached copy of a past full
+        # fetch should be diffed against existing_ids by the caller, not
+        # pre-filtered by ID value here).
         local_file = os.path.join(os.path.dirname(self.db_path), "cod_ids.txt")
         if os.path.exists(local_file):
             try:
                 with open(local_file, 'r') as f:
-                    ids = [int(line.strip()) for line in f if line.strip().isdigit() and int(line.strip()) > since_id]
+                    ids = [int(line.strip()) for line in f if line.strip().isdigit()]
                 if ids:
                     ids.sort()
                     return ids
@@ -1985,7 +2390,7 @@ class CODIncrementalUpdaterWorker(QThread):
         mm = re.search(r'_chemical_name_mineral\s+[\'\"]?([^\n\r]+)', cif_txt)
         if mm:
             return mm.group(1).strip().strip("'\"")[:120]
-        return "COD"
+        return ""
 
     def _store_new_entry(self, conn, cod_id, d_str, i_str, formula, mineral):
         """Stores peak data and binary BLOB into the SQLite database with has_pattern=1."""
@@ -2094,435 +2499,437 @@ class CODIncrementalUpdaterWorker(QThread):
         conn.commit()
         return repaired_count
 
-    def reset_checkpoint(self):
-        """Reset the checkpoint to force a full re-sync from the beginning."""
-        try:
-            conn = sqlite3.connect(self.db_path)
-            cur = conn.cursor()
-            cur.execute("DELETE FROM sync_checkpoint WHERE key = 'last_processed_id'")
-            cur.execute("DELETE FROM sync_checkpoint WHERE key = 'last_sync_date'")
-            conn.commit()
-            conn.close()
-            print("DEBUG: Checkpoint reset successfully.")
-            return True
-        except Exception as e:
-            print(f"DEBUG: Failed to reset checkpoint: {e}")
-            return False
-
     def run(self):
         try:
             conn = sqlite3.connect(self.db_path, timeout=15.0)
-            cur = conn.cursor()
-
             try:
-                cur.execute("PRAGMA journal_mode = WAL")
-                cur.execute("PRAGMA busy_timeout = 5000")
-            except Exception:
-                pass
+                cur = conn.cursor()
 
-            # Ensure has_pattern column exists
-            cur.execute("PRAGMA table_info(id)")
-            columns = [row[1] for row in cur.fetchall()]
-            if 'has_pattern' not in columns:
                 try:
-                    cur.execute("ALTER TABLE id ADD COLUMN has_pattern INTEGER DEFAULT 0")
-                    conn.commit()
-                    print("DEBUG: Added has_pattern column to id table")
-                except Exception as e:
-                    print(f"DEBUG: Could not add has_pattern column: {e}")
+                    cur.execute("PRAGMA journal_mode = WAL")
+                    cur.execute("PRAGMA busy_timeout = 5000")
+                except Exception:
+                    pass
 
-            # Create table if not exists (with has_pattern)
-            cur.execute("""
-                        CREATE TABLE IF NOT EXISTS id
-                        (
-                            id
-                            INTEGER
-                            PRIMARY
-                            KEY,
-                            chemical_formula
-                            TEXT,
-                            mineralname
-                            TEXT,
-                            dvalue
-                            TEXT,
-                            intensita
-                            TEXT,
-                            n
-                            INTEGER,
-                            peaks_blob
-                            BLOB,
-                            has_pattern
-                            INTEGER
-                            DEFAULT
-                            0
-                        )
-                        """)
-            conn.commit()
-
-            # ============================================================
-            # CHECKPOINT SYSTEM - tracks last processed ID for incremental updates
-            # ============================================================
-            # Create checkpoint table if it doesn't exist
-            cur.execute("""
-                        CREATE TABLE IF NOT EXISTS sync_checkpoint
-                        (
-                            key
-                            TEXT
-                            PRIMARY
-                            KEY,
-                            value
-                            TEXT
-                        )
-                        """)
-            conn.commit()
-
-            # Entries that failed to download or compile are tracked here so they can
-            # be retried in a later run instead of being silently lost once the
-            # checkpoint advances past them.
-            cur.execute("""
-                        CREATE TABLE IF NOT EXISTS sync_failed
-                        (
-                            id INTEGER PRIMARY KEY,
-                            attempts INTEGER DEFAULT 1,
-                            last_attempt TEXT,
-                            reason TEXT
-                        )
-                        """)
-            # Both directions of the peaks_blob null-check are indexed:
-            # IS NOT NULL is used by the (rare, one-time-per-run) accurate
-            # stats query, and IS NULL is used by _repair_missing_blobs
-            # below. Without these, each of those was a full scan over the
-            # whole `id` table (confirmed by direct measurement: ~10s on an
-            # ~880k-row database) on every single run, which was the actual
-            # cause of the multi-second freeze right after starting an
-            # Incremental Update -- long before any network activity even
-            # begins. A fresh database (no prior Build/Enrich run) never had
-            # either index created anywhere, so they're ensured here too.
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_notnull ON id(id) WHERE peaks_blob IS NOT NULL")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_isnull ON id(id) WHERE peaks_blob IS NULL")
-            conn.commit()
-
-            # Retrieve last processed ID from checkpoint
-            cur.execute("SELECT value FROM sync_checkpoint WHERE key = 'last_processed_id'")
-            row = cur.fetchone()
-            last_processed_id = int(row[0]) if row else 0
-
-            # Retrieve last sync date from checkpoint
-            cur.execute("SELECT value FROM sync_checkpoint WHERE key = 'last_sync_date'")
-            row = cur.fetchone()
-            last_sync_date = row[0] if row else None
-
-            print(f"DEBUG: Last processed ID: {last_processed_id}")
-            print(f"DEBUG: Last sync date: {last_sync_date}")
-
-            # 1. Repair incomplete entries from previous aborts
-            self.progress.emit(0, 1, "Repairing diffraction vectors for incomplete entries...")
-            repaired = self._repair_missing_blobs(conn)
-            if repaired > 0:
-                print(f"DEBUG: Successfully repaired {repaired} incomplete entries.")
-                self.reload_request.emit()
-
-            # 2. Load all local IDs. `id` is declared INTEGER PRIMARY KEY, so
-            # sqlite3 already hands back native Python ints here -- the
-            # previous str(row[0]).isdigit() + int(i) round-trip re-converted
-            # every one of up to ~900k rows through string parsing twice for
-            # no reason, holding the GIL continuously for a few seconds (long
-            # enough to starve the GUI thread's event loop and trigger
-            # macOS's "not responding" spinner right at the start of a run,
-            # before any network activity even begins). isinstance() is a
-            # cheap defensive check against the rare legacy/malformed row
-            # without paying that conversion cost on the common case.
-            cur.execute("SELECT id FROM id WHERE id IS NOT NULL")
-            existing_ids = {row[0] for row in cur.fetchall() if isinstance(row[0], int) and row[0] > 0}
-
-            print(f"DEBUG: Local database contains {len(existing_ids):,} registered entries.")
-
-            # 2b. Load previously failed entries that are still eligible for a retry.
-            retryable_failed_ids = self._load_retryable_failed_ids(conn, self.max_retry_attempts)
-            if retryable_failed_ids:
-                print(f"DEBUG: {len(retryable_failed_ids):,} previously failed entries are eligible for retry.")
-
-            # 3. Fetch only NEW IDs from live master list (greater than last_processed_id)
-            self.progress.emit(0, 1, f"Fetching new IDs after {last_processed_id}...")
-            all_cloud_ids = self._fetch_all_cod_ids(since_id=last_processed_id)
-
-            # 4. Filter out IDs that already exist locally (safety check) and merge in
-            # the retry candidates. Retry candidates are always <= last_processed_id
-            # (they were attempted in a previous run, before the checkpoint advanced
-            # past them), so merging them here never affects checkpoint semantics.
-            # IMPORTANT: sort ASCENDING. The checkpoint stores the highest ID that has
-            # been *attempted*; that is only a valid "everything below this is done"
-            # marker if IDs are processed in ascending order. Sorting descending (as
-            # this used to do) combined with a per-run `limit` made the checkpoint jump
-            # straight to the newest COD id after the very first limited run, causing
-            # every later run to report "100% synchronized" while the entire older
-            # backlog was never downloaded.
-            new_ids = [cid for cid in all_cloud_ids if cid not in existing_ids]
-            retry_ids = [cid for cid in retryable_failed_ids if cid not in existing_ids]
-            new_ids = sorted(set(new_ids) | set(retry_ids))
-
-            total_pending = len(new_ids)
-            print(f"DEBUG: Total new/retry entries pending for download: {total_pending:,}")
-
-            if not new_ids:
-                conn.close()
-                self.reload_request.emit()
-                self.finished_update.emit(0, 0,
-                                          f"Database is 100% synchronized with COD Cloud! Total: {len(existing_ids):,} entries.")
-                return
-
-            if self.limit > 0:
-                new_ids = new_ids[:self.limit]
-
-            total = len(new_ids)
-            added = 0
-            failed = 0
-            processed_count = 0
-            max_id_processed = last_processed_id
-
-            # 5. Two-stage pipeline per batch: download CIFs concurrently over threads
-            # (I/O-bound), then compile XRPD patterns concurrently over a process pool
-            # (CPU-bound: pymatgen/XRDCalculator work holds the GIL, so running it
-            # inside a ThreadPoolExecutor does not actually parallelize it across
-            # cores).
-            #
-            # Download concurrency is deliberately capped separately from
-            # compile concurrency: `self.workers` (now allowed up to
-            # cpu_count(), e.g. 14 on a modern machine) is the right scale for
-            # the CPU-bound compile pool, but crystallography.net is a modest
-            # academic server, not something that scales with the local
-            # machine's core count. Confirmed directly: a retry run that fired
-            # ~7,000 downloads with max_workers=self.workers (14) failed
-            # almost all of them as "download_failed", yet manually curling
-            # the exact same URLs one at a time immediately afterward
-            # succeeded every time -- the burst of concurrent requests was
-            # overwhelming/throttling the server, not a problem with the
-            # entries or the server being down.
-            download_workers = min(self.workers, 6)
-            batch_chunk_size = 20
-            pool_size = max(1, min(cpu_count(), self.workers))
-            pattern_pool = Pool(processes=pool_size)
-            try:
-                for chunk_start in range(0, total, batch_chunk_size):
-                    if not self._is_running:
+                # Ensure has_pattern column exists
+                cur.execute("PRAGMA table_info(id)")
+                columns = [row[1] for row in cur.fetchall()]
+                if 'has_pattern' not in columns:
+                    try:
+                        cur.execute("ALTER TABLE id ADD COLUMN has_pattern INTEGER DEFAULT 0")
                         conn.commit()
-                        conn.close()
-                        self.reload_request.emit()
-                        self.error.emit("Update paused by user.")
-                        return
+                        print("DEBUG: Added has_pattern column to id table")
+                    except Exception as e:
+                        print(f"DEBUG: Could not add has_pattern column: {e}")
 
-                    chunk = new_ids[chunk_start:chunk_start + batch_chunk_size]
-
-                    # Stage 1: download raw CIF text concurrently (I/O-bound).
-                    cif_by_id = {}
-                    downloaded_in_chunk = 0
-                    with ThreadPoolExecutor(max_workers=download_workers) as executor:
-                        future_to_id = {executor.submit(self._download_cif, cid): cid for cid in chunk}
-                        for future in as_completed(future_to_id):
-                            cod_id, cif_txt = future.result()
-                            cif_by_id[cod_id] = cif_txt
-                            downloaded_in_chunk += 1
-                            # Emitted per CIF (not just once per 20-item chunk)
-                            # so the UI visibly keeps moving even when a batch
-                            # takes a while overall -- previously the status
-                            # text and progress bar were frozen for the whole
-                            # download+compile duration of each chunk, which
-                            # was indistinguishable from an actual hang when a
-                            # chunk happened to take several minutes.
-                            self.progress.emit(
-                                processed_count + downloaded_in_chunk, total,
-                                f"Downloading CIFs: {processed_count + downloaded_in_chunk}/{total} "
-                                f"(batch {downloaded_in_chunk}/{len(chunk)})"
+                # Create table if not exists (with has_pattern)
+                cur.execute("""
+                            CREATE TABLE IF NOT EXISTS id
+                            (
+                                id
+                                INTEGER
+                                PRIMARY
+                                KEY,
+                                chemical_formula
+                                TEXT,
+                                mineralname
+                                TEXT,
+                                dvalue
+                                TEXT,
+                                intensita
+                                TEXT,
+                                n
+                                INTEGER,
+                                peaks_blob
+                                BLOB,
+                                has_pattern
+                                INTEGER
+                                DEFAULT
+                                0
                             )
-                            if not self._is_running:
-                                # Cancel whatever hasn't started yet so the `with`
-                                # block's implicit shutdown(wait=True) doesn't sit
-                                # through every remaining per-request timeout.
-                                # Already-in-flight requests still finish on their
-                                # own (bounded by their own request timeout).
-                                for f in future_to_id:
-                                    f.cancel()
-                                break
+                            """)
+                conn.commit()
 
-                    if not self._is_running:
-                        conn.commit()
-                        conn.close()
-                        self.reload_request.emit()
-                        self.error.emit("Update paused by user.")
-                        return
+                # ============================================================
+                # CHECKPOINT SYSTEM - tracks last processed ID for incremental updates
+                # ============================================================
+                # Create checkpoint table if it doesn't exist
+                cur.execute("""
+                            CREATE TABLE IF NOT EXISTS sync_checkpoint
+                            (
+                                key
+                                TEXT
+                                PRIMARY
+                                KEY,
+                                value
+                                TEXT
+                            )
+                            """)
+                conn.commit()
 
-                    # Stage 2: compile XRPD patterns concurrently across processes,
-                    # with a per-CIF timeout. pymatgen's symmetry analysis (spglib)
-                    # can occasionally hang or run for a very long time on a
-                    # pathological structure; pool.map() has no timeout, so a single
-                    # bad CIF used to stall the entire sync indefinitely (observed:
-                    # 12+ hours with zero progress, stable internet connection). A
-                    # timed-out entry is simply left out of compiled_by_id, which the
-                    # loop below already treats as a compile failure -> queued for
-                    # retry in sync_failed. Since multiprocessing.Pool cannot cancel
-                    # a single in-flight task, the whole pool is discarded and
-                    # recreated whenever a timeout happens, so the worker stuck on
-                    # the bad CIF doesn't sit unusable for the rest of the run.
-                    ids_to_compile = [cid for cid in chunk if cif_by_id.get(cid)]
-                    compiled_by_id = {}
-                    if ids_to_compile:
-                        async_results = {
-                            cid: pattern_pool.apply_async(_compile_pattern_job, ((cif_by_id[cid], self.wavelength),))
-                            for cid in ids_to_compile
-                        }
-                        stuck = False
-                        interrupted = False
-                        compiled_in_chunk = 0
+                # Entries that failed to download or compile are tracked here so they can
+                # be retried in a later run instead of being silently lost once the
+                # checkpoint advances past them.
+                cur.execute("""
+                            CREATE TABLE IF NOT EXISTS sync_failed
+                            (
+                                id INTEGER PRIMARY KEY,
+                                attempts INTEGER DEFAULT 1,
+                                last_attempt TEXT,
+                                reason TEXT
+                            )
+                            """)
+                # Both directions of the peaks_blob null-check are indexed:
+                # IS NOT NULL is used by the (rare, one-time-per-run) accurate
+                # stats query, and IS NULL is used by _repair_missing_blobs
+                # below. Without these, each of those was a full scan over the
+                # whole `id` table (confirmed by direct measurement: ~10s on an
+                # ~880k-row database) on every single run, which was the actual
+                # cause of the multi-second freeze right after starting an
+                # Incremental Update -- long before any network activity even
+                # begins. A fresh database (no prior Build/Enrich run) never had
+                # either index created anywhere, so they're ensured here too.
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_notnull ON id(id) WHERE peaks_blob IS NOT NULL")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_peaks_blob_isnull ON id(id) WHERE peaks_blob IS NULL")
+                conn.commit()
 
-                        # Poll every still-pending result round-robin instead of
-                        # blocking on them in submission order. Blocking
-                        # sequentially meant that if the FIRST CIF in a chunk
-                        # happened to be a slow/pathological structure, the UI
-                        # sat showing "1/20" for up to compile_timeout seconds
-                        # even though CIFs #2-20 (running concurrently in the
-                        # other pool workers) had often already finished --
-                        # observed directly: progress frozen at "1/20 ... | COD
-                        # 4119196" for minutes while other workers were clearly
-                        # still busy. Each CID gets its own compile_timeout
-                        # measured from when it was submitted, so a single bad
-                        # structure is dropped on its own schedule without
-                        # holding up ones that already completed.
-                        pending = dict(async_results)
-                        cid_deadline = {cid: time.monotonic() + self.compile_timeout for cid in pending}
-                        while pending:
-                            if not self._is_running:
-                                interrupted = True
-                                break
-                            now = time.monotonic()
-                            made_progress = False
-                            for cid in list(pending.keys()):
-                                ares = pending[cid]
-                                if ares.ready():
-                                    try:
-                                        compiled_by_id[cid] = ares.get(timeout=0)
-                                    except Exception as exc:
-                                        print(f"DEBUG: Pattern compilation for COD {cid} raised {exc!r}.")
-                                    del pending[cid]
-                                elif now > cid_deadline[cid]:
-                                    stuck = True
-                                    print(f"DEBUG: Pattern compilation for COD {cid} exceeded {self.compile_timeout}s, dropping it and recreating the worker pool.")
-                                    del pending[cid]
-                                else:
-                                    continue
-                                made_progress = True
-                                compiled_in_chunk += 1
-                                # Same reasoning as the per-CIF download progress
-                                # above: without this, a chunk with a couple of
-                                # slow structures (pymatgen symmetry analysis can
-                                # legitimately take tens of seconds on a complex
-                                # cell) left the UI showing no movement at all for
-                                # the entire chunk, indistinguishable from a hang.
-                                self.progress.emit(
-                                    processed_count + compiled_in_chunk, total,
-                                    f"Compiling XRPD patterns: {compiled_in_chunk}/{len(ids_to_compile)} in batch "
-                                    f"({processed_count}/{total} total, +{added} added) | COD {cid}"
-                                )
-                            if pending and not made_progress:
-                                time.sleep(0.5)
-                        if stuck:
-                            pattern_pool.terminate()
-                            pattern_pool.join()
-                            pattern_pool = Pool(processes=pool_size)
-                        if interrupted:
-                            # pattern_pool cleanup is handled by the enclosing
-                            # try/finally below.
+                # Retrieve last processed ID from checkpoint
+                cur.execute("SELECT value FROM sync_checkpoint WHERE key = 'last_processed_id'")
+                row = cur.fetchone()
+                last_processed_id = int(row[0]) if row else 0
+
+                # Retrieve last sync date from checkpoint
+                cur.execute("SELECT value FROM sync_checkpoint WHERE key = 'last_sync_date'")
+                row = cur.fetchone()
+                last_sync_date = row[0] if row else None
+
+                print(f"DEBUG: Last processed ID: {last_processed_id}")
+                print(f"DEBUG: Last sync date: {last_sync_date}")
+
+                # 1. Repair incomplete entries from previous aborts
+                self.progress.emit(0, 1, "Repairing diffraction vectors for incomplete entries...")
+                repaired = self._repair_missing_blobs(conn)
+                if repaired > 0:
+                    print(f"DEBUG: Successfully repaired {repaired} incomplete entries.")
+                    self.reload_request.emit()
+
+                # 2. Load all local IDs. `id` is declared INTEGER PRIMARY KEY, so
+                # sqlite3 already hands back native Python ints here -- the
+                # previous str(row[0]).isdigit() + int(i) round-trip re-converted
+                # every one of up to ~900k rows through string parsing twice for
+                # no reason, holding the GIL continuously for a few seconds (long
+                # enough to starve the GUI thread's event loop and trigger
+                # macOS's "not responding" spinner right at the start of a run,
+                # before any network activity even begins). isinstance() is a
+                # cheap defensive check against the rare legacy/malformed row
+                # without paying that conversion cost on the common case.
+                cur.execute("SELECT id FROM id WHERE id IS NOT NULL")
+                existing_ids = {row[0] for row in cur.fetchall() if isinstance(row[0], int) and row[0] > 0}
+
+                print(f"DEBUG: Local database contains {len(existing_ids):,} registered entries.")
+
+                # 2b. Load previously failed entries that are still eligible for a retry,
+                # and separately the ones that have exhausted their retry budget. The full
+                # live-list fetch below (all_cloud_ids) has no notion of sync_failed at
+                # all, so without excluding exhausted_ids from new_ids too, an ID whose
+                # CIF permanently 404s or never compiles would come right back as
+                # "new" -- since it is never added to existing_ids either -- and get
+                # retried forever, its attempts counter climbing past max_retry_attempts
+                # on every single future run instead of stopping there.
+                retryable_failed_ids = self._load_retryable_failed_ids(conn, self.max_retry_attempts)
+                if retryable_failed_ids:
+                    print(f"DEBUG: {len(retryable_failed_ids):,} previously failed entries are eligible for retry.")
+                cur.execute("SELECT id FROM sync_failed WHERE attempts >= ?", (self.max_retry_attempts,))
+                exhausted_ids = {row[0] for row in cur.fetchall()}
+                if exhausted_ids:
+                    print(f"DEBUG: {len(exhausted_ids):,} entries have exhausted their retry budget and will be skipped.")
+
+                # 3. Fetch the full live master list and diff it against every locally-
+                # existing ID -- see _fetch_one_url's comment on why this can't be
+                # narrowed to "IDs greater than the last processed ID": COD does not
+                # assign IDs in strictly increasing order over time, so that filter
+                # used to permanently hide any new entry landing in a numerically
+                # "old" ID block.
+                self.progress.emit(0, 1, "Fetching COD master ID list...")
+                all_cloud_ids = self._fetch_all_cod_ids()
+
+                # 4. Filter out IDs that already exist locally, and merge in the retry
+                # candidates.
+                # IMPORTANT: sort ASCENDING. The checkpoint stores the highest ID that has
+                # been *attempted*, purely for informational/reset purposes now (it no
+                # longer filters what gets fetched -- see above). Sorting descending (as
+                # this used to do) combined with a per-run `limit` made the checkpoint jump
+                # straight to the newest COD id after the very first limited run, causing
+                # every later run to report "100% synchronized" while the entire older
+                # backlog was never downloaded.
+                new_ids = [cid for cid in all_cloud_ids if cid not in existing_ids and cid not in exhausted_ids]
+                retry_ids = [cid for cid in retryable_failed_ids if cid not in existing_ids]
+                new_ids = sorted(set(new_ids) | set(retry_ids))
+
+                total_pending = len(new_ids)
+                print(f"DEBUG: Total new/retry entries pending for download: {total_pending:,}")
+
+                if not new_ids:
+                    conn.close()
+                    self.reload_request.emit()
+                    self.finished_update.emit(0, 0,
+                                              f"Database is 100% synchronized with COD Cloud! Total: {len(existing_ids):,} entries.")
+                    return
+
+                if self.limit > 0:
+                    new_ids = new_ids[:self.limit]
+
+                total = len(new_ids)
+                added = 0
+                failed = 0
+                processed_count = 0
+                max_id_processed = last_processed_id
+
+                # 5. Two-stage pipeline per batch: download CIFs concurrently over threads
+                # (I/O-bound), then compile XRPD patterns concurrently over a process pool
+                # (CPU-bound: pymatgen/XRDCalculator work holds the GIL, so running it
+                # inside a ThreadPoolExecutor does not actually parallelize it across
+                # cores).
+                #
+                # Download concurrency is deliberately capped separately from
+                # compile concurrency: `self.workers` (now allowed up to
+                # cpu_count(), e.g. 14 on a modern machine) is the right scale for
+                # the CPU-bound compile pool, but crystallography.net is a modest
+                # academic server, not something that scales with the local
+                # machine's core count. Confirmed directly: a retry run that fired
+                # ~7,000 downloads with max_workers=self.workers (14) failed
+                # almost all of them as "download_failed", yet manually curling
+                # the exact same URLs one at a time immediately afterward
+                # succeeded every time -- the burst of concurrent requests was
+                # overwhelming/throttling the server, not a problem with the
+                # entries or the server being down.
+                download_workers = min(self.workers, 6)
+                # self.batch_size comes from the "Batch size (10-100)" dialog
+                # field; clamp defensively in case a caller ever constructs
+                # this worker directly with an out-of-range or missing value.
+                batch_chunk_size = max(10, min(100, int(self.batch_size or 20)))
+                pool_size = max(1, min(cpu_count(), self.workers))
+                pattern_pool = Pool(processes=pool_size)
+                try:
+                    for chunk_start in range(0, total, batch_chunk_size):
+                        if not self._is_running:
                             conn.commit()
                             conn.close()
                             self.reload_request.emit()
                             self.error.emit("Update paused by user.")
                             return
 
-                    for cod_id in chunk:
-                        cif_txt = cif_by_id.get(cod_id)
-                        result = compiled_by_id.get(cod_id)
+                        chunk = new_ids[chunk_start:chunk_start + batch_chunk_size]
 
-                        if not cif_txt:
-                            failed += 1
-                            self._record_failed(conn, cod_id, "download_failed")
-                        elif not result or not result[0] or not result[1] or not result[2] or result[3] < 3:
-                            failed += 1
-                            self._record_failed(conn, cod_id, "pattern_compile_failed")
-                        else:
-                            _, d_str, i_str, npts, formula = result
-                            mineral = self._extract_mineral_name(cif_txt)
-                            if not formula or formula == "Unknown":
-                                mf = re.search(r'_chemical_formula_sum\s+[\'\"]?([^\n\r]+)', cif_txt)
-                                formula = mf.group(1).strip().strip("'\"")[:120] if mf else "Unknown"
-                            if self._store_new_entry(conn, cod_id, d_str, i_str, formula, mineral):
-                                added += 1
-                            self._clear_failed(conn, cod_id)
+                        # Stage 1: download raw CIF text concurrently (I/O-bound).
+                        cif_by_id = {}
+                        downloaded_in_chunk = 0
+                        with ThreadPoolExecutor(max_workers=download_workers) as executor:
+                            future_to_id = {executor.submit(self._download_cif, cid): cid for cid in chunk}
+                            for future in as_completed(future_to_id):
+                                cod_id, cif_txt = future.result()
+                                cif_by_id[cod_id] = cif_txt
+                                downloaded_in_chunk += 1
+                                # Emitted per CIF (not just once per 20-item chunk)
+                                # so the UI visibly keeps moving even when a batch
+                                # takes a while overall -- previously the status
+                                # text and progress bar were frozen for the whole
+                                # download+compile duration of each chunk, which
+                                # was indistinguishable from an actual hang when a
+                                # chunk happened to take several minutes.
+                                self.progress.emit(
+                                    processed_count + downloaded_in_chunk, total,
+                                    f"Downloading — {processed_count + downloaded_in_chunk}/{total} processed | +{added} added"
+                                )
+                                if not self._is_running:
+                                    # Cancel whatever hasn't started yet so the `with`
+                                    # block's implicit shutdown(wait=True) doesn't sit
+                                    # through every remaining per-request timeout.
+                                    # Already-in-flight requests still finish on their
+                                    # own (bounded by their own request timeout).
+                                    for f in future_to_id:
+                                        f.cancel()
+                                    break
 
-                        # Advance the checkpoint on every attempted ID, success or
-                        # failure, so a single unreachable/broken entry can never
-                        # permanently stall the sync. Retry candidates are always
-                        # <= last_processed_id, so this never rewinds the checkpoint.
-                        if cod_id > max_id_processed:
-                            max_id_processed = cod_id
+                        if not self._is_running:
+                            conn.commit()
+                            conn.close()
+                            self.reload_request.emit()
+                            self.error.emit("Update paused by user.")
+                            return
 
-                        processed_count += 1
-                        # processed_count already counts 1, 2, 3, ... total across
-                        # the whole run (it is never reset per chunk) -- adding
-                        # chunk_start here double-counted the offset, making the
-                        # displayed progress inflate to roughly 2x the real count
-                        # as the run went on (observed: "6540/5000" while only
-                        # 3073 entries had actually been added).
-                        current_idx = processed_count
-                        self.progress.emit(current_idx, total,
-                                           f"COD {cod_id} ({current_idx}/{total} Processed | +{added} Added)")
+                        # Stage 2: compile XRPD patterns concurrently across processes,
+                        # with a per-CIF timeout. pymatgen's symmetry analysis (spglib)
+                        # can occasionally hang or run for a very long time on a
+                        # pathological structure; pool.map() has no timeout, so a single
+                        # bad CIF used to stall the entire sync indefinitely (observed:
+                        # 12+ hours with zero progress, stable internet connection). A
+                        # timed-out entry is simply left out of compiled_by_id, which the
+                        # loop below already treats as a compile failure -> queued for
+                        # retry in sync_failed. Since multiprocessing.Pool cannot cancel
+                        # a single in-flight task, the whole pool is discarded and
+                        # recreated whenever a timeout happens, so the worker stuck on
+                        # the bad CIF doesn't sit unusable for the rest of the run.
+                        ids_to_compile = [cid for cid in chunk if cif_by_id.get(cid)]
+                        compiled_by_id = {}
+                        if ids_to_compile:
+                            async_results = {
+                                cid: pattern_pool.apply_async(_compile_pattern_job, ((cif_by_id[cid], self.wavelength),))
+                                for cid in ids_to_compile
+                            }
+                            stuck = False
+                            interrupted = False
+                            compiled_in_chunk = 0
 
-                    conn.commit()
-                    # update_db_labels (behind reload_request) runs a COUNT(*)
-                    # over the whole `id` table (even after indexing, several
-                    # seconds on an 800k+ row database because of the legacy
-                    # dvalue/TRIM() fallback check). Emitting this once per
-                    # 20-item chunk meant up to 5,000 multi-second GUI-thread
-                    # stalls over a single 100k-entry run -- almost certainly
-                    # the dominant cause of both "takes days" and "unresponsive
-                    # for a while", far more than the actual download/compile
-                    # work. The progress bar and status text (updated per item,
-                    # not per chunk) already give live feedback during the run,
-                    # so this "Loaded DBs" label simply isn't refreshed live
-                    # anymore -- it still updates normally when the run finishes,
-                    # errors, or is aborted (see on_incremental_finished /
-                    # on_incremental_error).
+                            # Poll every still-pending result round-robin instead of
+                            # blocking on them in submission order. Blocking
+                            # sequentially meant that if the FIRST CIF in a chunk
+                            # happened to be a slow/pathological structure, the UI
+                            # sat showing "1/20" for up to compile_timeout seconds
+                            # even though CIFs #2-20 (running concurrently in the
+                            # other pool workers) had often already finished --
+                            # observed directly: progress frozen at "1/20 ... | COD
+                            # 4119196" for minutes while other workers were clearly
+                            # still busy. Each CID gets its own compile_timeout
+                            # measured from when it was submitted, so a single bad
+                            # structure is dropped on its own schedule without
+                            # holding up ones that already completed.
+                            pending = dict(async_results)
+                            cid_deadline = {cid: time.monotonic() + self.compile_timeout for cid in pending}
+                            while pending:
+                                if not self._is_running:
+                                    interrupted = True
+                                    break
+                                now = time.monotonic()
+                                made_progress = False
+                                for cid in list(pending.keys()):
+                                    ares = pending[cid]
+                                    if ares.ready():
+                                        try:
+                                            compiled_by_id[cid] = ares.get(timeout=0)
+                                        except Exception as exc:
+                                            print(f"DEBUG: Pattern compilation for COD {cid} raised {exc!r}.")
+                                        del pending[cid]
+                                    elif now > cid_deadline[cid]:
+                                        stuck = True
+                                        print(f"DEBUG: Pattern compilation for COD {cid} exceeded {self.compile_timeout}s, dropping it and recreating the worker pool.")
+                                        del pending[cid]
+                                    else:
+                                        continue
+                                    made_progress = True
+                                    compiled_in_chunk += 1
+                                    # Same reasoning as the per-CIF download progress
+                                    # above: without this, a chunk with a couple of
+                                    # slow structures (pymatgen symmetry analysis can
+                                    # legitimately take tens of seconds on a complex
+                                    # cell) left the UI showing no movement at all for
+                                    # the entire chunk, indistinguishable from a hang.
+                                    self.progress.emit(
+                                        processed_count + compiled_in_chunk, total,
+                                        f"Compiling — {processed_count + compiled_in_chunk}/{total} processed | +{added} added | COD {cid}"
+                                    )
+                                if pending and not made_progress:
+                                    time.sleep(0.5)
+                            if stuck:
+                                pattern_pool.terminate()
+                                pattern_pool.join()
+                                pattern_pool = Pool(processes=pool_size)
+                            if interrupted:
+                                # pattern_pool cleanup is handled by the enclosing
+                                # try/finally below.
+                                conn.commit()
+                                conn.close()
+                                self.reload_request.emit()
+                                self.error.emit("Update paused by user.")
+                                return
 
-                    # ============================================================
-                    # UPDATE CHECKPOINT after each batch
-                    # ============================================================
-                    if max_id_processed > last_processed_id:
-                        cur.execute(
-                            "INSERT OR REPLACE INTO sync_checkpoint (key, value) VALUES (?, ?)",
-                            ('last_processed_id', str(max_id_processed))
-                        )
-                        cur.execute(
-                            "INSERT OR REPLACE INTO sync_checkpoint (key, value) VALUES (?, ?)",
-                            ('last_sync_date', dt.now().strftime('%Y-%m-%d %H:%M:%S'))
-                        )
+                        for cod_id in chunk:
+                            cif_txt = cif_by_id.get(cod_id)
+                            result = compiled_by_id.get(cod_id)
+
+                            if not cif_txt:
+                                failed += 1
+                                self._record_failed(conn, cod_id, "download_failed")
+                            elif not result or not result[0] or not result[1] or not result[2] or result[3] < 3:
+                                failed += 1
+                                self._record_failed(conn, cod_id, "pattern_compile_failed")
+                            else:
+                                _, d_str, i_str, npts, formula = result
+                                mineral = self._extract_mineral_name(cif_txt)
+                                if not formula or formula == "Unknown":
+                                    mf = re.search(r'_chemical_formula_sum\s+[\'\"]?([^\n\r]+)', cif_txt)
+                                    formula = mf.group(1).strip().strip("'\"")[:120] if mf else "Unknown"
+                                if self._store_new_entry(conn, cod_id, d_str, i_str, formula, mineral):
+                                    added += 1
+                                self._clear_failed(conn, cod_id)
+
+                            # Advance the checkpoint on every attempted ID, success or
+                            # failure, so a single unreachable/broken entry can never
+                            # permanently stall the sync. Retry candidates are always
+                            # <= last_processed_id, so this never rewinds the checkpoint.
+                            if cod_id > max_id_processed:
+                                max_id_processed = cod_id
+
+                            processed_count += 1
+                            # processed_count already counts 1, 2, 3, ... total across
+                            # the whole run (it is never reset per chunk) -- adding
+                            # chunk_start here double-counted the offset, making the
+                            # displayed progress inflate to roughly 2x the real count
+                            # as the run went on (observed: "6540/5000" while only
+                            # 3073 entries had actually been added).
+                            current_idx = processed_count
+                            self.progress.emit(current_idx, total,
+                                               f"Storing — {current_idx}/{total} processed | +{added} added | COD {cod_id}")
+
                         conn.commit()
-                        print(f"DEBUG: Checkpoint updated to ID {max_id_processed}")
-            finally:
-                pattern_pool.terminate()
-                pattern_pool.join()
+                        # update_db_labels (behind reload_request) runs a COUNT(*)
+                        # over the whole `id` table (even after indexing, several
+                        # seconds on an 800k+ row database because of the legacy
+                        # dvalue/TRIM() fallback check). Emitting this once per
+                        # 20-item chunk meant up to 5,000 multi-second GUI-thread
+                        # stalls over a single 100k-entry run -- almost certainly
+                        # the dominant cause of both "takes days" and "unresponsive
+                        # for a while", far more than the actual download/compile
+                        # work. The progress bar and status text (updated per item,
+                        # not per chunk) already give live feedback during the run,
+                        # so this "Loaded DBs" label simply isn't refreshed live
+                        # anymore -- it still updates normally when the run finishes,
+                        # errors, or is aborted (see on_incremental_finished /
+                        # on_incremental_error).
 
-            # ============================================================
-            # FINAL CHECKPOINT UPDATE
-            # ============================================================
-            cur = conn.cursor()
-            cur.execute(
-                "INSERT OR REPLACE INTO sync_checkpoint (key, value) VALUES (?, ?)",
-                ('last_processed_id', str(max_id_processed))
-            )
-            cur.execute(
-                "INSERT OR REPLACE INTO sync_checkpoint (key, value) VALUES (?, ?)",
-                ('last_sync_date', dt.now().strftime('%Y-%m-%d %H:%M:%S'))
-            )
-            conn.commit()
-            conn.close()
+                        # ============================================================
+                        # UPDATE CHECKPOINT after each batch
+                        # ============================================================
+                        if max_id_processed > last_processed_id:
+                            cur.execute(
+                                "INSERT OR REPLACE INTO sync_checkpoint (key, value) VALUES (?, ?)",
+                                ('last_processed_id', str(max_id_processed))
+                            )
+                            cur.execute(
+                                "INSERT OR REPLACE INTO sync_checkpoint (key, value) VALUES (?, ?)",
+                                ('last_sync_date', dt.now().strftime('%Y-%m-%d %H:%M:%S'))
+                            )
+                            conn.commit()
+                            print(f"DEBUG: Checkpoint updated to ID {max_id_processed}")
+                finally:
+                    pattern_pool.terminate()
+                    pattern_pool.join()
+
+                # ============================================================
+                # FINAL CHECKPOINT UPDATE
+                # ============================================================
+                cur = conn.cursor()
+                cur.execute(
+                    "INSERT OR REPLACE INTO sync_checkpoint (key, value) VALUES (?, ?)",
+                    ('last_processed_id', str(max_id_processed))
+                )
+                cur.execute(
+                    "INSERT OR REPLACE INTO sync_checkpoint (key, value) VALUES (?, ?)",
+                    ('last_sync_date', dt.now().strftime('%Y-%m-%d %H:%M:%S'))
+                )
+                conn.commit()
+            finally:
+                conn.close()
 
             self.reload_request.emit()
 
@@ -2560,19 +2967,30 @@ class StartupStatsWorker(QThread):
         pass
 
     def run(self):
-        for db_path in self.db_paths:
-            try:
-                conn = sqlite3.connect(db_path)
-                cur = conn.cursor()
-                cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='id'")
-                if cur.fetchone():
-                    self.main_window.migrate_database_to_compact(db_path)
-                conn.close()
-            except Exception:
-                pass
+        # The whole body is wrapped so an exception here (e.g. a corrupt/
+        # unreadable path in a saved db_paths list) can never escape run()
+        # unhandled -- that reaches the global excepthook from this background
+        # thread, which is unsafe (see _qt_exception_hook's own comment; a
+        # different worker crashed the app this way before this was added).
+        try:
+            for db_path in self.db_paths:
+                conn = None
+                try:
+                    conn = sqlite3.connect(db_path)
+                    cur = conn.cursor()
+                    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='id'")
+                    if cur.fetchone():
+                        self.main_window.migrate_database_to_compact(db_path)
+                except Exception as e:
+                    print(f"StartupStatsWorker: skipping {db_path}: {e}")
+                finally:
+                    if conn is not None:
+                        conn.close()
 
-        total_rows, total_patterns, valid_dbs, existing_db_paths = self.main_window._compute_db_label_stats(self.db_paths)
-        self.finished_stats.emit(total_rows, total_patterns, valid_dbs, existing_db_paths)
+            total_rows, total_patterns, valid_dbs, existing_db_paths = self.main_window._compute_db_label_stats(self.db_paths)
+            self.finished_stats.emit(total_rows, total_patterns, valid_dbs, existing_db_paths)
+        except Exception as e:
+            print(f"StartupStatsWorker failed: {e}")
 
 
 class CheckpointFetchWorker(QThread):
@@ -2629,14 +3047,12 @@ class XRDOriginPro(QMainWindow):
         self.datasets = []
         self.confirmed_phases = []
         self.search_results_memory = LRUDict(maxsize=500)
-        self.capillary_data = None
 
         # Plot and interaction state
         self._keep_zoom = False
         self._drag_bg_pt = None
         self.overlay_lines = None
         self._last_kinetics_data = None
-        self._last_pdf_data = None
 
         # Settings
         self.settings = QSettings("LCCEM", "XRDOriginPro")
@@ -3053,7 +3469,7 @@ class XRDOriginPro(QMainWindow):
 
         self.spin_crop_max = QDoubleSpinBox()
         self.spin_crop_max.setRange(0.0, 180.0)
-        self.spin_crop_max.setValue(180.0)
+        self.spin_crop_max.setValue(100.0)
 
         self.btn_crop = QPushButton("Crop Data Range")
         self.btn_crop.setStyleSheet("background-color: #FF5722; color: white; font-weight: bold;")
@@ -3158,7 +3574,7 @@ class XRDOriginPro(QMainWindow):
 
         self.spin_peak_max = QDoubleSpinBox()
         self.spin_peak_max.setRange(0.0, 180.0)
-        self.spin_peak_max.setValue(180.0)
+        self.spin_peak_max.setValue(100.0)
 
         self.btn_auto_peaks = QPushButton("Find Peaks Automatically")
         self.btn_auto_peaks.clicked.connect(self.auto_find_peaks)
@@ -3293,7 +3709,7 @@ class XRDOriginPro(QMainWindow):
 
         self.spin_2th_tol = QDoubleSpinBox()
         self.spin_2th_tol.setRange(0.01, 1.0)
-        self.spin_2th_tol.setValue(0.03)
+        self.spin_2th_tol.setValue(0.10)
 
         self.input_include_els = QLineEdit()
         self.input_include_els.setPlaceholderText("e.g., Ti, O, Fe")
@@ -3416,6 +3832,8 @@ class XRDOriginPro(QMainWindow):
         self.list_confirmed = QListWidget()
         self.list_confirmed.setEditTriggers(
             QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
+        self.list_confirmed.setToolTip("Double-click a phase to edit the label shown on the plot.")
+        self.list_confirmed.itemChanged.connect(self.rename_confirmed_phase_label)
 
         self.btn_clear_confirmed = QPushButton("Clear Confirmed Phases")
         self.btn_clear_confirmed.clicked.connect(self.clear_confirmed)
@@ -3425,6 +3843,9 @@ class XRDOriginPro(QMainWindow):
         self.btn_export_topas.clicked.connect(self.export_to_topas)
 
         cv.addWidget(QLabel("<b>Confirmed Phases:</b>"))
+        hint_label = QLabel("<i>Double-click a phase to rename its label on the plot.</i>")
+        hint_label.setStyleSheet("color: #666666; font-size: 10px;")
+        cv.addWidget(hint_label)
         cv.addWidget(self.list_confirmed)
         cv.addWidget(self.btn_clear_confirmed)
         cv.addWidget(self.btn_export_topas)
@@ -3859,10 +4280,17 @@ class XRDOriginPro(QMainWindow):
         self.ax = self.figure.add_subplot(111)
         self.toolbar = NavigationToolbar(self.canvas, self)
         self.toolbar.home = self.home
+        home_action = getattr(self.toolbar, '_actions', {}).get('home')
+        if home_action is not None:
+            # NavigationToolbar2's Home button is wired at construction time directly to
+            # the original NavigationToolbar2.home bound method, so the attribute override
+            # above never actually runs when the button is clicked. Rewire the QAction's
+            # signal itself so it calls our full-replot home() instead.
+            home_action.triggered.disconnect()
+            home_action.triggered.connect(self.home)
         self.canvas.mpl_connect('button_press_event', self.on_click)
         self.canvas.mpl_connect('button_release_event', self.on_release)
         self.canvas.mpl_connect('scroll_event', self.on_scroll)
-#        self.canvas.mpl_connect('key_press_event', self.on_key_press)
         self.canvas.mpl_connect('motion_notify_event', self.on_mouse_move)
         self.canvas.mpl_connect('figure_enter_event', lambda event: self.canvas.setFocus())
         lp1.addWidget(self.toolbar)
@@ -4163,6 +4591,12 @@ class XRDOriginPro(QMainWindow):
         layout.addWidget(buttons)
 
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            # Same safety net as the Accepted path below: dropping the last
+            # Python reference to a QThread while its thread may still be
+            # running is unsafe ("QThread: Destroyed while thread is still
+            # running") and can abort the process, particularly on Cocoa.
+            if self._checkpoint_fetch_worker is not None and self._checkpoint_fetch_worker.isRunning():
+                self._checkpoint_fetch_worker.wait(800)
             self._checkpoint_fetch_worker = None
             return
 
@@ -4252,11 +4686,6 @@ class XRDOriginPro(QMainWindow):
             self.db_progress.setValue(int(current / total * 100))
         self.btn_incremental_update.setText(message[:40])
         self._show_status(message)
-
-        # Update DB labels more frequently (every 100 entries)
-        if current % 100 == 0 or current == total:
-            self.update_db_labels(silent=True)
-            QApplication.processEvents()
 
     def on_incremental_finished(self, added, failed, message):
         """Handle incremental update completion."""
@@ -4393,7 +4822,7 @@ class XRDOriginPro(QMainWindow):
         self.datasets.clear()
         self.confirmed_phases.clear()
         self.search_results_memory.clear()
-        self._last_kinetics_data, self._last_pdf_data = None, None
+        self._last_kinetics_data = None
         self.table.setRowCount(0)
         self.table_matches.setRowCount(0)
         self.table_extracted_peaks.setRowCount(0)
@@ -4428,10 +4857,10 @@ class XRDOriginPro(QMainWindow):
         expanded_files = set(files)
         for f in files:
             dir_name, base_name = os.path.dirname(f), os.path.basename(f)
-            match = re.search(r'^(.*?)_?(\d+)\.([a-zA-Z0-9]+)$', base_name)
+            match = re.search(r'^(.*?)_?(\d+)([a-zA-Z]*)\.([a-zA-Z0-9]+)$', base_name)
             if match:
-                prefix, _, ext = match.groups()
-                pattern = re.compile(rf'^{re.escape(prefix)}_?(\d+)\.{re.escape(ext)}$', re.IGNORECASE)
+                prefix, _, suffix, ext = match.groups()
+                pattern = re.compile(rf'^{re.escape(prefix)}_?(\d+){re.escape(suffix)}\.{re.escape(ext)}$', re.IGNORECASE)
                 for fname in os.listdir(dir_name):
                     if pattern.match(fname):
                         expanded_files.add(os.path.join(dir_name, fname))
@@ -4514,7 +4943,7 @@ class XRDOriginPro(QMainWindow):
 
         try:
             self.table.cellChanged.disconnect()
-        except:
+        except Exception:
             pass
         self.table.cellChanged.connect(self.on_cell_changed)
         self.update_combo_search()
@@ -4627,8 +5056,12 @@ class XRDOriginPro(QMainWindow):
                     continue
                 x_arr, y_arr = ds["x"].flatten(), ds["y"].flatten()
                 y_pure = _rachinger_vectorized(x_arr, y_arr, lam1, lam2, ratio)
+                # ds["y_orig"] is the pristine as-loaded curve that
+                # restore_original_data() undoes everything back to --
+                # overwriting it with the stripped result (as this used to
+                # do) silently broke "Restore Original Data" for any dataset
+                # that had gone through Kα2 stripping.
                 ds["y"] = y_pure
-                ds["y_orig"] = np.copy(y_pure)
             self.update_plot_keep_zoom()
         except Exception as e:
             QMessageBox.critical(self, "Stripping Error", f"Failed:\n{e}")
@@ -4919,9 +5352,9 @@ class XRDOriginPro(QMainWindow):
             # Disconnect signals to avoid any further calls
             try:
                 self.search_match_worker.progress.disconnect()
-                self.search_match_worker.finished.disconnect()
+                self.search_match_worker.finished_search.disconnect()
                 self.search_match_worker.error.disconnect()
-            except:
+            except Exception:
                 pass
 
             # Wait for the thread to finish
@@ -4944,9 +5377,9 @@ class XRDOriginPro(QMainWindow):
         if hasattr(self, 'search_match_worker') and self.search_match_worker is not None:
             try:
                 self.search_match_worker.progress.disconnect()
-                self.search_match_worker.finished.disconnect()
+                self.search_match_worker.finished_search.disconnect()
                 self.search_match_worker.error.disconnect()
-            except:
+            except Exception:
                 pass
 
             if self.search_match_worker.isRunning():
@@ -5006,7 +5439,7 @@ class XRDOriginPro(QMainWindow):
             exclude_elements=exc_els
         )
         self.search_match_worker.progress.connect(self.on_search_match_progress)
-        self.search_match_worker.finished.connect(self.on_search_match_finished)
+        self.search_match_worker.finished_search.connect(self.on_search_match_finished)
         self.search_match_worker.error.connect(self.on_search_match_error)
         self.search_match_worker.start()
 
@@ -5047,7 +5480,7 @@ class XRDOriginPro(QMainWindow):
                 try:
                     if self.overlay_lines in self.ax.collections:
                         self.ax.collections.remove(self.overlay_lines)
-                except:
+                except Exception:
                     pass
             finally:
                 self.overlay_lines = None
@@ -5075,7 +5508,11 @@ class XRDOriginPro(QMainWindow):
 
         # Add to confirmed phases
         self.confirmed_phases.append({"name": phase_name, "d": db_d, "i": db_i, "cod_id": cod_id})
-        self.list_confirmed.addItem(phase_name)
+        self._start_hkl_lookup(cod_id)
+        list_item = QListWidgetItem(phase_name)
+        list_item.setData(Qt.ItemDataRole.UserRole, phase_name)
+        list_item.setFlags(list_item.flags() | Qt.ItemFlag.ItemIsEditable)
+        self.list_confirmed.addItem(list_item)
 
         # Clear overlay
         self.clear_peak_overlay()
@@ -5102,6 +5539,55 @@ class XRDOriginPro(QMainWindow):
 
         # Check if all peaks are explained
         self._check_all_peaks_explained()
+
+    def rename_confirmed_phase_label(self, item):
+        """User double-clicked a confirmed-phase entry to edit its on-plot label.
+        Only the display text is changed; the internal 'name' used for matching
+        (search_results_memory, dedup, TOPAS export) is left untouched.
+
+        Looks the phase up by its UserRole identity key rather than by
+        `list_confirmed`'s row index: today row order always matches
+        `confirmed_phases`'s order (nothing reorders/sorts the list), but
+        matching by identity instead of position costs nothing and removes
+        that as a fragile assumption for any future change that touches one
+        collection without the other."""
+        identity_key = item.data(Qt.ItemDataRole.UserRole)
+        if identity_key is not None:
+            for phase in self.confirmed_phases:
+                if phase["name"] == identity_key:
+                    phase["display_label"] = item.text()
+                    self.update_plot()
+                    return
+        # Fallback for the (currently unreachable) case of no UserRole data.
+        row = self.list_confirmed.row(item)
+        if 0 <= row < len(self.confirmed_phases):
+            self.confirmed_phases[row]["display_label"] = item.text()
+            self.update_plot()
+
+    def _start_hkl_lookup(self, cod_id):
+        """Kick off a background HklLookupWorker for a newly confirmed phase,
+        so its reference ticks can show hkl/2θ/d on hover once ready. Silently
+        does nothing without a cod_id (e.g. a phase added from a local .str
+        file with no COD identifier) -- hover just won't have hkl for that one."""
+        if not cod_id:
+            return
+        if not hasattr(self, '_hkl_workers'):
+            self._hkl_workers = []
+        worker = HklLookupWorker(cod_id, db_paths=self.db_paths, wavelength=self.spin_lambda.value())
+        worker.finished_hkl.connect(self._on_hkl_lookup_finished)
+        worker.error.connect(self._on_hkl_lookup_error)
+        self._hkl_workers.append(worker)
+        worker.start()
+
+    def _on_hkl_lookup_finished(self, cod_id, results):
+        for phase in self.confirmed_phases:
+            if str(phase.get("cod_id")) == str(cod_id):
+                phase["hkl_data"] = results
+        self._hkl_workers = [w for w in getattr(self, '_hkl_workers', []) if w.isRunning()]
+
+    def _on_hkl_lookup_error(self, cod_id, message):
+        print(f"hkl lookup for {cod_id}: {message}")
+        self._hkl_workers = [w for w in getattr(self, '_hkl_workers', []) if w.isRunning()]
 
     def _remove_similar_phases_from_results(self, phase_name):
         """Remove similar phases from search results to avoid duplicates."""
@@ -5151,13 +5637,19 @@ class XRDOriginPro(QMainWindow):
             # Only remove if the base names are identical
             if current_base.lower() == base_name.lower():
                 rows_to_remove.append(r)
-            # Also check if they are different entries of the same mineral
+            # Also check if they are different entries of the same mineral,
+            # written with a different element order/notation. Requires the
+            # element SETS to match exactly (not just overlap by >=2, which
+            # used to remove chemically distinct candidates that merely share
+            # two elements -- e.g. confirming CaTiO3 would delete MgTiO3 from
+            # the results, since both share {Ti, O}). This still can't tell
+            # apart two compounds built from the exact same elements in a
+            # different ratio (e.g. Fe2O3 vs Fe3O4), which would need real
+            # stoichiometric parsing rather than a set of element symbols.
             elif len(current_base) > 3 and len(base_name) > 3:
-                # Check if they share common elements
                 current_elements = set(re.findall(r'[A-Z][a-z]*', current_base))
                 base_elements = set(re.findall(r'[A-Z][a-z]*', base_name))
-                common_elements = current_elements & base_elements
-                if len(common_elements) >= 2:  # At least two common elements
+                if len(base_elements) >= 2 and current_elements == base_elements:
                     rows_to_remove.append(r)
 
         # Remove rows from bottom to top to avoid index shifting
@@ -5280,12 +5772,12 @@ class XRDOriginPro(QMainWindow):
                 "All candidate phases have been processed (confirmed or skipped)."
             )
 
-    def clear_confirmed(self, silent=False):
+    def clear_confirmed(self):
         """Clear confirmed phases."""
         selected_items = self.list_confirmed.selectedItems()
         if selected_items:
             for item in selected_items:
-                phase_name = item.text()
+                phase_name = item.data(Qt.ItemDataRole.UserRole) or item.text()
                 self.confirmed_phases = [p for p in self.confirmed_phases if p["name"] != phase_name]
                 row = self.list_confirmed.row(item)
                 self.list_confirmed.takeItem(row)
@@ -5412,7 +5904,7 @@ class XRDOriginPro(QMainWindow):
         self._topas_worker.progress.connect(
             lambda value, total, msg: self.btn_export_topas.setText(msg)
         )
-        self._topas_worker.finished.connect(self._on_topas_done)
+        self._topas_worker.finished_export.connect(self._on_topas_done)
         self._topas_worker.error.connect(self._on_topas_error)
         self._topas_worker.start()
 
@@ -5711,18 +6203,34 @@ class XRDOriginPro(QMainWindow):
         ax1 = self.fig_kin.add_subplot(111)
         ax2 = ax1.twinx()
         colors = {1: '#D32F2F', 2: '#1976D2', 3: '#388E3C'}
+        active_targets = [(t_id, target) for t_id, target in targets if results[t_id]['temps']]
+        relative = len(active_targets) > 1
         lines = []
-        for t_id, target in targets:
+        for t_id, target in active_targets:
             c = colors[t_id]
             t_data = results[t_id]
-            if not t_data['temps']:
-                continue
-            l_area, = ax2.plot(t_data['temps'], t_data['areas'], 's-', color=c, label=f'Area (Peak ~{target}°)', linewidth=2)
-            l_shift, = ax1.plot(t_data['temps'], t_data['shifts'], 'o--', color=c, alpha=0.4, label=f'Pos ~{target}°', linewidth=1)
+            areas = np.array(t_data['areas'])
+            shifts = np.array(t_data['shifts'])
+            if relative:
+                area_plot = 100.0 * areas / areas[0] if areas[0] != 0 else areas
+                shift_plot = shifts - shifts[0]
+                area_label = f'Area % (Peak ~{target}°)'
+                shift_label = f'Δ2θ (Peak ~{target}°)'
+            else:
+                area_plot = areas
+                shift_plot = shifts
+                area_label = f'Area (Peak ~{target}°)'
+                shift_label = f'Pos ~{target}°'
+            l_area, = ax2.plot(t_data['temps'], area_plot, 's-', color=c, label=area_label, linewidth=2)
+            l_shift, = ax1.plot(t_data['temps'], shift_plot, 'o--', color=c, alpha=0.4, label=shift_label, linewidth=1)
             lines.extend([l_area, l_shift])
         ax1.set_xlabel('Temperature / Scan Index', fontsize=self.spin_f_label.value())
-        ax1.set_ylabel('Peak Position (2θ)', color='#555555', fontsize=self.spin_f_label.value(), fontweight='bold')
-        ax2.set_ylabel('Integrated Area (a.u.)', color='#111111', fontsize=self.spin_f_label.value(), fontweight='bold')
+        if relative:
+            ax1.set_ylabel('Δ Peak Position (2θ, from first scan)', color='#555555', fontsize=self.spin_f_label.value(), fontweight='bold')
+            ax2.set_ylabel('Integrated Area (% of first scan)', color='#111111', fontsize=self.spin_f_label.value(), fontweight='bold')
+        else:
+            ax1.set_ylabel('Peak Position (2θ)', color='#555555', fontsize=self.spin_f_label.value(), fontweight='bold')
+            ax2.set_ylabel('Integrated Area (a.u.)', color='#111111', fontsize=self.spin_f_label.value(), fontweight='bold')
         if lines:
             labels = [l.get_label() for l in lines]
             ax1.legend(lines, labels, loc='best', frameon=False, fontsize=8)
@@ -5780,9 +6288,12 @@ class XRDOriginPro(QMainWindow):
         self.table_micro.setRowCount(0)
         self.ax_wh.clear()
         phase_groups = {}
+        any_anisotropic = False
         for fit in ds["fits"]:
             p_name = fit.get("combo").currentText() if fit.get("combo") else "Unknown"
             direction = fit.get("combo_dir").currentText() if fit.get("combo_dir") else "Isotropic"
+            if "Iso" not in direction:
+                any_anisotropic = True
             group_key = p_name if "Iso" in direction else f"{p_name} {direction.split(' ')[0]}"
             if group_key not in phase_groups:
                 phase_groups[group_key] = {"x": [], "y": [], "th2": [], "beta": []}
@@ -5827,7 +6338,11 @@ class XRDOriginPro(QMainWindow):
             if len(X_wh) == 1:
                 th_rad = np.radians(data["th2"][0] / 2.0)
                 beta_rad = np.radians(data["beta"][0])
-                D = (K * lam) / (beta_rad * np.cos(th_rad))
+                denom = beta_rad * np.cos(th_rad)
+                # cos(th_rad) -> 0 as 2-theta approaches 180 degrees (the
+                # physical backscattering limit); guarding avoids a silent
+                # inf/nan and a RuntimeWarning for a peak at that extreme.
+                D = (K * lam) / denom if abs(denom) > 1e-9 else float('inf')
                 res_text += f"<font color='{col}'><b>{g_key[:15]}:</b></font> Size: {D/10.0:.1f} nm | Strain: N/A<br>"
             else:
                 coefs = np.polyfit(X_wh, Y_wh, 1)
@@ -5839,7 +6354,7 @@ class XRDOriginPro(QMainWindow):
         self.lbl_micro_res.setText(res_text)
         self.ax_wh.set_xlabel(r'$4 \sin(\theta)$')
         self.ax_wh.set_ylabel(r'$\beta \cos(\theta)$')
-        self.ax_wh.set_title("Williamson-Hall Plot (Anisotropic)")
+        self.ax_wh.set_title(f"Williamson-Hall Plot ({'Anisotropic' if any_anisotropic else 'Isotropic'})")
         self.ax_wh.legend()
         self.ax_wh.grid(True, ls=':', alpha=0.6)
         self.ax_wh.set_xlim(left=0)
@@ -5890,7 +6405,7 @@ class XRDOriginPro(QMainWindow):
                 if z_max > 0:
                     z_row = z_row / z_max
             Z.append(z_row)
-            match = re.search(r'(\d+)K|(\d+)C', ds['label'].upper())
+            match = re.search(r'(\d+)[KC]', ds['label'].upper())
             Y_indices.append(float(match.group(1)) if match else i + 1)
         if not Z:
             return
@@ -5954,52 +6469,6 @@ class XRDOriginPro(QMainWindow):
         self._keep_zoom = True
         self.update_plot()
 
-#    def keyPressEvent(self, event):
-#        """Handle key press events at the window level - ULTRA SIMPLE version."""
-#        print(f"Key pressed: {event.key()}")
-#
-#        if not hasattr(self, "ax") or self.ax is None:
-#            super().keyPressEvent(event)
-#            return
-#
-#        try:
-#            x_min, x_max = self.ax.get_xlim()
-#            y_min, y_max = self.ax.get_ylim()
-#        except:
-#            super().keyPressEvent(event)
-#            return
-#
-#        # Movement amount (10% of current range)
-#        dx = (x_max - x_min) * 0.1
-#        dy = (y_max - y_min) * 0.1
-#
-#        # Handle arrow keys - DIRECTLY modify the axis limits
-#        if event.key() == Qt.Key.Key_Left:
-#            print(f"LEFT - moving from ({x_min:.3f}, {x_max:.3f}) to ({x_min - dx:.3f}, {x_max - dx:.3f})")
-#            self.ax.set_xlim(x_min - dx, x_max - dx)
-#            self._keep_zoom = True
-#            self.canvas.draw_idle()
-#            self._show_status(f"View: {self.ax.get_xlim()[0]:.3f} - {self.ax.get_xlim()[1]:.3f}", 2000)
-#
-#        elif event.key() == Qt.Key.Key_Right:
-#            print(f"RIGHT - moving from ({x_min:.3f}, {x_max:.3f}) to ({x_min + dx:.3f}, {x_max + dx:.3f})")
-#            self.ax.set_xlim(x_min + dx, x_max + dx)
-#            self._keep_zoom = True
-#            self.canvas.draw_idle()
-#            self._show_status(f"View: {self.ax.get_xlim()[0]:.3f} - {self.ax.get_xlim()[1]:.3f}", 2000)
-#
-#        elif event.key() == Qt.Key.Key_Up:
-#            self.ax.set_ylim(y_min + dy, y_max + dy)
-#            self._keep_zoom = True
-#            self.canvas.draw_idle()
-#
-#        elif event.key() == Qt.Key.Key_Down:
-#            self.ax.set_ylim(y_min - dy, y_max - dy)
-#            self._keep_zoom = True
-#            self.canvas.draw_idle()
-#        else:
-#            super().keyPressEvent(event)
-
     def home(self):
         """Reset plot to home view with full data range."""
         self._keep_zoom = False
@@ -6007,135 +6476,14 @@ class XRDOriginPro(QMainWindow):
         self.canvas.draw_idle()
         self._show_status("Reset to home view", 1500)
 
-#    def on_key_press(self, event):
-#        """Handle keyboard events for navigation with zoom support."""
-#        # Debug: print the key being pressed
-#        print(f"Key pressed in matplotlib: {event.key}")
-#
-#        if not hasattr(self, "ax") or self.ax is None:
-#            print("No axis found")
-#            return
-#
-#        # Ctrl+Z resets to home view
-#        if event.key == 'ctrl+z':
-#            self.home()
-#            return
-#
-#        # Only handle arrow keys
-#        arrow_keys = ['left', 'right', 'up', 'down',
-#                      'shift+left', 'shift+right', 'shift+up', 'shift+down']
-#        if event.key not in arrow_keys:
-#            return
-#
-#        try:
-#            x_min, x_max = self.ax.get_xlim()
-#            y_min, y_max = self.ax.get_ylim()
-#        except Exception as e:
-#            print(f"Error getting limits: {e}")
-#            return
-#
-#        # Check if limits are valid
-#        if x_min >= x_max or y_min >= y_max:
-#            print(f"Invalid limits: x=({x_min},{x_max}), y=({y_min},{y_max})")
-#            return
-#
-#        # Calculate movement based on current zoom level (10% of range)
-#        dx = (x_max - x_min) * 0.1
-#        dy = (y_max - y_min) * 0.1
-#
-#        # Determine if we're in d-spacing or 1/Q mode (inverted axes)
-#        x_mode = self.combo_xaxis.currentText()
-#        is_inverted = "d" in x_mode or "1/Q" in x_mode
-#
-#        print(f"x_mode: {x_mode}, is_inverted: {is_inverted}")
-#        print(f"Current limits: x=({x_min:.3f},{x_max:.3f})")
-#
-#        # Handle arrow keys - ALWAYS move in the correct direction
-#        if event.key == "left":
-#            print("Left arrow pressed")
-#            if is_inverted:
-#                # In d-spacing or 1/Q mode, left goes to larger values
-#                new_xmin = x_min + dx
-#                new_xmax = x_max + dx
-#                print(f"Moving left (inverted): new limits=({new_xmin:.3f},{new_xmax:.3f})")
-#            else:
-#                new_xmin = x_min - dx
-#                new_xmax = x_max - dx
-#                print(f"Moving left: new limits=({new_xmin:.3f},{new_xmax:.3f})")
-#            self.ax.set_xlim(new_xmin, new_xmax)
-#
-#        elif event.key == "right":
-#            print("Right arrow pressed")
-#            if is_inverted:
-#                # In d-spacing or 1/Q mode, right goes to smaller values
-#                new_xmin = x_min - dx
-#                new_xmax = x_max - dx
-#                print(f"Moving right (inverted): new limits=({new_xmin:.3f},{new_xmax:.3f})")
-#            else:
-#                new_xmin = x_min + dx
-#                new_xmax = x_max + dx
-#                print(f"Moving right: new limits=({new_xmin:.3f},{new_xmax:.3f})")
-#            self.ax.set_xlim(new_xmin, new_xmax)
-#
-#        elif event.key == "up":
-#            new_ymin = y_min + dy
-#            new_ymax = y_max + dy
-#            self.ax.set_ylim(new_ymin, new_ymax)
-#
-#        elif event.key == "down":
-#            new_ymin = y_min - dy
-#            new_ymax = y_max - dy
-#            self.ax.set_ylim(new_ymin, new_ymax)
-#
-#        elif event.key == "shift+left":
-#            dx_fast = (x_max - x_min) * 0.3
-#            if is_inverted:
-#                self.ax.set_xlim(x_min + dx_fast, x_max + dx_fast)
-#            else:
-#                self.ax.set_xlim(x_min - dx_fast, x_max - dx_fast)
-#
-#        elif event.key == "shift+right":
-#            dx_fast = (x_max - x_min) * 0.3
-#            if is_inverted:
-#                self.ax.set_xlim(x_min - dx_fast, x_max - dx_fast)
-#            else:
-#                self.ax.set_xlim(x_min + dx_fast, x_max + dx_fast)
-#
-#        elif event.key == "shift+up":
-#            dy_fast = (y_max - y_min) * 0.3
-#            self.ax.set_ylim(y_min + dy_fast, y_max + dy_fast)
-#
-#        elif event.key == "shift+down":
-#            dy_fast = (y_max - y_min) * 0.3
-#            self.ax.set_ylim(y_min - dy_fast, y_max - dy_fast)
-#        else:
-#            return
-#
-#        # Keep zoom state and redraw
-#        self._keep_zoom = True
-#        self.canvas.draw_idle()
-#
-#        # Update status bar with current view info
-#        final_xlim = self.ax.get_xlim()
-#        final_ylim = self.ax.get_ylim()
-#
-#        # Format the status message based on x-mode
-#        if "2θ" in x_mode:
-#            x_label = "2θ"
-#        elif "d" in x_mode:
-#            x_label = "d"
-#        else:
-#            x_label = "1/Q"
-#
-#        self._show_status(
-#            f"View: {x_label} {final_xlim[0]:.3f} - {final_xlim[1]:.3f}, "
-#            f"Intensity {final_ylim[0]:.2f} - {final_ylim[1]:.2f}",
-#            2000
-#        )
 
     def on_scroll(self, event):
         """Handle mouse scroll for zoom with smooth scaling."""
-        if event.inaxes != self.ax or not event.xdata:
+        # `is None`, not falsy-check: event.xdata == 0.0 is a valid cursor
+        # position (e.g. near the low edge of a 2-theta/d/1/Q axis), and
+        # `not event.xdata` would wrongly treat that as "no position" and
+        # silently do nothing on scroll there.
+        if event.inaxes != self.ax or event.xdata is None:
             return
 
         # Zoom factor - smaller for finer control
@@ -6280,7 +6628,7 @@ class XRDOriginPro(QMainWindow):
                 else:
                     beta_deg = max(pfwhm - inst_fwhm, 1e-6)
                 beta_rad = np.radians(beta_deg)
-                size_nm = (K_sch * lam) / (beta_rad * np.cos(th_rad)) / 10.0 if beta_deg > 1e-5 else 0.0
+                size_nm = (K_sch * lam) / (beta_rad * np.cos(th_rad)) / 10.0 if beta_deg > 1e-5 and abs(np.cos(th_rad)) > 1e-9 else 0.0
                 if row < self.table_fits.rowCount():
                     self.table_fits.setItem(row, 4, QTableWidgetItem(f"{size_nm:.1f}"))
                 row += 1
@@ -6424,7 +6772,7 @@ class XRDOriginPro(QMainWindow):
                             else:
                                 beta_deg = max(pfwhm - inst_fwhm, 1e-6)
                             beta_rad = np.radians(beta_deg)
-                            size_nm = (K_sch * lam) / (beta_rad * np.cos(th_rad)) / 10.0 if beta_deg > 1e-5 else 0.0
+                            size_nm = (K_sch * lam) / (beta_rad * np.cos(th_rad)) / 10.0 if beta_deg > 1e-5 and abs(np.cos(th_rad)) > 1e-9 else 0.0
                             best_phase = "Unknown"
                             min_diff = 0.5
                             for ph in self.confirmed_phases:
@@ -6600,6 +6948,55 @@ class XRDOriginPro(QMainWindow):
                 self.canvas.setCursor(Qt.CursorShape.CrossCursor)
             else:
                 self.canvas.setCursor(Qt.CursorShape.ArrowCursor)
+                self._update_phase_tick_tooltip(event)
+        else:
+            QToolTip.hideText()
+
+    def _update_phase_tick_tooltip(self, event):
+        """Show hkl/2θ/d for the nearest reflection when hovering over a
+        confirmed-phase reference tick (the small vertical marks below the
+        pattern). Degrades silently (no tooltip) if that phase's
+        HklLookupWorker hasn't finished yet, or has no cod_id to look up."""
+        if event.xdata is None or event.ydata is None:
+            QToolTip.hideText()
+            return
+        for y_lo, y_hi, phase in getattr(self, '_phase_tick_regions', []):
+            if not (y_lo <= event.ydata <= y_hi):
+                continue
+            hkl_data = phase.get("hkl_data")
+            if not hkl_data:
+                QToolTip.hideText()
+                return
+            x_mode = self.combo_xaxis.currentText()
+            best, best_dist = None, None
+            for d, two_theta, hkl_str in hkl_data:
+                if "2θ" in x_mode:
+                    val = two_theta
+                elif "d" in x_mode:
+                    val = d
+                elif "1/Q" in x_mode:
+                    val = d / (2.0 * np.pi)
+                else:
+                    val = two_theta
+                dist = abs(val - event.xdata)
+                if best_dist is None or dist < best_dist:
+                    best_dist, best = dist, (d, two_theta, hkl_str)
+            if best is None:
+                QToolTip.hideText()
+                return
+            # Gate on proximity so the tooltip only appears near an actual
+            # reflection, not anywhere along the whole tick band.
+            xlim = self.ax.get_xlim()
+            axis_span = abs(xlim[1] - xlim[0]) or 1.0
+            if best_dist / axis_span > 0.01:
+                QToolTip.hideText()
+                return
+            d, two_theta, hkl_str = best
+            label = phase.get("display_label") or phase["name"]
+            text = f"{label}\nhkl: {hkl_str or '?'}\n2θ = {two_theta:.3f}°\nd = {d:.4f} Å"
+            QToolTip.showText(QCursor.pos(), text, self.canvas)
+            return
+        QToolTip.hideText()
 
     def on_release(self, event):
         """Handle mouse release events."""
@@ -6651,7 +7048,7 @@ class XRDOriginPro(QMainWindow):
         try:
             x_min, x_max = self.ax.get_xlim()
             y_min, y_max = self.ax.get_ylim()
-        except:
+        except Exception:
             return
 
         # Speed: 10% normal, 30% with Shift
@@ -6708,7 +7105,7 @@ class XRDOriginPro(QMainWindow):
             try:
                 saved_xlim = self.ax.get_xlim()
                 saved_ylim = self.ax.get_ylim()
-            except:
+            except Exception:
                 saved_xlim, saved_ylim = None, None
         else:
             saved_xlim, saved_ylim = None, None
@@ -6807,7 +7204,15 @@ class XRDOriginPro(QMainWindow):
                 if len(x_plot) > 0:
                     global_min_x = min(global_min_x, np.min(x_plot))
                     global_max_x = max(global_max_x, np.max(x_plot))
-                if max(base_y) > global_max_y:
+                # base_y is empty exactly when x_plot is (same mask/length):
+                # e.g. a Crop range narrow enough to isolate only the
+                # x<=0.001 junk point some instrument formats include, which
+                # the `mask = data["x"] > 0.001` filter above then strips down
+                # to nothing. max() on an empty array raises ValueError,
+                # which -- since self.ax.clear() already ran but
+                # canvas.draw_idle() hasn't -- previously left a stale plot
+                # frozen on screen with only a console print, no visible error.
+                if len(base_y) > 0 and max(base_y) > global_max_y:
                     global_max_y = max(base_y)
 
                 x_vis, y_vis = downsample(x_plot, base_y, max_points=4000)
@@ -6876,6 +7281,7 @@ class XRDOriginPro(QMainWindow):
                 global_min_x, global_max_x = 0, 180
 
             # Plot confirmed phases
+            self._phase_tick_regions = []
             if self.confirmed_phases:
                 tick_height = global_max_y * 0.03
                 tick_step = global_max_y * 0.05
@@ -6900,8 +7306,10 @@ class XRDOriginPro(QMainWindow):
                             plot_x.append(val)
                     if plot_x:
                         self.ax.vlines(x=plot_x, ymin=y_base, ymax=y_base + tick_height, color=color, linewidth=1.5)
-                        self.ax.text(0.98, y_base + tick_height / 2, f"{phase['name'][:25]}", color=color, va='center',
+                        label_text = phase.get("display_label") or phase["name"]
+                        self.ax.text(0.98, y_base + tick_height / 2, f"{label_text[:25]}", color=color, va='center',
                                      ha='right', fontsize=9, transform=trans_blended)
+                        self._phase_tick_regions.append((y_base, y_base + tick_height, phase))
             else:
                 lowest_tick = 0
 
@@ -7144,12 +7552,12 @@ class XRDOriginPro(QMainWindow):
         self.table_quick_results.setRowCount(0)
         self.search_results_memory.clear()
         added_count = 0
-        try:
-            for db in self.db_paths:
-                if added_count >= 100:
-                    break
-                db_prefix = os.path.basename(db).split('.')[0][:3].upper()
-                conn = sqlite3.connect(db)
+        for db in self.db_paths:
+            if added_count >= 100:
+                break
+            db_prefix = os.path.basename(db).split('.')[0][:3].upper()
+            conn = sqlite3.connect(db)
+            try:
                 try:
                     conn.execute("PRAGMA query_only = ON")
                     conn.execute("PRAGMA temp_store = MEMORY")
@@ -7179,7 +7587,6 @@ class XRDOriginPro(QMainWindow):
                     sql_parts.append(f"{name_col} LIKE ? COLLATE NOCASE")
                     search_terms.append(f"%{query}%")
                 if not sql_parts:
-                    conn.close()
                     continue
                 remaining = 100 - added_count
                 blob_expr = "peaks_blob" if has_blob else "NULL"
@@ -7213,9 +7620,14 @@ class XRDOriginPro(QMainWindow):
                     added_count += 1
                     if added_count >= 100:
                         break
+            except Exception as e:
+                # Per-database, not around the whole loop: one malformed/
+                # unexpected-schema database used to abort the search across
+                # every OTHER loaded database too, not just the failing one.
+                print(f"quick_search_db: skipping {db}: {e}")
+                continue
+            finally:
                 conn.close()
-        except Exception as e:
-            QMessageBox.warning(self, "Error", str(e))
 
     def plot_quick_phase(self):
         """Plot the selected quick search phase."""
@@ -7242,12 +7654,17 @@ class XRDOriginPro(QMainWindow):
         if name_key not in self.search_results_memory:
             return
         db_d, db_i, _ = self.search_results_memory[name_key]
-        existing_items = [self.list_confirmed.item(i).text() for i in range(self.list_confirmed.count())]
-        if name_key in existing_items:
+        existing_keys = [self.list_confirmed.item(i).data(Qt.ItemDataRole.UserRole) or self.list_confirmed.item(i).text()
+                         for i in range(self.list_confirmed.count())]
+        if name_key in existing_keys:
             return
         self.confirmed_phases = [p for p in self.confirmed_phases if p["name"] != name_key]
         self.confirmed_phases.append({"name": name_key, "d": db_d, "i": db_i, "cod_id": cod_id})
-        self.list_confirmed.addItem(name_key)
+        self._start_hkl_lookup(cod_id)
+        list_item = QListWidgetItem(name_key)
+        list_item.setData(Qt.ItemDataRole.UserRole, name_key)
+        list_item.setFlags(list_item.flags() | Qt.ItemFlag.ItemIsEditable)
+        self.list_confirmed.addItem(list_item)
         self._keep_zoom = False
         self.update_plot()
 
@@ -7301,7 +7718,7 @@ class XRDOriginPro(QMainWindow):
         QMessageBox.information(self, "Sync Status", status)
 
     def reset_sync_checkpoint(self):
-        """Reset the sync checkpoint to force a full re-sync."""
+        """Clear the informational last-processed-ID / last-sync-date record."""
         if not self.db_paths:
             QMessageBox.warning(self, "Error", "No database loaded.")
             return
@@ -7316,14 +7733,12 @@ class XRDOriginPro(QMainWindow):
         reply = QMessageBox.question(
             self,
             "Reset Checkpoint",
-            "NOT a routine step -- do not click this before every Incremental Update.\n\n"
             f"{current_state}\n\n"
-            "Resetting throws that away and forces the NEXT Incremental Update to re-scan the "
-            "entire COD ID range from 0, which can take many hours even though already-downloaded "
-            "entries are still skipped. Normal usage is to just click 'Incremental Update from COD' "
-            "directly -- it resumes automatically.\n\n"
-            "Only reset if you specifically suspect the checkpoint is wrong or want to re-verify "
-            "full coverage.\n\nAre you sure you want to reset it?",
+            "Every Incremental Update already compares the complete current COD entry list "
+            "against everything already in this database, so this value no longer controls what "
+            "gets scanned -- it's purely an informational record of the last successful run. "
+            "Resetting it just clears that record; it will not trigger a longer scan or re-check "
+            "already-downloaded entries.\n\nAre you sure you want to clear it?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No
         )
@@ -7579,6 +7994,18 @@ class XRDOriginPro(QMainWindow):
                 worker.stop()
                 worker.wait(2000)  # Wait up to 2 seconds for each worker
 
+        # HklLookupWorker instances aren't tracked as single named attributes
+        # like the workers above -- one is spawned per confirmed phase (see
+        # _start_hkl_lookup) and kept in this list. Closing the window shortly
+        # after confirming a phase is a normal workflow, so this list is
+        # frequently non-empty; leaving one running while its QThread object
+        # is destroyed is the exact "QThread destroyed while thread is still
+        # running" failure mode already confirmed to crash this app once.
+        for worker in getattr(self, '_hkl_workers', []):
+            if worker is not None and worker.isRunning():
+                worker.stop()
+                worker.wait(2000)
+
         # Accept the close event
         event.accept()
 
@@ -7628,6 +8055,17 @@ if __name__ == "__main__":
         app = QApplication(sys.argv)
         app.setStyle("Fusion")
 
+        # Computed here (before installing the excepthook below, which
+        # references it) rather than after: an exception in the narrow window
+        # between installing the hook and the later assignment would hit a
+        # NameError while trying to write the crash log, silently swallowed
+        # by that hook's own except-block -- the crash would reach stderr but
+        # never xrd_pro_crash.log.
+        if getattr(sys, 'frozen', False):
+            base_dir = os.path.dirname(sys.executable)
+        else:
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+
         # PyQt6's default behavior for an unhandled Python exception raised
         # inside a Qt slot (e.g. a button click handler) is to call qFatal(),
         # which aborts the ENTIRE process (SIGABRT) with no Python traceback
@@ -7647,12 +8085,24 @@ if __name__ == "__main__":
                 except Exception:
                     pass
                 try:
-                    QMessageBox.critical(
-                        None, "Unexpected Error",
-                        f"{exc_type.__name__}: {exc_value}\n\n"
-                        "The application will keep running, but this action may not have "
-                        "completed. See xrd_pro_crash.log next to the app for details."
-                    )
+                    # QMessageBox (like any widget) must only ever be created on
+                    # the main/GUI thread. An exception escaping a background
+                    # QThread's run() -- e.g. a worker's own except-block
+                    # failing on the emit() call itself -- reaches this same
+                    # excepthook, and calling QMessageBox.critical() from that
+                    # thread doesn't raise a catchable Python exception: it
+                    # aborts the process outright (confirmed by an actual
+                    # crash: HklLookupWorker, EXC_CRASH/SIGABRT inside
+                    # -[NSAlert init]). Skip the dialog in that case; the
+                    # traceback is already on stderr and in the crash log above.
+                    is_main_thread = QThread.currentThread() is QApplication.instance().thread()
+                    if is_main_thread:
+                        QMessageBox.critical(
+                            None, "Unexpected Error",
+                            f"{exc_type.__name__}: {exc_value}\n\n"
+                            "The application will keep running, but this action may not have "
+                            "completed. See xrd_pro_crash.log next to the app for details."
+                        )
                 except Exception:
                     pass
             except Exception:
@@ -7664,10 +8114,7 @@ if __name__ == "__main__":
         # PyInstaller spec (datas), so unlike starter_db.sqlite this should NOT
         # walk up to the folder containing the .app -- it lives inside
         # Contents/MacOS/ on macOS, or next to XRD_Pro.exe on Windows.
-        if getattr(sys, 'frozen', False):
-            base_dir = os.path.dirname(sys.executable)
-        else:
-            base_dir = os.path.dirname(os.path.abspath(__file__))
+        # (base_dir was already computed above, before the excepthook install.)
 
         # Try multiple icon formats for better compatibility
         icon_paths = [
