@@ -44,7 +44,9 @@ Signal treatment, background subtraction, and peak detection — everything you 
 
 ### 2. Background Subtraction
 
-- **SNIP Window** + **Apply SNIP Background** — automatically estimates a background curve using the SNIP algorithm, switches the fit method to Cubic Spline, and turns on "Apply Subtraction to Plot".
+- **SNIP Window** + **Apply SNIP Background** — automatically estimates a background curve using the SNIP (Statistics-sensitive Non-linear Iterative Peak-clipping) algorithm of Ryan *et al.* (1988, *Nucl. Instrum. Methods Phys. Res. B* **34**, 396–402), switches the fit method to Cubic Spline, and turns on "Apply Subtraction to Plot".
+
+  SNIP works by repeatedly replacing each point with the lower of itself and the average of two points an equal distance to either side, over windows that widen with each iteration. Narrow features — Bragg peaks — cannot survive that comparison and are progressively clipped away, while broad features — the background and any amorphous halo — are left standing, so what remains after the last iteration is an estimate of the background alone. **SNIP Window** sets how many iterations run, which is what decides the narrowest feature treated as background: too few iterations leave peak tails in the background (under-subtraction), too many begin clipping genuinely broad features such as an amorphous halo, subtracting away signal you may want to keep. Values around 20–40 suit typical laboratory scans; increase it for patterns with unusually broad peaks. The estimate is smoothed and then used exactly like a manually fitted background, so you can always inspect the resulting curve on the plot before relying on it.
 - **Fit Method** — Cubic Spline, Polynomial, or Linear Spline, used to turn your background anchor points into a continuous curve.
 - **Poly Degree** — degree of the polynomial fit (only used when Fit Method is Polynomial).
 - **Auto BG Anchors** — places one background point per ~20 windows across the spectrum, at each window's local minimum.
