@@ -7866,8 +7866,26 @@ class XRDOriginPro(QMainWindow):
         that disappears gives the same curve for the phase consuming it. The
         direction is taken from the data rather than asked of the user.
         """
+        x, area = np.asarray(x, float), np.asarray(area, float)
+        # Use only the leading monotonic run of the series. A non-ambient run
+        # routinely ends by returning to its starting temperature to check
+        # reversibility -- STOE's controller writes exactly that programme --
+        # and those points belong to a separate branch, not to the ramp. Left
+        # in, they put two different areas at one temperature, so the
+        # transformed fraction stops being monotonic and every characteristic
+        # temperature read off it collapses onto the repeated value (measured:
+        # a real 13-point run reported onset, half and end all as 300 K for a
+        # transformation that plainly happens between 340 and 370 K).
+        if x.size >= 2:
+            step = np.sign(x[1] - x[0])
+            keep = x.size
+            for i in range(1, x.size):
+                if step != 0 and np.sign(x[i] - x[i - 1]) != step:
+                    keep = i
+                    break
+            x, area = x[:keep], area[:keep]
         order = np.argsort(x)
-        x, area = np.asarray(x, float)[order], np.asarray(area, float)[order]
+        x, area = x[order], area[order]
         if x.size < 3:
             return None
         a_start, a_end = float(area[0]), float(area[-1])
@@ -7905,9 +7923,14 @@ class XRDOriginPro(QMainWindow):
 
             lines = [f"Target {t_id}  ({direction} phase)"]
             # Characteristic points, read off the alpha curve by interpolation.
+            # np.interp needs its x-array increasing; alpha comes from real
+            # measurements and can dip. Interpolate on the running maximum so
+            # a noisy step cannot invert the read-off, and only between the
+            # two points that actually bracket the level.
+            alpha_mono = np.maximum.accumulate(alpha)
             for frac, name in ((0.05, "onset (α=0.05)"), (0.50, "half (α=0.50)"), (0.95, "end (α=0.95)")):
-                if alpha.max() >= frac >= alpha.min():
-                    lines.append(f"    {name:<16} {np.interp(frac, alpha, x):.1f} {axis_name}")
+                if alpha_mono.max() >= frac >= alpha_mono.min():
+                    lines.append(f"    {name:<16} {np.interp(frac, alpha_mono, x):.1f} {axis_name}")
                 else:
                     lines.append(f"    {name:<16} not reached within the measured series")
 
