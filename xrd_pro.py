@@ -1479,10 +1479,36 @@ class SearchMatchWorker(QThread):
         cand_match_strength = np.zeros_like(norm_i, dtype=float)
         exp_hit_strength = np.zeros_like(self.exp_int_norm, dtype=float)
         matched_idx = np.where(matched)[0]
+
+        # Put the two patterns on a common intensity scale before comparing
+        # them. Each is normalised to its own maximum, which is only
+        # equivalent for a pure single-phase sample: in a mixture a minor
+        # phase contributes a small share of the total scattering, so its
+        # lines -- scaled to ITS strongest -- sit on experimental peaks that
+        # are a fraction of the pattern's strongest, and every match is
+        # scored as an intensity disagreement no matter how well the phase
+        # actually fits. Measured on a real three-phase mixture: corundum
+        # matched 18 of its 29 lines and still scored a candidate coverage
+        # of 0.155, against 0.605 for a spurious phase matching 8 of 10,
+        # which pushed the true phase to 45th place. Established
+        # search-match packages optimise this scale factor for the same
+        # reason. The median of the matched ratios is used rather than a
+        # least-squares scale so that a line overlapped by another phase --
+        # ordinary in a mixture -- cannot drag the scale with it.
+        scale = 1.0
+        if matched_idx.size:
+            ratios = [self.exp_int_norm[int(best_idx[i])] / norm_i[i]
+                      for i in matched_idx if norm_i[i] > 1e-9]
+            if ratios:
+                scale = float(np.median(ratios))
+                if not np.isfinite(scale) or scale <= 0:
+                    scale = 1.0
+
         for idx in matched_idx:
             exp_idx = int(best_idx[idx])
             dist_weight = np.exp(-0.5 * (best_dist[idx] / self.match_sigma) ** 2)
-            int_ratio = min(norm_i[idx], self.exp_int_norm[exp_idx]) / max(norm_i[idx], self.exp_int_norm[exp_idx], 1e-9)
+            scaled_cand = norm_i[idx] * scale
+            int_ratio = min(scaled_cand, self.exp_int_norm[exp_idx]) / max(scaled_cand, self.exp_int_norm[exp_idx], 1e-9)
             strength = float(dist_weight * int_ratio)
             cand_match_strength[idx] = strength
             if strength > exp_hit_strength[exp_idx]:
@@ -1503,14 +1529,21 @@ class SearchMatchWorker(QThread):
         strong_missing = float(np.sum(cand_weights[(~matched) & (norm_i >= 150.0)]))
         strong_exp_mask = self.exp_int_norm >= self.strong_exp_threshold
         unexplained_exp = float(np.sum(self.exp_weights[strong_exp_mask] * (1.0 - exp_hit_strength[strong_exp_mask])))
-        # How much independent evidence supports this candidate. Coverage
-        # terms are fractions and so are blind to sample size: five matched
-        # lines out of five looks identical to forty out of forty. The
-        # number of matched reflections is a primary term of the figures of
-        # merit used by established search-match packages for exactly that
-        # reason. Saturating, so a rich pattern is not rewarded without
-        # bound.
-        evidence = 1.0 - math.exp(-matched_count / 8.0)
+        # How much independent evidence supports this candidate, counted as
+        # matches IN EXCESS of what chance alone predicts for a candidate
+        # with this many lines. Rewarding the raw matched count instead
+        # systematically favours structurally complex phases: a double
+        # perovskite carrying 200 calculated lines matches many experimental
+        # peaks by coincidence, and its ~150 weak unmatched lines cost it
+        # almost nothing, since only lines above 15% relative intensity are
+        # penalised. Measured on a real three-phase mixture, the raw count
+        # put Sr2MnSbO6, SrLaTa2(NO)3, CaZrO3 and several double perovskites
+        # above all three phases actually present, with corundum pushed to
+        # 45th. Subtracting the chance expectation removes that advantage:
+        # a line-rich candidate must beat a correspondingly higher bar.
+        expected_by_chance = th2.size * self.p_chance
+        excess_matched = max(0.0, matched_count - expected_by_chance)
+        evidence = 1.0 - math.exp(-excess_matched / 8.0)
         top_cand_idx = int(np.argmax(norm_i))
         top_exp_idx = int(np.argmax(self.exp_int_norm))
         top_bonus = 0.0
