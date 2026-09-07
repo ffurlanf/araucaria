@@ -1831,6 +1831,49 @@ class SearchMatchWorker(QThread):
             results.append((unique_name, final_score, cod_id, db_d, db_i))
         return results
 
+    @staticmethod
+    def _phase_key(display_name):
+        """Group key for entries that are the same phase, so that repeated
+        depositions of one compound collapse onto a single key."""
+        name = re.sub(r'\s*\[ID\s+\d+\]', '', str(display_name))
+        formula = name.split(" - ")[-1].strip()
+        return formula.lower()
+
+    def _interleave_by_phase(self, results):
+        """Order the list so the best entry of each distinct phase comes
+        first, then each phase's second-best, and so on.
+
+        COD holds a compound many times over -- independent redeterminations
+        of the same structure -- and on a good match all of them score well
+        together, so a mixture's second and third phases are pushed far down
+        the list behind ten near-identical records of the first. Measured on a
+        real 1:1:1 Al2O3/TiO2/NaCl mixture: halite sat at 15th with every
+        place above it but four taken by further corundum and rutile entries.
+        Established search-match packages collapse those repeats for the same
+        reason, to keep minor phases visible.
+
+        Nothing is hidden or merged: every entry stays in the list with its
+        own score, the duplicates simply move below the first appearance of
+        each other phase.
+        """
+        if not results:
+            return results
+        seen = set()
+        best_of_each, remainder = [], []
+        for item in results:            # already sorted best-first
+            key = self._phase_key(item[0])
+            if key in seen:
+                remainder.append(item)
+            else:
+                seen.add(key)
+                best_of_each.append(item)
+        # Two sections, each in descending score: the distinct phases ranked
+        # against one another, then the further records of phases already
+        # listed. Emitting strictly round-robin instead would interleave a
+        # strong phase's second record among much weaker first records, so the
+        # score column would rise and fall down the list and read as an error.
+        return best_of_each + remainder
+
     def run(self):
         try:
             exp_peaks = list(zip(self.exp_2th, self.exp_int))
@@ -1894,6 +1937,7 @@ class SearchMatchWorker(QThread):
             pure_results = [r for r in all_results if not _is_doped_formula(r[0])]
             all_results = pure_results if pure_results else all_results
             all_results.sort(key=lambda x: x[1], reverse=True)
+            all_results = self._interleave_by_phase(all_results)
             final_results = all_results[:self.results_limit]
             summary = f"Scanned {db_count} DB(s). Found {len(final_results)} matching phases."
             self.finished_search.emit(final_results, summary)
