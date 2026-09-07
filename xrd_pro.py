@@ -5658,7 +5658,13 @@ class XRDOriginPro(QMainWindow):
         """Load XRD data files via file dialog."""
         last_dir = self.settings.value("last_dir", "")
         files, _ = QFileDialog.getOpenFileNames(self, "Open XRD Data", last_dir,
-                                                "XRD Data (*.xyd *.xy *.xye *.txt *.csv *.dat *.raw);;All Files (*)",
+                                                # The numbered pattern matches a STOE non-ambient
+                                                # series (name.001, name.002, ...), whose scans
+                                                # would otherwise be invisible here and force the
+                                                # user over to "All Files" to load a temperature run.
+                                                "XRD Data (*.xyd *.xy *.xye *.txt *.csv *.dat *.raw *.[0-9][0-9][0-9]);;"
+                                                "STOE series scans (*.[0-9][0-9][0-9]);;"
+                                                "All Files (*)",
                                                 options=QFileDialog.Option.DontUseNativeDialog)
         if files:
             self.settings.setValue("last_dir", os.path.dirname(files[0]))
