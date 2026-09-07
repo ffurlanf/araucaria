@@ -1241,7 +1241,8 @@ class SearchMatchWorker(QThread):
         self.results_limit = max(10, int(results_limit))
         self._is_running = True
         self._serial = 0
-        self.include_re = [re.compile(rf"{re.escape(el)}(?![a-z])") for el in (include_elements or []) if str(el).strip()]
+        self.include_elements = [str(el).strip() for el in (include_elements or []) if str(el).strip()]
+        self.include_re = [re.compile(rf"{re.escape(el)}(?![a-z])") for el in self.include_elements]
         self.exclude_re = [re.compile(rf"{re.escape(el)}(?![a-z])") for el in (exclude_elements or []) if str(el).strip()]
         if self.exp_2th.size != self.exp_int.size or self.exp_2th.size == 0:
             raise ValueError("Experimental peak arrays are empty or inconsistent.")
@@ -1566,7 +1567,25 @@ class SearchMatchWorker(QThread):
         return max(0.0, min(score, 1.0)) * 100.0
 
 
-    def _indexed_candidate_ids(self, conn, limit=6000):
+    def _include_sql_clause(self, formula_expr):
+        """SQL fragment restricting the line index to the included elements.
+
+        Deliberately coarse: LIKE is case-insensitive for ASCII, so '%Cs%'
+        also matches the "CS" in a formula like HgCSNCl. That is the safe
+        direction -- the clause must never drop an entry the exact filter
+        would have kept, and _formula_allowed still applies the precise
+        regex to whatever survives.
+
+        Excluded elements are NOT expressed here for the mirror-image
+        reason: a coarse NOT LIKE would drop entries the exact filter would
+        have accepted, so exclusion stays in _formula_allowed alone.
+        """
+        if not self.include_elements or not formula_expr or formula_expr == "''":
+            return "", []
+        clause = " AND ".join(f"{formula_expr} LIKE ?" for _ in self.include_elements)
+        return clause, [f"%{el}%" for el in self.include_elements]
+
+    def _indexed_candidate_ids(self, conn, limit=6000, formula_expr=None):
         """Entry ids worth scoring, from the inverted line index.
 
         Without the index every search re-derives 2theta for every line of
@@ -1625,14 +1644,28 @@ class SearchMatchWorker(QThread):
         # summing them per entry inside SQLite avoids materialising every one
         # of them as a Python tuple (measured ~4x faster than accumulating
         # into a dict here).
+        # An element filter restricts the index query itself rather than the
+        # shortlist it produces. Post-filtering was measurably wrong: the
+        # ranking that fills the 6000 slots knows nothing about the
+        # requested elements, so naming them could only ever shrink the
+        # result list -- a CsSnCl3 pattern searched with "Cs, Sn, Cl" came
+        # back with no hits at all, because the two genuine CsSnCl3 entries
+        # never reached the shortlist and the filter then discarded
+        # everything that had. Applying the restriction here spends all 6000
+        # slots on entries that can actually be accepted.
+        inc_sql, inc_params = self._include_sql_clause(formula_expr)
         values_sql = ",".join(["(?,?)"] * len(windows))
         params = [v for w in windows for v in w]
+        join_sql = ("JOIN id ON id.id = li.entry_id " if inc_sql else "")
+        where_sql = (f"WHERE {inc_sql} " if inc_sql else "")
+        params.extend(inc_params)
         params.append(int(limit))
         try:
             cur.execute(
                 f"WITH ew(lo, hi) AS (VALUES {values_sql}) "
                 "SELECT li.entry_id, SUM(li.rel_i) AS s "
                 "FROM ew JOIN line_index li ON li.d_key BETWEEN ew.lo AND ew.hi "
+                f"{join_sql}{where_sql}"
                 "GROUP BY li.entry_id ORDER BY s DESC LIMIT ?",
                 params,
             )
@@ -1649,7 +1682,7 @@ class SearchMatchWorker(QThread):
         formula_expr = schema['formula'] or "''"
         name_expr = schema['name'] or "''"
 
-        candidate_ids = self._indexed_candidate_ids(conn)
+        candidate_ids = self._indexed_candidate_ids(conn, formula_expr=formula_expr)
         if candidate_ids is not None:
             if not candidate_ids:
                 return []
@@ -5762,48 +5795,54 @@ class XRDOriginPro(QMainWindow):
 
         sorted_files = files_to_load
 
-        # Always confirm radiation for this batch, not just for the very
-        # first load into an empty workspace: different loaded files can
-        # genuinely have been measured with different radiation (e.g. a Cu
-        # dataset and a Mo dataset worked on side by side), and each newly
-        # loaded batch remembers its own choice on ds["lambda"]/ds["rad_index"]
-        # below rather than sharing one workspace-wide value. Seeded with the
-        # current Tab 1 values, so the common case of "same radiation as
-        # before" is just hitting OK.
-        dialog = RadiationDialog()
-        dialog.combo_rad.setCurrentIndex(self.combo_rad.currentIndex())
-        dialog.spin_lambda.setValue(self.spin_lambda.value())
-        # An instrument file that records its own wavelength preselects the
-        # matching entry, so the usual case is confirming rather than choosing.
-        # Only the Kalpha1 value is used: a STOE header also carries a Kalpha2
-        # field, but it holds WinXPOW's template value and says nothing about
-        # whether the beam was actually monochromated -- which it commonly is,
-        # leaving Kalpha1 alone in the data. Guessing a weighted average from
-        # it would silently shift every d-spacing.
-        hinted = getattr(self, "_last_file_meta", None) or {}
-        lam_hint = hinted.get("lambda1")
-        if lam_hint:
-            for i in range(dialog.combo_rad.count()):
-                text = dialog.combo_rad.itemText(i)
-                if "Kα1" not in text or "(" not in text:
-                    continue
-                try:
-                    lam_item = float(text.split("(")[1].split(" ")[0])
-                except (IndexError, ValueError):
-                    continue
-                if abs(lam_item - lam_hint) < 0.002:
-                    dialog.combo_rad.setCurrentIndex(i)
-                    break
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            batch_rad_index, batch_lam = dialog.get_values()
-            self.combo_rad.blockSignals(True)
-            self.spin_lambda.blockSignals(True)
-            self.combo_rad.setCurrentIndex(batch_rad_index)
-            self.spin_lambda.setValue(batch_lam)
-            self.combo_rad.blockSignals(False)
-            self.spin_lambda.blockSignals(False)
+        # An instrument file that states its own wavelength does not need the
+        # user to retype it: the header is read up front (before anything is
+        # loaded) and, when every file in the batch agrees on a Kalpha1 that
+        # matches one of the listed sources, that source is applied silently
+        # and the radiation dialog is skipped altogether. Getting this wrong
+        # is expensive -- every d-spacing, search-match hit and lattice
+        # parameter derives from lambda -- and a STOE capillary run on Ag
+        # Kalpha1 defaulting to Cu is not a subtle error.
+        #
+        # Only Kalpha1 is used. A STOE header also carries a Kalpha2 field,
+        # but it holds WinXPOW's template value and says nothing about
+        # whether the beam was actually monochromated -- which it commonly
+        # is, leaving Kalpha1 alone in the data. Guessing a weighted average
+        # from it would silently shift every d-spacing.
+        lam_hint = self.peek_file_wavelength(sorted_files)
+        auto_index = self._radiation_index_for_lambda(lam_hint) if lam_hint else None
+
+        if auto_index is not None:
+            batch_rad_index, batch_lam = auto_index, lam_hint
+            self.statusBar().showMessage(
+                f"Radiation read from the file header: "
+                f"{self.combo_rad.itemText(auto_index)}", 8000)
         else:
-            return
+            # Otherwise ask, as before. This is confirmed for every batch and
+            # not just the first load into an empty workspace: different
+            # loaded files can genuinely have been measured with different
+            # radiation (e.g. a Cu dataset and a Mo dataset worked on side by
+            # side), and each newly loaded batch remembers its own choice on
+            # ds["lambda"]/ds["rad_index"] below rather than sharing one
+            # workspace-wide value. Seeded with the current Tab 1 values, so
+            # the common case of "same radiation as before" is just hitting OK.
+            dialog = RadiationDialog()
+            dialog.combo_rad.setCurrentIndex(self.combo_rad.currentIndex())
+            dialog.spin_lambda.setValue(self.spin_lambda.value())
+            # A header wavelength that matches no listed source still seeds
+            # the custom-lambda box, so it only has to be confirmed.
+            if lam_hint:
+                dialog.spin_lambda.setValue(lam_hint)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            batch_rad_index, batch_lam = dialog.get_values()
+
+        self.combo_rad.blockSignals(True)
+        self.spin_lambda.blockSignals(True)
+        self.combo_rad.setCurrentIndex(batch_rad_index)
+        self.spin_lambda.setValue(batch_lam)
+        self.combo_rad.blockSignals(False)
+        self.spin_lambda.blockSignals(False)
 
         # Check for STOE data
         has_stoe = any(f.lower().endswith('.raw') or f.lower().endswith('.xyd') for f in sorted_files)
@@ -5953,6 +5992,62 @@ class XRDOriginPro(QMainWindow):
             self.combo_micro_ds.addItem(label)
         self.combo_search_ds.blockSignals(False)
         self.combo_micro_ds.blockSignals(False)
+
+    def _radiation_index_for_lambda(self, lam):
+        """Index of the Radiation combo entry whose Kalpha1 is `lam`, or None.
+
+        Only the pure Kalpha1 entries are candidates: a header wavelength is
+        the characteristic line of the tube, not a Kalpha1/Kalpha2 weighted
+        average, so silently selecting an average entry would bias every
+        derived d-spacing. The tolerance is loose enough to absorb the
+        rounding in both the file (float32) and the combo label (5 decimals),
+        and far tighter than the gap between any two tube materials.
+        """
+        if not lam:
+            return None
+        for i in range(self.combo_rad.count()):
+            text = self.combo_rad.itemText(i)
+            if "Kα1" not in text or "(" not in text:
+                continue
+            try:
+                lam_item = float(text.split("(")[1].split(" ")[0])
+            except (IndexError, ValueError):
+                continue
+            if abs(lam_item - lam) < 0.002:
+                return i
+        return None
+
+    @classmethod
+    def peek_file_wavelength(cls, files):
+        """Kalpha1 recorded in the headers of `files`, or None.
+
+        Reads only the header, so it is cheap enough to run before the files
+        themselves are loaded -- which is the point: the radiation has to be
+        settled before parsing, not after. Returns a value only when every
+        file that states a wavelength states the same one (within float32
+        rounding); a batch mixing radiations has no single answer and must
+        fall back to asking.
+        """
+        found = []
+        for path in files or []:
+            try:
+                with open(path, 'rb') as fh:
+                    head = fh.read(cls.STOE_OFF_LAMBDA2 + 4)
+            except OSError:
+                continue
+            if not head.startswith(cls.STOE_MAGIC) or len(head) < cls.STOE_OFF_LAMBDA2 + 4:
+                continue
+            try:
+                val = struct.unpack_from('<f', head, cls.STOE_OFF_LAMBDA1)[0]
+            except struct.error:
+                continue
+            if math.isfinite(val) and 0.3 < val < 3.0:
+                found.append(float(val))
+        if not found:
+            return None
+        if max(found) - min(found) > 1e-4:
+            return None
+        return found[0]
 
     def _ds_lambda(self, ds):
         """The wavelength to use for this specific dataset's own physics
