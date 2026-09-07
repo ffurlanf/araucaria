@@ -1230,7 +1230,7 @@ class SearchMatchWorker(QThread):
     error = pyqtSignal(str)
 
     def __init__(self, exp_2th, exp_int, db_paths, tol_2th, lam, include_elements=None, exclude_elements=None,
-                 shortlist_limit=200, results_limit=100):
+                 shortlist_limit=200, results_limit=100, max_d_scale=0.0):
         super().__init__()
         self.exp_2th = np.asarray(exp_2th, dtype=float)
         self.exp_int = np.asarray(exp_int, dtype=float)
@@ -1286,6 +1286,14 @@ class SearchMatchWorker(QThread):
         self.dist_table_list = self.dist_table.tolist()
         self.strong_exp_threshold = max(180.0, float(np.max(self.exp_int_norm)) * 0.22)
         self.match_sigma = max(self.tol_2th / 2.0, 0.03)
+        # Largest fractional cell scaling _d_scale_candidates may propose,
+        # as a fraction (0.015 = 1.5%). Zero disables the refinement entirely
+        # and restores the previous fixed-cell behaviour exactly.
+        self.max_d_scale = max(0.0, min(float(max_d_scale), 0.10))
+        # sin(theta) of every experimental peak, ascending -- the scale
+        # sweep works in this coordinate and would otherwise recompute it
+        # for every one of the shortlisted candidates.
+        self.exp_sin_theta = np.sin(np.radians(self.exp_2th / 2.0))
         # Probability that an arbitrary candidate line lands inside one of the
         # experimental match windows by chance: the windows (+/-tol around
         # every experimental peak, merged where they overlap) cover this
@@ -1468,7 +1476,147 @@ class SearchMatchWorker(QThread):
             return None
         return (matched_count * 1000.0) + intensity_term
 
-    def _final_score(self, th2, norm_i):
+    def _d_scale_candidates(self, th2, norm_i, max_out=4):
+        """Plausible uniform cell scalings s (d_sample = s * d_reference)
+        for this candidate, best first.
+
+        A reference entry is a structure determined at one particular
+        temperature and composition. The same phase measured warmer, colder,
+        or with a little substitution has a cell scaled by a few tenths of a
+        percent to a couple of percent, which shifts EVERY line by an amount
+        growing as tan(theta) -- so a fixed 2theta window cannot absorb it.
+        Measured on a real case: the cubic CsSnCl3 perovskite formed above
+        350 K refines to a = 5.594 A while the closest COD entry sits at
+        5.5592 A; every line is off by 0.10-0.22 degrees, the phase scores
+        below the acceptance threshold, and the correct answer is simply
+        absent from the result list. Refining one scale against many lines
+        is what established search-match packages do, and cannot manufacture
+        a match out of nothing.
+
+        Sample displacement and zero error are deliberately NOT modelled:
+        they shift lines as cos(theta) rather than tan(theta), belong to the
+        instrument rather than to the phase, and would be identical for every
+        candidate -- fitting them per candidate would let a wrong entry buy
+        agreement it has not earned.
+
+        Each (candidate line, experimental peak) pairing is consistent with a
+        whole INTERVAL of scale factors: the ones that land that line inside
+        that peak's tolerance window. Scales worth trying are those lying
+        inside many such intervals at once, so this is a maximum-overlap
+        sweep -- exact, and cheap at this size. Several are returned rather
+        than one because maximum overlap is only a proxy; _final_score picks
+        between them on the actual score.
+        """
+        smax = self.max_d_scale
+        if smax <= 0.0 or th2.size < 3:
+            return []
+        # Work in sin(theta): d = lam / (2 sin(theta)) makes a scale on d
+        # exactly a reciprocal scale on sin(theta), with no small-angle
+        # approximation anywhere.
+        sin_c = np.sin(np.radians(th2 / 2.0))
+        sin_e = self.exp_sin_theta
+        # Only the strong lines vote. A weak reference line near a weak
+        # experimental peak is the least reliable evidence of the cell
+        # metric, and there are many of them, so letting every line vote
+        # lets noise outvote signal.
+        order = np.argsort(norm_i)[::-1][:16]
+        half_tol = np.radians(self.tol_2th / 2.0)
+        pairs = []
+        for k in order:
+            sc = float(sin_c[k])
+            if sc <= 1e-9:
+                continue
+            w = float(norm_i[k])
+            lo_all = sc / (1.0 + smax)
+            hi_all = sc / (1.0 - smax) if smax < 1.0 else float('inf')
+            j0 = int(np.searchsorted(sin_e, lo_all, side='left'))
+            j1 = int(np.searchsorted(sin_e, hi_all, side='right'))
+            for j in range(j0, j1):
+                se = float(sin_e[j])
+                if se <= 1e-9:
+                    continue
+                th_e = math.asin(min(1.0, se))
+                s_hi = sc / max(math.sin(max(th_e - half_tol, 1e-9)), 1e-9)
+                s_lo = sc / max(math.sin(min(th_e + half_tol, math.pi / 2)), 1e-9)
+                s_lo = max(s_lo, 1.0 - smax)
+                s_hi = min(s_hi, 1.0 + smax)
+                if s_lo < s_hi:
+                    pairs.append((s_lo, s_hi, w, sc / se))
+        if not pairs:
+            return []
+        events = []
+        for lo, hi, wt, _ in pairs:
+            events.append((lo, wt))
+            events.append((hi, -wt))
+        events.sort()
+        segments = []
+        run = 0.0
+        for idx in range(len(events) - 1):
+            run += events[idx][1]
+            a, b = events[idx][0], events[idx + 1][0]
+            if b > a and run > 0.0:
+                segments.append((run, a, b))
+        if not segments:
+            return []
+        segments.sort(key=lambda t: -t[0])
+        out = []
+        for _, a, b in segments:
+            mid = 0.5 * (a + b)
+            # Within the winning region, the pairs that actually cover it
+            # give a better value than the region's midpoint: their median
+            # ratio, robust to the one or two overlapped lines any real
+            # mixture contributes.
+            covering = [c for lo, hi, _, c in pairs if lo <= mid <= hi]
+            s_val = float(np.median(covering)) if covering else mid
+            s_val = min(max(s_val, 1.0 - smax), 1.0 + smax)
+            if abs(s_val - 1.0) <= 1e-9:
+                continue
+            if all(abs(s_val - prev) > 2.0e-4 for prev in out):
+                out.append(s_val)
+            if len(out) >= max_out:
+                break
+        return out
+
+    def _final_score(self, th2, norm_i, return_scale=False):
+        """Best score over the candidate cell scalings, including no scaling.
+
+        The scale that maximises how many tolerance windows a candidate's
+        lines fall into is not the same as the scale that maximises the
+        score -- coverage, missing strong lines and unexplained experimental
+        peaks all pull differently. So the sweep only PROPOSES a handful of
+        scales and the real scoring function decides between them. Scoring
+        the unscaled pattern is always among them, which is what makes this
+        safe: a candidate can only score higher than it did before the
+        refinement existed, never lower.
+        """
+        if th2.size < 2 or norm_i.size < 2:
+            return (None, 1.0) if return_scale else None
+        best_val, best_scale = self._score_core(th2, norm_i), 1.0
+        if self.max_d_scale > 0.0:
+            for s in self._d_scale_candidates(th2, norm_i):
+                # sin(theta) scales as 1/s, and arcsin is applied to the
+                # scaled value rather than the angle, so the shift stays
+                # correct right up to back-reflection.
+                sin_s = np.clip(np.sin(np.radians(th2 / 2.0)) / s, -1.0, 1.0)
+                t2s = np.degrees(2.0 * np.arcsin(sin_s))
+                order = np.argsort(t2s)
+                val = self._score_core(t2s[order], norm_i[order])
+                if val is None:
+                    continue
+                # A candidate that fits at its own published cell is better
+                # evidence than one needing the cell stretched, so stretching
+                # costs a little. Kept small on purpose: it breaks ties toward
+                # the unstretched entry without letting a near-miss outrank a
+                # phase that genuinely fits after an ordinary expansion.
+                val *= 1.0 - 0.12 * min(abs(s - 1.0) / self.max_d_scale, 1.0)
+                if best_val is None or val > best_val:
+                    best_val, best_scale = val, s
+        return (best_val, best_scale) if return_scale else best_val
+
+    def _score_core(self, th2, norm_i):
+        """Score this candidate against the experimental peaks as given,
+        with no cell scaling. Kept separate so _final_score can call it once
+        per trial scale."""
         if th2.size < 2 or norm_i.size < 2:
             return None
         pos = np.searchsorted(self.exp_2th, th2)
@@ -1564,6 +1712,11 @@ class SearchMatchWorker(QThread):
             top_bonus = 0.06 * top_int_ratio
         score = (0.50 * candidate_coverage + 0.24 * exp_coverage + 0.20 * evidence
                  - 0.30 * strong_missing - 0.18 * unexplained_exp + top_bonus)
+        # A candidate that fits at its own published cell is better evidence
+        # than one that needs the cell stretched, so stretching costs a
+        # little. Kept small on purpose: it breaks ties toward the
+        # unstretched entry without letting a near-miss outrank a phase that
+        # genuinely fits after a physically ordinary thermal expansion.
         return max(0.0, min(score, 1.0)) * 100.0
 
 
@@ -1794,14 +1947,14 @@ class SearchMatchWorker(QThread):
             full = self._full_lines(db_d, db_i)
             if full is not None:
                 th2_eval, i_eval = full
-            final_score = self._final_score(th2_eval, i_eval)
+            final_score, d_scale = self._final_score(th2_eval, i_eval, return_scale=True)
             if final_score is None or final_score < 12.0:
                 continue
             unique_name = display_name
             if unique_name in used_names:
                 unique_name = f"{display_name} [ID {cod_id}]"
             used_names.add(unique_name)
-            results.append((unique_name, final_score, cod_id, db_d, db_i))
+            results.append((unique_name, final_score, cod_id, db_d, db_i, d_scale))
         return results
 
     def _legacy_search(self, conn, db_pfx, exclude_blob=False):
@@ -1864,14 +2017,14 @@ class SearchMatchWorker(QThread):
             full = self._full_lines(db_d, db_i)
             if full is not None:
                 th2_eval, i_eval = full
-            final_score = self._final_score(th2_eval, i_eval)
+            final_score, d_scale = self._final_score(th2_eval, i_eval, return_scale=True)
             if final_score is None or final_score < 12.0:
                 continue
             unique_name = display_name
             if unique_name in used_names:
                 unique_name = f"{display_name} [ID {cod_id}]"
             used_names.add(unique_name)
-            results.append((unique_name, final_score, cod_id, db_d, db_i))
+            results.append((unique_name, final_score, cod_id, db_d, db_i, d_scale))
         return results
 
     @staticmethod
@@ -4503,6 +4656,32 @@ class XRDOriginPro(QMainWindow):
         self.spin_2th_tol.setRange(0.01, 1.0)
         self.spin_2th_tol.setValue(0.10)
 
+        # A reference entry is a structure solved at one temperature and
+        # composition; the same phase measured warmer, colder or slightly
+        # substituted has a cell scaled by a fraction of a percent, shifting
+        # every line by an amount that grows as tan(theta). Allowing the
+        # search to refine that one scale per candidate is what recovers such
+        # a phase. The 1.5% default is the smallest value measured to fully
+        # recover a real case -- cubic CsSnCl3 at 400 K against a reference
+        # 1.07% smaller, which returns NO hits at all with the refinement
+        # off and is truncated by a 1.0% cap -- while leaving a three-phase
+        # Al2O3/TiO2/NaCl mixture ranked exactly as a 1.0% cap does, since
+        # its phases need only +0.04 to +0.07%. 0 restores strict
+        # fixed-cell matching.
+        self.spin_cell_scale = QDoubleSpinBox()
+        self.spin_cell_scale.setRange(0.0, 3.0)
+        self.spin_cell_scale.setSingleStep(0.1)
+        self.spin_cell_scale.setDecimals(1)
+        self.spin_cell_scale.setValue(1.5)
+        self.spin_cell_scale.setSuffix(" %")
+        self.spin_cell_scale.setToolTip(
+            "Largest uniform cell scaling the search may apply to a reference "
+            "pattern before comparing it (d_sample = s x d_reference).\n"
+            "Compensates for a reference entry measured at a different "
+            "temperature or composition, whose lines are all shifted by an "
+            "amount growing with angle.\n"
+            "Set to 0 to match strictly at each entry's published cell.")
+
         self.input_include_els = QLineEdit()
         self.input_include_els.setPlaceholderText("e.g., Ti, O, Fe")
 
@@ -4511,6 +4690,7 @@ class XRDOriginPro(QMainWindow):
 
         smf.addRow("Target Dataset:", self.combo_search_ds)
         smf.addRow("2θ Tolerance (°):", self.spin_2th_tol)
+        smf.addRow("Max cell scaling:", self.spin_cell_scale)
         smf.addRow("Include Elements:", self.input_include_els)
         smf.addRow("Exclude Elements:", self.input_exclude_els)
 
@@ -4605,9 +4785,10 @@ class XRDOriginPro(QMainWindow):
         h3 = QHBoxLayout()
         v3 = QVBoxLayout()
 
-        self.table_matches = QTableWidget(0, 2)
-        self.table_matches.setHorizontalHeaderLabels(["Candidate Phases", "Match Score"])
+        self.table_matches = QTableWidget(0, 3)
+        self.table_matches.setHorizontalHeaderLabels(["Candidate Phases", "Match Score", "Cell"])
         self.table_matches.setColumnWidth(0, 300)
+        self.table_matches.setColumnWidth(1, 90)
         self.table_matches.horizontalHeader().setStretchLastSection(True)
         self.table_matches.setAutoScroll(False)
         self.table_matches.itemSelectionChanged.connect(self.plot_selected_phase)
@@ -6760,11 +6941,22 @@ class XRDOriginPro(QMainWindow):
         self.table_matches.setRowCount(0)
         self.search_results_memory.clear()
 
-        for name, score, cod_id, d_arr, i_arr in results:
+        for name, score, cod_id, d_arr, i_arr, d_scale in results:
             row = self.table_matches.rowCount()
             self.table_matches.insertRow(row)
             self.table_matches.setItem(row, 0, QTableWidgetItem(name))
             self.table_matches.setItem(row, 1, QTableWidgetItem(f"{score:.1f}%"))
+            # Reported as the deviation from the entry's own published cell,
+            # which is the quantity worth judging: a phase found at its
+            # tabulated cell is stronger evidence than one found only after
+            # a large stretch, and a value near the allowed maximum is a
+            # warning that the limit, not the data, chose the answer.
+            delta = (d_scale - 1.0) * 100.0
+            cell_txt = "—" if abs(delta) < 0.005 else f"{delta:+.2f}%"
+            item = QTableWidgetItem(cell_txt)
+            item.setToolTip("Uniform cell scaling applied to this reference "
+                            "entry before matching (d_sample / d_reference).")
+            self.table_matches.setItem(row, 2, item)
             self.search_results_memory[name] = (d_arr, i_arr, cod_id)
 
         # Properly clean up the worker
@@ -7102,7 +7294,8 @@ class XRDOriginPro(QMainWindow):
             tol_2th,
             lam,
             include_elements=inc_els,
-            exclude_elements=exc_els
+            exclude_elements=exc_els,
+            max_d_scale=self.spin_cell_scale.value() / 100.0
         )
         self.search_match_worker.progress.connect(self.on_search_match_progress)
         self.search_match_worker.finished_search.connect(self.on_search_match_finished)
@@ -7208,6 +7401,11 @@ class XRDOriginPro(QMainWindow):
         item_score.setFont(font)
         self.table_matches.setItem(0, 0, item_name)
         self.table_matches.setItem(0, 1, item_score)
+        # The refined cell scaling is not carried on the confirmed-phase
+        # row, so this restored entry gets a blank rather than a stale value.
+        item_cell = QTableWidgetItem("")
+        item_cell.setBackground(QColor("#C8E6C9"))
+        self.table_matches.setItem(0, 2, item_cell)
 
         self._keep_zoom = False
         self.update_plot()
