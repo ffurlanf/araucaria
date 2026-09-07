@@ -4905,6 +4905,24 @@ class XRDOriginPro(QMainWindow):
 
         self.btn_kin_extract = QPushButton("Extract Peak Evolution")
         self.btn_kin_extract.setStyleSheet("background-color: #E91E63; color: white; font-weight: bold;")
+        self.btn_kin_extract.setToolTip(
+            "How to use this:\n"
+            "1. Plot Map above, and look for a reflection that grows, shrinks or shifts\n"
+            "   across the series — that is the transformation you can follow.\n"
+            "2. Click that reflection directly on the map: its 2theta is copied into the\n"
+            "   next free Target box. You can also type the angle in by hand.\n"
+            "3. Set the window wide enough to contain the whole reflection at every\n"
+            "   temperature, including where it shifts to, but narrow enough to exclude\n"
+            "   its neighbours.\n"
+            "4. Extract Peak Evolution fits the reflection in each scan and plots its\n"
+            "   integrated area and position against temperature (or time).\n\n"
+            "Two or more transformations: give each one its own Target. Pick a reflection\n"
+            "unique to the phase involved (not one overlapped by another phase), and read\n"
+            "each Target separately — one Target follows one phase, so a sample with two\n"
+            "transformations needs two Targets, not one covering both.\n\n"
+            "Name the files so each carries its temperature or time (e.g. sample_400C.xy,\n"
+            "iso_30min.xy); that value becomes the x axis."
+        )
         self.btn_kin_extract.clicked.connect(self.extract_kinetics)
 
         self.btn_kin_analyse = QPushButton("Analyse Transformation Kinetics")
@@ -5773,24 +5791,71 @@ class XRDOriginPro(QMainWindow):
         idx = ds["rad_index"]
         return self.combo_rad.itemText(idx) if 0 <= idx < self.combo_rad.count() else self.combo_rad.currentText()
 
+    @staticmethod
+    def _split_data_line(line):
+        """Split one data line into numeric fields, whatever the locale.
+
+        Whitespace alone is not enough: comma- and semicolon-separated
+        exports are common, and in locales that write 10,5 for 10.5 -- which
+        is most of continental Europe and South America -- a file straight
+        out of the instrument or Excel was rejected outright as "format not
+        recognized".
+
+        The comma is ambiguous, so it is resolved per line: a line carrying
+        both '.' and ',' uses the comma as a separator (10.0,100), and a line
+        whose fields already separate on whitespace or semicolons treats the
+        comma as a decimal mark (10,0 100).
+        """
+        s = line.strip()
+        if not s or s[0] in "#;!'\"" and not re.match(r'^[;\s]*[-+0-9]', s):
+            return []
+        if ';' in s:
+            fields = s.split(';')
+            decimal_comma = '.' not in s
+        elif ',' in s:
+            if '.' in s or len(s.split()) < 2:
+                fields, decimal_comma = s.split(','), False
+            else:
+                fields, decimal_comma = s.split(), True
+        else:
+            fields, decimal_comma = s.split(), False
+
+        out = []
+        for f in fields:
+            f = f.strip()
+            if not f:
+                continue
+            if decimal_comma:
+                f = f.replace(',', '.')
+            try:
+                out.append(float(f))
+            except ValueError:
+                return []
+        return out
+
     def robust_text_parser(self, filepath):
         """Robust parser for various ASCII data formats."""
         try:
-            return np.loadtxt(filepath)
+            data = np.loadtxt(filepath)
+            data = np.atleast_2d(data)
+            if data.shape[1] >= 2:
+                return data
         except Exception:
-            x, y = [], []
-            with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-                for line in f:
-                    parts = line.strip().split()
-                    if len(parts) >= 2:
-                        try:
-                            x.append(float(parts[0]))
-                            y.append(float(parts[1]))
-                        except ValueError:
-                            pass
-            if x and y:
-                return np.column_stack((x, y))
-            raise ValueError("Data format not recognized. Ensure it is ASCII XY.")
+            pass
+
+        rows = []
+        with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+            for line in f:
+                vals = self._split_data_line(line)
+                if len(vals) >= 2:
+                    rows.append(vals[:2])
+        if rows:
+            return np.asarray(rows, dtype=float)
+        raise ValueError(
+            "Data format not recognized. Expected two columns of numbers "
+            "(2theta and intensity), separated by spaces, tabs, commas or "
+            "semicolons. Header and comment lines are ignored."
+        )
 
     # ============================================================
     # Signal Processing Methods
@@ -7614,11 +7679,27 @@ class XRDOriginPro(QMainWindow):
         )
         if is_time:
             note += (
-                "\n\nThe Avrami exponent n reflects nucleation and growth geometry, and the "
-                "rate constant k the overall transformation rate. Both come from a straight-line "
-                "fit of ln(−ln(1−α)) against ln t; check the R² before quoting them, and treat "
-                "a curved plot as a sign that the mechanism changes during the transformation "
-                "rather than as a fit to be forced."
+                "\n\nThe Avrami fit\n"
+                "The Johnson–Mehl–Avrami–Kolmogorov (JMAK) model describes an isothermal "
+                "transformation that proceeds by nucleation and growth as\n"
+                "        α(t) = 1 − exp[−(k t)ⁿ]\n"
+                "Taking logarithms twice linearises it,\n"
+                "        ln[−ln(1−α)] = n ln t + n ln k\n"
+                "so n is the slope of that plot and k follows from the intercept. The fit here "
+                "uses only 0.05 < α < 0.95, where the double logarithm is numerically stable and "
+                "where the model is conventionally applied.\n\n"
+                "n carries the mechanism: it is the sum of a growth-dimensionality term (1, 2 or 3) "
+                "and a nucleation term (0 for a fixed number of nuclei present from the start, 1 for "
+                "nuclei appearing at a constant rate throughout). This is why n ≈ 3 and n ≈ 4 both "
+                "indicate three-dimensional growth and differ only in whether nucleation continues. "
+                "k is the overall rate constant, in reciprocal units of the series axis.\n\n"
+                "Check the R² before quoting either number, and read a visibly curved plot as the "
+                "mechanism changing partway through rather than as a fit to be forced — the model "
+                "assumes one mechanism, randomly located nuclei and no impingement effects beyond "
+                "those it already accounts for.\n\n"
+                "References: Kolmogorov (1937) Izv. Akad. Nauk SSSR Ser. Mat. 1, 355; "
+                "Johnson & Mehl (1939) Trans. AIME 135, 416; "
+                "Avrami (1939) J. Chem. Phys. 7, 1103; (1940) 8, 212; (1941) 9, 177."
             )
         else:
             note += (
@@ -9492,7 +9573,16 @@ class XRDOriginPro(QMainWindow):
                         b2_unit = b2 / np.linalg.norm(b2)
                         m1 = np.cross(n1, b2_unit)
                         x_val = np.dot(n1, n2)
-                        y_val = np.dot(m1, n2)
+                        # Negated: b1 above runs from the new atom towards its
+                        # bonded partner, the reverse of the direction the
+                        # standard torsion convention uses, which flips the
+                        # sign of the result. Checked against geometries built
+                        # with exact known torsions (0, +/-60, 90, 120, 180
+                        # degrees): the magnitudes were already right, every
+                        # sign was inverted. A sign-flipped torsion describes
+                        # the mirror image, so a chiral molecule was exported
+                        # as the wrong enantiomer.
+                        y_val = -np.dot(m1, n2)
                         dih = np.degrees(np.arctan2(y_val, x_val))
                     out.append(f"    z_matrix {labels[i]:<6} {labels[r1]:<6} {d:.5f}  {labels[r2]:<6} {ang:.5f}  {labels[r3]:<6} {dih:.5f}")
             out.append("")
@@ -9502,7 +9592,11 @@ class XRDOriginPro(QMainWindow):
             out.append("")
             out.append(f"' Total atoms mathematically translated: {len(mol)}")
             self.text_rb_out.setPlainText("\n".join(out))
-            self.tabs.setCurrentIndex(7)
+            # Tab indices are 0-based over seven tabs, so the Rigid Body tab is
+            # 6; setCurrentIndex(7) is out of range and Qt silently ignores it,
+            # leaving the user on whatever tab they were on with no sign the
+            # import had produced anything.
+            self.tabs.setCurrentIndex(6)
             QMessageBox.information(self, "Success", f"Rigid Body successfully created!\nGenerated Z-Matrix for {len(mol)} atoms.")
         except Exception as e:
             QMessageBox.warning(self, "Import Error", f"Failed to parse molecule file:\n{e}")

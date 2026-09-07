@@ -10,6 +10,8 @@ You can drag and drop files onto the window at any time: diffraction data files 
 
 ## Tab 1 — Data & Physics
 
+*Accepted data formats: two columns of numbers (2θ and intensity) in a plain text file, separated by spaces, tabs, commas or semicolons. Header and comment lines are skipped automatically, extra columns (e.g. the error column of an `.xye`) are ignored, and decimal commas are understood, so a file exported in a Portuguese, Spanish, French or German locale loads without conversion.*
+
 This is where you load your diffraction data and tell the app what radiation was used to collect it.
 
 ### Files, Legends, and Colors
@@ -180,13 +182,43 @@ For series of scans collected over time or temperature (e.g. in-situ heating exp
 - **Plot Type** — 2D Color Map, 3D Waterfall, or 3D Surface.
 - **Color Map** — viridis, plasma, inferno, jet, or turbo.
 - **Normalize Intensity** — scales each scan to its own maximum before mapping, so relative peak intensities are easier to compare across scans of very different absolute intensity.
-- **Plot Map** — stacks every visible dataset (ordered by scan index, or by a temperature parsed from filenames like `...300K...` or `...25C...`) into the chosen map type.
+- **Plot Map** — stacks every visible dataset into the chosen map type, ordered by the temperature or time read from each filename (`..._300K...`, `..._25C...`, `..._30min...`) and falling back to scan index when none is present. Scans are sorted along that axis before plotting, so a series loaded out of order still maps correctly.
 
 **Kinetic / Thermal Extraction**
 - **Target 1/2/3 (2θ)** — up to three peak positions to track across the whole series, each with its own checkbox and 2θ value. You can also just click directly on the In-Situ/3D Maps plot to fill in the next unset target.
 - **Search Window (±2θ)** — how far around each target position to look when fitting/measuring per scan. This window is fixed and applied identically to every scan — it is *not* re-centered scan by scan.
 - **Extract Peak Evolution** — fits (or measures) each enabled target across every visible scan and plots peak position + integrated area vs. temperature/scan index. With a single target enabled, the plot shows absolute peak position (2θ) and absolute integrated area. With two or three targets enabled at once, the plot instead shows *relative* change from the first scan — Δ2θ and % of initial area — for every target, so phases with very different 2θ positions or peak intensities remain directly comparable on the same pair of axes instead of visually colliding.
+- **Analyse Transformation Kinetics** — turns the extracted areas into a quantified transformation. Run **Extract Peak Evolution** first.
 - **Export Kinetics Data (.csv)** — saves the extracted position/area series (always in absolute values, regardless of how the plot displays them).
+
+**How to follow a transformation, step by step**
+
+1. Name each file so it carries its own temperature or time — `sample_400C.xy`, `iso_30min.xy`. That value becomes the x axis of every kinetics plot. A label with no recognisable value falls back to the scan index. Chemical formulas are safe: `K2CO3_600C` is read as 600 °C, not 2.
+2. Load the whole series and click **Plot Map**. Look for a reflection whose intensity clearly grows or shrinks along the series — that is a phase appearing or disappearing, and it is what you can follow quantitatively.
+3. Click that reflection on the map to copy its 2θ into the next free **Target** box, or type it in.
+4. Set **Search Window** wide enough to hold the reflection at every point in the series, including wherever it shifts to, but narrow enough to exclude its neighbours.
+5. **Extract Peak Evolution** fits the reflection in each scan and plots its integrated area and position.
+6. **Analyse Transformation Kinetics** converts area into the transformed fraction α, normalised between the first and last scan, and reports the onset (α = 0.05), half-conversion (α = 0.50) and end (α = 0.95) points.
+
+**When the sample has more than one transformation**
+
+Give each transformation its own Target, and choose for each a reflection that belongs to only one phase — a reflection where two phases overlap mixes both signals and its area means nothing on its own. Each Target is then read separately: one Target follows one phase. Two phases transforming in the same temperature interval need two Targets, not one window covering both. If a phase has no unoverlapped reflection at all, follow it through search-match on the individual scans instead, which resolves phases by their whole pattern rather than by one line.
+
+**The Avrami (JMAK) fit**
+
+For an **isothermal** series — one labelled in time, held at constant temperature — the analysis also fits the Johnson–Mehl–Avrami–Kolmogorov model,
+
+> α(t) = 1 − exp[−(k t)ⁿ]
+
+which describes a transformation proceeding by nucleation and growth. Taking logarithms twice gives ln[−ln(1 − α)] = n ln t + n ln k, a straight line whose slope is **n** and whose intercept yields **k**; the fit uses only the 0.05 < α < 0.95 range, where the double logarithm is numerically stable and where the model is conventionally applied.
+
+**n** carries the mechanism. It is the sum of a growth-dimensionality term (1, 2 or 3) and a nucleation term (0 when a fixed number of nuclei is present from the start, 1 when nuclei keep appearing at a constant rate). That is why n ≈ 3 and n ≈ 4 both mean three-dimensional growth and differ only in whether nucleation continues; n ≈ 2 indicates two-dimensional (plate or disc) growth, and n ≈ 1 one-dimensional growth on saturated sites. **k** is the overall rate constant, in reciprocal units of the series axis. A reported n between the integers usually means mixed geometry or nucleation that neither starts nor continues cleanly, and is reported as such rather than rounded to the nearest textbook case.
+
+Check the R² before quoting either value. A visibly curved double-logarithmic plot means the mechanism changes partway through the transformation — the model assumes a single mechanism with randomly located nuclei — and should be reported as such rather than forced into one straight line.
+
+For a **temperature ramp**, no Avrami fit is reported: JMAK describes isothermal transformation against time. Quote the characteristic temperatures instead. An activation energy requires the same transformation measured at several heating rates, analysed by a Kissinger or isoconversional method.
+
+*References:* Kolmogorov (1937), *Izv. Akad. Nauk SSSR Ser. Mat.* **1**, 355; Johnson & Mehl (1939), *Trans. AIME* **135**, 416; Avrami (1939), *J. Chem. Phys.* **7**, 1103; (1940) **8**, 212; (1941) **9**, 177.
 
 *Tip: when clicking on the In-Situ plot to set a target, click directly on the diffraction line itself (not blank space), and prefer a scan near the middle of the series rather than the first or last. Because the peak position shifts across the series (that's the whole point of tracking it) but the Search Window stays fixed, clicking mid-series minimizes how far the peak has to drift from your click point at either end — reducing the chance it drifts outside the window. Size the window to comfortably cover the total expected shift across the whole series (e.g. if you expect the peak to move ~0.3° from one end to the other, a ±0.4-0.5° window keeps it well inside at both extremes); after extracting, check that the position curve in the Kinetic Evolution plot moves smoothly with no abrupt jumps, which is the tell-tale sign the peak briefly left the window.*
 
