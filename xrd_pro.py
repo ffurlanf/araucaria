@@ -5569,6 +5569,10 @@ class XRDOriginPro(QMainWindow):
                 self.table.blockSignals(False)
         self.update_plot_keep_zoom()
         self.update_peak_confirmation_banner()
+        if col == 0:
+            # A scan hidden with its checkbox leaves the series just as a
+            # removed one does, so the derived plots follow that too.
+            self.refresh_derived_plots()
 
     def on_rad_changed(self):
         """Handle radiation combo box change."""
@@ -5857,6 +5861,56 @@ class XRDOriginPro(QMainWindow):
         self._keep_zoom = False
         self.update_plot()
 
+    def refresh_derived_plots(self):
+        """Redraw the in-situ map and the kinetic evolution from the datasets
+        as they stand now.
+
+        Both are produced by an explicit action and were previously left as a
+        snapshot of the moment they were made, so removing a scan -- the
+        return-to-ambient point of a temperature run, say -- left its point
+        sitting on the kinetics plot as though it were still in the series.
+        They are refreshed here instead, and only when they already hold
+        something, so this costs nothing until they are in use.
+
+        The plot panel does not change tab: the refresh follows an edit in
+        Tab 1, and jumping the panel away from what the user is looking at
+        would be worse than the stale point it fixes.
+        """
+        if len(self.datasets) < 2:
+            return
+        # Never redraw while the table and the dataset list disagree.
+        # removeRow() emits cellChanged, which lands here in the middle of
+        # remove_data(), with the dataset already dropped and its row still
+        # present. is_visible() reads visibility from the table by dataset
+        # index, so a redraw at that moment reads the wrong row -- or past the
+        # end of the list -- and takes the process down without a traceback.
+        if self.table.rowCount() != len(self.datasets):
+            return
+        if getattr(self, "_refreshing_derived", False):
+            return
+        self._refreshing_derived = True
+        self._suppress_plot_tab_switch = True
+        try:
+            if getattr(self, "figure_insitu", None) is not None and self.figure_insitu.axes:
+                try:
+                    self.update_insitu_plot()
+                except Exception:
+                    pass
+            if getattr(self, "_last_kinetics_data", None):
+                try:
+                    self.extract_kinetics()
+                except Exception:
+                    pass
+        finally:
+            self._suppress_plot_tab_switch = False
+            self._refreshing_derived = False
+
+    def _set_plot_tab(self, index):
+        """Switch the plot panel, unless a background refresh is running."""
+        if getattr(self, "_suppress_plot_tab_switch", False):
+            return
+        self.plot_tabs.setCurrentIndex(index)
+
     def remove_data(self):
         """Remove selected dataset."""
         current_row = self.table.currentRow()
@@ -5871,6 +5925,8 @@ class XRDOriginPro(QMainWindow):
             self.update_plot()
             if len(self.datasets) == 0:
                 self.clear_all_workspace()
+            else:
+                self.refresh_derived_plots()
 
     def pick_color_clicked(self):
         """Open color picker dialog for dataset color."""
@@ -7854,7 +7910,7 @@ class XRDOriginPro(QMainWindow):
             ax1.legend(lines, labels, loc='best', frameon=False, fontsize=8)
         ax1.grid(True, ls=':', alpha=0.6)
         self.canvas_kin.draw_idle()
-        self.plot_tabs.setCurrentIndex(3)
+        self._set_plot_tab(3)
 
     @staticmethod
     def _transformed_fraction(x, area):
@@ -8237,7 +8293,7 @@ class XRDOriginPro(QMainWindow):
             ax.set_ylabel('Scan Index / Temperature')
             ax.set_xlabel('2θ / d-spacing')
         self.canvas_insitu.draw_idle()
-        self.plot_tabs.setCurrentIndex(2)
+        self._set_plot_tab(2)
 
     def on_insitu_click(self, event):
         """Handle click on in-situ plot to select kinetic targets."""
