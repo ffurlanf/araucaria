@@ -10,7 +10,7 @@ You can drag and drop files onto the window at any time: diffraction data files 
 
 ## Tab 1 — Data & Physics
 
-*Accepted data formats: two columns of numbers (2θ and intensity) in a plain text file, separated by spaces, tabs, commas or semicolons. Header and comment lines are skipped automatically, extra columns (e.g. the error column of an `.xye`) are ignored, and decimal commas are understood, so a file exported in a Portuguese, Spanish, French or German locale loads without conversion.*
+*Accepted data formats: STOE/WinXPOW `.raw` instrument files are read directly (the counts are decoded from the binary and match WinXPOW's own ASCII export exactly; the scan range, step and wavelength are read from the file header, and the recorded Kα1 wavelength preselects the radiation in the dialog). Note that a STOE header also carries a Kα2 field holding WinXPOW's template value, which says nothing about whether the beam was monochromated — it is deliberately ignored, so a monochromatic Kα1 measurement is never mistaken for a Kα1/Kα2 doublet. Otherwise, two columns of numbers (2θ and intensity) in a plain text file, separated by spaces, tabs, commas or semicolons. Header and comment lines are skipped automatically, extra columns (e.g. the error column of an `.xye`) are ignored, and decimal commas are understood, so a file exported in a Portuguese, Spanish, French or German locale loads without conversion.*
 
 This is where you load your diffraction data and tell the app what radiation was used to collect it.
 

@@ -68,6 +68,7 @@ setup_error_logging()
 import heapq
 import math
 import re
+import struct
 import shutil
 import subprocess
 import time
@@ -5753,6 +5754,27 @@ class XRDOriginPro(QMainWindow):
         dialog = RadiationDialog()
         dialog.combo_rad.setCurrentIndex(self.combo_rad.currentIndex())
         dialog.spin_lambda.setValue(self.spin_lambda.value())
+        # An instrument file that records its own wavelength preselects the
+        # matching entry, so the usual case is confirming rather than choosing.
+        # Only the Kalpha1 value is used: a STOE header also carries a Kalpha2
+        # field, but it holds WinXPOW's template value and says nothing about
+        # whether the beam was actually monochromated -- which it commonly is,
+        # leaving Kalpha1 alone in the data. Guessing a weighted average from
+        # it would silently shift every d-spacing.
+        hinted = getattr(self, "_last_file_meta", None) or {}
+        lam_hint = hinted.get("lambda1")
+        if lam_hint:
+            for i in range(dialog.combo_rad.count()):
+                text = dialog.combo_rad.itemText(i)
+                if "Kα1" not in text or "(" not in text:
+                    continue
+                try:
+                    lam_item = float(text.split("(")[1].split(" ")[0])
+                except (IndexError, ValueError):
+                    continue
+                if abs(lam_item - lam_hint) < 0.002:
+                    dialog.combo_rad.setCurrentIndex(i)
+                    break
         if dialog.exec() == QDialog.DialogCode.Accepted:
             batch_rad_index, batch_lam = dialog.get_values()
             self.combo_rad.blockSignals(True)
@@ -5868,6 +5890,77 @@ class XRDOriginPro(QMainWindow):
         idx = ds["rad_index"]
         return self.combo_rad.itemText(idx) if 0 <= idx < self.combo_rad.count() else self.combo_rad.currentText()
 
+    # STOE / WinXPOW binary powder data ("RAW_1.0x", internally "Powdat").
+    # Layout established by decoding real instrument files against the same
+    # measurements exported as ASCII by WinXPOW: the counts recovered from
+    # the binary matched the exported values exactly, point for point, for
+    # every file checked, and the same offsets held across scans of different
+    # length and range.
+    STOE_MAGIC = b"RAW_1."
+    STOE_OFF_LAMBDA1 = 0x142      # float32, Kalpha1 in angstroms
+    STOE_OFF_LAMBDA2 = 0x146      # float32, Kalpha2
+    STOE_OFF_NPOINTS = 0x822      # uint32
+    STOE_OFF_START = 0x82C        # float32, first 2theta
+    STOE_OFF_END = 0x834          # float32, last 2theta
+    STOE_OFF_STEP = 0x83C         # float32, 2theta increment
+    STOE_OFF_DATA = 0xA00         # uint32 counts, one per point
+    STOE_OFF_DATE = 0x10          # NUL-terminated text
+    STOE_OFF_TITLE = 0x21         # NUL-terminated text
+
+    @classmethod
+    def read_stoe_raw(cls, filepath):
+        """Read a STOE/WinXPOW .raw file.
+
+        Returns (data, meta) with data an (N, 2) array of 2theta and counts,
+        or raises ValueError if the file is not in this format.
+        """
+        with open(filepath, 'rb') as fh:
+            b = fh.read()
+        if not b.startswith(cls.STOE_MAGIC):
+            raise ValueError("not a STOE RAW file")
+        if len(b) < cls.STOE_OFF_DATA + 4:
+            raise ValueError("STOE RAW file is truncated")
+
+        n_points = struct.unpack_from('<I', b, cls.STOE_OFF_NPOINTS)[0]
+        start = struct.unpack_from('<f', b, cls.STOE_OFF_START)[0]
+        step = struct.unpack_from('<f', b, cls.STOE_OFF_STEP)[0]
+        end = struct.unpack_from('<f', b, cls.STOE_OFF_END)[0]
+
+        if not (0 < n_points <= 2_000_000):
+            raise ValueError(f"implausible point count in STOE RAW file ({n_points})")
+        if not (math.isfinite(start) and math.isfinite(step)) or step <= 0:
+            raise ValueError("missing or invalid angular step in STOE RAW file")
+        available = (len(b) - cls.STOE_OFF_DATA) // 4
+        if available < n_points:
+            raise ValueError(
+                f"STOE RAW file declares {n_points} points but holds only {available}"
+            )
+
+        counts = np.frombuffer(b, dtype='<u4', count=n_points,
+                               offset=cls.STOE_OFF_DATA).astype(float)
+        two_theta = start + np.arange(n_points, dtype=float) * step
+
+        def _text(offset, limit=64):
+            raw = b[offset:offset + limit]
+            cut = raw.find(b'\x00')
+            if cut >= 0:
+                raw = raw[:cut]
+            return raw.decode('latin-1', errors='replace').strip()
+
+        meta = {
+            "title": _text(cls.STOE_OFF_TITLE),
+            "date": _text(cls.STOE_OFF_DATE, 24),
+            "start": float(start),
+            "end": float(end),
+            "step": float(step),
+            "n_points": int(n_points),
+        }
+        for key, off in (("lambda1", cls.STOE_OFF_LAMBDA1), ("lambda2", cls.STOE_OFF_LAMBDA2)):
+            val = struct.unpack_from('<f', b, off)[0]
+            if math.isfinite(val) and 0.3 < val < 3.0:
+                meta[key] = float(val)
+        return np.column_stack((two_theta, counts)), meta
+
     @staticmethod
     def _split_data_line(line):
         """Split one data line into numeric fields, whatever the locale.
@@ -5911,7 +6004,20 @@ class XRDOriginPro(QMainWindow):
         return out
 
     def robust_text_parser(self, filepath):
-        """Robust parser for various ASCII data formats."""
+        """Load one diffraction file, whatever format it is in."""
+        # Binary instrument formats first: they are identified by their own
+        # magic bytes, so this can never misread a text file.
+        try:
+            with open(filepath, 'rb') as fh:
+                magic = fh.read(8)
+        except Exception:
+            magic = b""
+        if magic.startswith(self.STOE_MAGIC):
+            data, meta = self.read_stoe_raw(filepath)
+            self._last_file_meta = meta
+            return data
+        self._last_file_meta = None
+
         try:
             data = np.loadtxt(filepath)
             data = np.atleast_2d(data)
