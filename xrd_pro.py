@@ -69,6 +69,7 @@ import heapq
 import math
 import re
 import struct
+import xml.etree.ElementTree as ET
 import shutil
 import subprocess
 import time
@@ -1034,7 +1035,15 @@ def parse_series_variable(label, fallback=None):
     returned 2, Al4C3_700C returned 4, Fe3C_450C returned 3 -- silently
     plotting the whole series against meaningless values.
     """
-    tokens = re.split(r'[^0-9A-Za-z°.,]+', str(label))
+    # Drop a trailing file extension first. Labels are filenames, and '.' has
+    # to stay a valid token character so a decimal value ("_10.5C") survives
+    # the split -- which otherwise leaves the extension glued to the value
+    # ("290K.xy") and matches nothing. Checked against a real 12-file
+    # temperature series, where every filename failed before this. The
+    # extension must contain a letter, so a label ending in a decimal
+    # ("scan_10.5") is not mistaken for one.
+    text = re.sub(r'\.[A-Za-z][A-Za-z0-9]{0,4}$', '', str(label).strip())
+    tokens = re.split(r'[^0-9A-Za-z°.,]+', text)
     for i, tok in enumerate(tokens):
         if not tok:
             continue
@@ -5803,6 +5812,19 @@ class XRDOriginPro(QMainWindow):
                     "peak_x_vals": set(), "bg_anchors": [], "fits": [],
                     "lambda": batch_lam, "rad_index": batch_rad_index,
                 })
+                # A STOE non-ambient series stores its temperatures in the
+                # sibling .natc programme rather than in the scan files, whose
+                # names are only sequence numbers. Where that was read, the
+                # value is kept on the dataset and shown in the label, so the
+                # series axis is right without the user renaming 13 files.
+                meta = getattr(self, "_last_file_meta", None) or {}
+                if meta.get("series_value") is not None:
+                    ds_new = self.datasets[-1]
+                    ds_new["series_value"] = float(meta["series_value"])
+                    ds_new["series_unit"] = meta.get("series_unit") or ""
+                    unit_txt = ds_new["series_unit"]
+                    ds_new["label"] = f"{name} ({ds_new['series_value']:g}{' ' + unit_txt if unit_txt else ''})"
+                    name = ds_new["label"]
                 row = self.table.rowCount()
                 self.table.insertRow(row)
                 chk = QTableWidgetItem()
@@ -5907,6 +5929,58 @@ class XRDOriginPro(QMainWindow):
     STOE_OFF_DATE = 0x10          # NUL-terminated text
     STOE_OFF_TITLE = 0x21         # NUL-terminated text
 
+    @staticmethod
+    def read_stoe_natc_program(natc_path):
+        """Read the temperature programme STOE's NATC controller writes.
+
+        A STOE non-ambient run stores its scans as sequentially numbered
+        files (`name.001`, `name.002`, ...) that carry no temperature of
+        their own; the programme lives beside them in `name.natc`, an XML
+        file against STOE's published natc.xsd schema. Each <step> is either
+        a ramp or a hold and records whether a pattern was collected there
+        (<btMeasure>) and the temperature it ran at (<fFinalTemp>), so the
+        n-th measured step is the temperature of the n-th numbered file.
+
+        Returns (values, unit), values ordered by measurement, or (None, None).
+        """
+        try:
+            root = ET.parse(natc_path).getroot()
+        except Exception:
+            return None, None
+        program = root.find("program")
+        if program is None:
+            return None, None
+        unit = (program.get("unit") or "").strip().lower()
+        unit = {"kelvin": "K", "celsius": "C"}.get(unit, unit.upper()[:1] or None)
+        values = []
+        for step in program.findall("step"):
+            if (step.findtext("btMeasure") or "0").strip() != "1":
+                continue
+            try:
+                values.append(float(step.findtext("fFinalTemp")))
+            except (TypeError, ValueError):
+                return None, None
+        return (values, unit) if values else (None, None)
+
+    @classmethod
+    def stoe_series_temperature(cls, filepath):
+        """Temperature for one scan of a STOE non-ambient series, read from
+        the sibling .natc programme. Returns (value, unit) or (None, None)."""
+        base, ext = os.path.splitext(filepath)
+        digits = ext.lstrip('.')
+        if not digits.isdigit():
+            return None, None
+        natc = base + ".natc"
+        if not os.path.exists(natc):
+            return None, None
+        values, unit = cls.read_stoe_natc_program(natc)
+        if not values:
+            return None, None
+        idx = int(digits) - 1          # .001 is the first measured step
+        if 0 <= idx < len(values):
+            return values[idx], unit
+        return None, None
+
     @classmethod
     def read_stoe_raw(cls, filepath):
         """Read a STOE/WinXPOW .raw file.
@@ -5947,7 +6021,10 @@ class XRDOriginPro(QMainWindow):
                 raw = raw[:cut]
             return raw.decode('latin-1', errors='replace').strip()
 
+        series_value, series_unit = cls.stoe_series_temperature(filepath)
         meta = {
+            "series_value": series_value,
+            "series_unit": series_unit,
             "title": _text(cls.STOE_OFF_TITLE),
             "date": _text(cls.STOE_OFF_DATE, 24),
             "start": float(start),
@@ -7691,7 +7768,10 @@ class XRDOriginPro(QMainWindow):
             x_raw = x_raw[:min_len]
             y_val = y_val[:min_len]
 
-            temp, series_unit = parse_series_variable(ds['label'], fallback=i + 1)
+            if ds.get("series_value") is not None:
+                temp, series_unit = float(ds["series_value"]), (ds.get("series_unit") or None)
+            else:
+                temp, series_unit = parse_series_variable(ds['label'], fallback=i + 1)
             if series_unit:
                 seen_units.add(series_unit)
 
@@ -8091,7 +8171,10 @@ class XRDOriginPro(QMainWindow):
                 z_max = np.max(z_row)
                 if z_max > 0:
                     z_row = z_row / z_max
-            y_val, _unit = parse_series_variable(ds['label'], fallback=i + 1)
+            if ds.get("series_value") is not None:
+                y_val = float(ds["series_value"])
+            else:
+                y_val, _unit = parse_series_variable(ds['label'], fallback=i + 1)
             # The colour travels with its own row. Indexing self.datasets by
             # the row counter instead gave every curve the colour of a
             # different scan as soon as any scan was unchecked.

@@ -193,6 +193,7 @@ For series of scans collected over time or temperature (e.g. in-situ heating exp
 
 **How to follow a transformation, step by step**
 
+1. **STOE non-ambient series load their temperatures automatically.** A STOE run writes its scans as sequentially numbered files (`name.001`, `name.002`, …) that carry no temperature of their own, with the programme stored beside them in `name.natc`. Select the numbered scan files and XRD Pro reads that programme, matches the *n*-th measured step to the *n*-th file, and appends the temperature to each label — so a repeat point (a return to the starting temperature to check reversibility, say) is placed correctly too. Nothing needs renaming. Otherwise:
 1. Name each file so it carries its own temperature or time — `sample_400C.xy`, `iso_30min.xy`. That value becomes the x axis of every kinetics plot. A label with no recognisable value falls back to the scan index. Chemical formulas are safe: `K2CO3_600C` is read as 600 °C, not 2.
 2. Load the whole series and click **Plot Map**. Look for a reflection whose intensity clearly grows or shrinks along the series — that is a phase appearing or disappearing, and it is what you can follow quantitatively.
 3. Click that reflection on the map to copy its 2θ into the next free **Target** box, or type it in.
