@@ -149,6 +149,15 @@ Controls for how the plot looks when displayed and when exported, plus the two e
 
 **Legend Controls** — **Font Size**, **Font Style** (normal/bold/italic), **Legend Mode** (Auto / Inset Right / Inset Left / Top Outside / Hidden), **Anchor X/Y**, **Inset Width**, **Columns**, **Legend Frame**, and **Enable Draggable Legend** (lets you reposition the legend by dragging it on the plot).
 
+**Phase Labels** — controls the names printed beside the confirmed-phase tick rows. Each name shares its row with that phase's own reflections, so wherever it sits some ticks may run underneath it; these settings let you decide the trade rather than living with one compromise.
+
+- **Position X** — where the name sits horizontally, as a fraction of the plot width (0 = left edge, 1 = right edge, default 0.98). The text aligns itself away from whichever edge it is nearest, so it stays inside the plot at either extreme.
+- **Opaque Background** — fills the area behind the name (default on), hiding the few ticks that fall under it. Those reflections are still reported by the hover tooltip and are unaffected in exported data. Turn it off to keep every tick visible at the cost of legibility.
+- **Border** — draws a thin outline around the name in that phase's own tick colour (default off).
+- **Background Color...** — the fill colour, defaulting to white to match the plot background. The button itself shows the current choice.
+
+Note that the tick marks themselves are drawn only across the 2θ range your data actually cover. A calculated reference pattern extends to 150° 2θ, so a scan ending at, say, 131.6° would otherwise trail ticks across empty axis beyond its own data — implying reflections that were never scanned, and stretching the axis outward to make room for them.
+
 **Export actions**
 - **EXPORT GRAPHIC (600 DPI)** — saves the current main plot as PNG, PDF, or SVG at the dimensions set above.
 - **GENERATE FULL PDF REPORT** — a multi-page PDF with every populated plot (Main pattern, W-H, In-Situ map, Kinetics), the RIR table, and the microstructure table, with a date/radiation header.

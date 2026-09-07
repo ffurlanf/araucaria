@@ -5010,6 +5010,55 @@ class XRDOriginPro(QMainWindow):
         leg_f.addRow("", self.check_drag_leg)
         leg_g.setLayout(leg_f)
 
+        # Confirmed-phase tick labels. These sit inside the plot area, on the
+        # same row as their own tick marks, so wherever they are placed some
+        # phase's reflections may run underneath them -- hence a movable
+        # position and an optional opaque backing rather than one fixed
+        # compromise.
+        pl_g = QGroupBox("Phase Labels")
+        pl_f = QFormLayout()
+
+        self.spin_phase_label_x = QDoubleSpinBox()
+        self.spin_phase_label_x.setRange(0.0, 1.0)
+        self.spin_phase_label_x.setSingleStep(0.02)
+        self.spin_phase_label_x.setDecimals(2)
+        self.spin_phase_label_x.setValue(0.98)
+        self.spin_phase_label_x.setToolTip(
+            "Horizontal position of the phase names, as a fraction of the plot "
+            "width (0 = left edge, 1 = right edge).\n"
+            "The text aligns itself away from whichever edge it is nearest, so "
+            "it never runs off the plot.")
+        self.spin_phase_label_x.valueChanged.connect(self.update_plot_keep_zoom)
+
+        self.check_phase_label_bg = QCheckBox("Opaque Background")
+        self.check_phase_label_bg.setChecked(True)
+        self.check_phase_label_bg.setToolTip(
+            "Fill the area behind each phase name, hiding any tick marks that "
+            "fall under it. Turn off to keep every tick visible at the cost of "
+            "legibility.")
+        self.check_phase_label_bg.stateChanged.connect(self.update_plot_keep_zoom)
+
+        self.check_phase_label_border = QCheckBox("Border")
+        self.check_phase_label_border.setChecked(False)
+        self.check_phase_label_border.setToolTip(
+            "Draw a thin outline around each phase name, in that phase's own "
+            "tick colour.")
+        self.check_phase_label_border.stateChanged.connect(self.update_plot_keep_zoom)
+
+        self.phase_label_bg_color = "#FFFFFF"
+        self.btn_phase_label_color = QPushButton("Background Color...")
+        self.btn_phase_label_color.setToolTip(
+            "Fill colour used behind the phase names. Defaults to white, "
+            "matching the plot background.")
+        self.btn_phase_label_color.clicked.connect(self.pick_phase_label_color)
+        self._refresh_phase_label_color_button()
+
+        pl_f.addRow("Position X:", self.spin_phase_label_x)
+        pl_f.addRow("", self.check_phase_label_bg)
+        pl_f.addRow("", self.check_phase_label_border)
+        pl_f.addRow("", self.btn_phase_label_color)
+        pl_g.setLayout(pl_f)
+
         # Export buttons
         self.btn_export = QPushButton("EXPORT GRAPHIC (600 DPI)")
         self.btn_export.setStyleSheet("background-color: #607D8B; color: white; font-weight: bold; height: 45px;")
@@ -5022,6 +5071,7 @@ class XRDOriginPro(QMainWindow):
         l4.addWidget(eg)
         l4.addWidget(dg)
         l4.addWidget(leg_g)
+        l4.addWidget(pl_g)
         l4.addWidget(self.btn_export)
         l4.addWidget(self.btn_export_pdf)
         l4.addStretch()
@@ -6148,6 +6198,24 @@ class XRDOriginPro(QMainWindow):
             else:
                 self.refresh_derived_plots()
 
+    def _refresh_phase_label_color_button(self):
+        """Show the chosen fill on the button itself, so the current colour is
+        visible without opening the dialog."""
+        col = QColor(self.phase_label_bg_color)
+        # Dark fills need light text on the swatch to stay readable.
+        fg = "#000000" if (col.red() * 299 + col.green() * 587 + col.blue() * 114) / 1000 > 140 else "#FFFFFF"
+        self.btn_phase_label_color.setStyleSheet(
+            f"background-color: {col.name()}; color: {fg};")
+
+    def pick_phase_label_color(self):
+        """Choose the fill drawn behind the confirmed-phase names."""
+        color = QColorDialog.getColor(QColor(self.phase_label_bg_color), self,
+                                      "Phase Label Background")
+        if color.isValid():
+            self.phase_label_bg_color = color.name()
+            self._refresh_phase_label_color_button()
+            self.update_plot_keep_zoom()
+
     def pick_color_clicked(self):
         """Open color picker dialog for dataset color."""
         btn = self.sender()
@@ -6229,6 +6297,43 @@ class XRDOriginPro(QMainWindow):
         if max(found) - min(found) > 1e-4:
             return None
         return found[0]
+
+    @staticmethod
+    def _measured_x_bounds(ds, x_mode, lam, fallback_lo, fallback_hi):
+        """Range actually covered by `ds`, in the current x-axis coordinate.
+
+        Derived from the dataset's own 2theta values rather than from the
+        cached current_x_plot, which belongs to the previous draw and would
+        be in the previous axis mode for the one frame after the user
+        switches between 2theta, d and 1/Q. Falls back to the range spanned
+        by all visible datasets when the owning dataset is gone or empty.
+
+        Both endpoints are converted and then sorted, because d and 1/Q run
+        in the opposite direction to 2theta -- taking the converted minimum
+        as the lower bound would silently invert the interval and reject
+        every line.
+        """
+        try:
+            x_raw = np.asarray(ds["x"], dtype=float)
+            x_raw = x_raw[x_raw > 0.001]
+            if x_raw.size == 0:
+                raise ValueError
+            lo_2th, hi_2th = float(np.min(x_raw)), float(np.max(x_raw))
+        except (TypeError, KeyError, ValueError, IndexError):
+            return fallback_lo, fallback_hi
+        if "2θ" in x_mode:
+            ends = (lo_2th, hi_2th)
+        else:
+            sines = [math.sin(math.radians(v / 2.0)) for v in (lo_2th, hi_2th)]
+            if min(sines) <= 1e-9:
+                return fallback_lo, fallback_hi
+            if "d" in x_mode:
+                ends = tuple(lam / (2.0 * sv) for sv in sines)
+            elif "1/Q" in x_mode:
+                ends = tuple(lam / (4.0 * math.pi * sv) for sv in sines)
+            else:
+                return fallback_lo, fallback_hi
+        return min(ends), max(ends)
 
     def _ds_lambda(self, ds):
         """The wavelength to use for this specific dataset's own physics
@@ -7324,7 +7429,10 @@ class XRDOriginPro(QMainWindow):
         with np.errstate(invalid='ignore', divide='ignore'):
             plot_x = np.degrees(2.0 * np.arcsin(np.clip(lam / (2.0 * db_d), -1, 1)))
         xlim = self.ax.get_xlim()
-        is_valid_range = (plot_x > xlim[0]) & (plot_x < xlim[1])
+        sel_lo, sel_hi = self._measured_x_bounds(
+            self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None,
+            "2θ", lam, xlim[0], xlim[1])
+        is_valid_range = ((plot_x > max(xlim[0], sel_lo)) & (plot_x < min(xlim[1], sel_hi)))
         if np.any(is_valid_range):
             x_sticks = plot_x[is_valid_range]
             y_sticks = (db_i[is_valid_range] / 1000.0) * y_max
@@ -9536,6 +9644,18 @@ class XRDOriginPro(QMainWindow):
                     color, y_base = tick_colors[k % len(tick_colors)], - (k + 1) * tick_step
                     owner_ds = next((d for d in self.datasets if id(d) == phase.get("dataset_id")), None)
                     lam_phase = self._ds_lambda(owner_ds)
+                    # Bound the ticks by the range that was actually MEASURED,
+                    # not by the axis limits. A calculated reference pattern
+                    # now runs to 150 degrees 2theta, so a scan ending at,
+                    # say, 131.6 degrees drew a further trail of ticks over
+                    # empty axis beyond its own data -- which says nothing
+                    # about the identification, collides with the phase
+                    # labels at the right-hand edge, and makes a correct
+                    # match look like it predicts reflections that were
+                    # simply never scanned.
+                    tick_lo, tick_hi = self._measured_x_bounds(
+                        owner_ds, x_mode, lam_phase, global_min_x, global_max_x)
+                    tick_lo, tick_hi = max(tick_lo, xlim[0]), min(tick_hi, xlim[1])
                     plot_x = []
                     # No intensity cutoff here: this used to skip any
                     # calculated line under 5% relative intensity (intensity
@@ -9556,13 +9676,34 @@ class XRDOriginPro(QMainWindow):
                             val = d
                         elif "1/Q" in x_mode:
                             val = d / (2.0 * np.pi)
-                        if val is not None and xlim[0] <= val <= xlim[1]:
+                        if val is not None and tick_lo <= val <= tick_hi:
                             plot_x.append(val)
                     if plot_x:
                         self.ax.vlines(x=plot_x, ymin=y_base, ymax=y_base + tick_height, color=color, linewidth=1.5)
                         label_text = phase.get("display_label") or phase["name"]
-                        self.ax.text(0.98, y_base + tick_height / 2, f"{label_text[:25]}", color=color, va='center',
-                                     ha='right', fontsize=9, transform=trans_blended)
+                        # The label shares its row with the phase's own ticks,
+                        # so wherever it goes some reflections may run under
+                        # it. Rather than settle on one compromise, position
+                        # and backing are left to the user: an opaque fill
+                        # hides the few ticks behind the text (they remain in
+                        # the hover tooltip and in exported data), while
+                        # turning it off keeps every tick visible instead.
+                        # The pad is generous because the box has to cover the
+                        # full height of the tick band, not just of the text.
+                        label_x = self.spin_phase_label_x.value()
+                        # Align away from the nearer edge, so the text stays
+                        # inside the axes at either extreme.
+                        label_ha = 'right' if label_x > 0.6 else ('left' if label_x < 0.4 else 'center')
+                        bbox_cfg = None
+                        if self.check_phase_label_bg.isChecked() or self.check_phase_label_border.isChecked():
+                            bbox_cfg = dict(
+                                facecolor=(self.phase_label_bg_color
+                                           if self.check_phase_label_bg.isChecked() else 'none'),
+                                edgecolor=(color if self.check_phase_label_border.isChecked() else 'none'),
+                                linewidth=0.8, pad=4.0)
+                        self.ax.text(label_x, y_base + tick_height / 2, f"{label_text[:25]}", color=color, va='center',
+                                     ha=label_ha, fontsize=9, transform=trans_blended, zorder=5,
+                                     bbox=bbox_cfg)
                         self._phase_tick_regions.append((y_base, y_base + tick_height, phase))
             else:
                 lowest_tick = 0
@@ -9576,6 +9717,13 @@ class XRDOriginPro(QMainWindow):
                     lam_search = self._ds_lambda(self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None)
                     plot_x, plot_y = [], []
                     xlim = self.ax.get_xlim()
+                    # Same reasoning as the confirmed-phase ticks above: a
+                    # preview must not predict reflections outside the range
+                    # the pattern was actually scanned over.
+                    ov_ds = self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None
+                    ov_lo, ov_hi = self._measured_x_bounds(
+                        ov_ds, x_mode, lam_search, global_min_x, global_max_x)
+                    ov_lo, ov_hi = max(ov_lo, xlim[0]), min(ov_hi, xlim[1])
                     for d, intensity in zip(db_d, db_i):
                         val = None
                         if "2θ" in x_mode and d > lam_search / 2.0:
@@ -9584,7 +9732,7 @@ class XRDOriginPro(QMainWindow):
                             val = d
                         elif "1/Q" in x_mode:
                             val = d / (2.0 * np.pi)
-                        if val is not None and xlim[0] <= val <= xlim[1]:
+                        if val is not None and ov_lo <= val <= ov_hi:
                             plot_x.append(val)
                             plot_y.append((intensity / 1000.0) * global_max_y)
                     if plot_x:
