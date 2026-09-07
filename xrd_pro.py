@@ -47,7 +47,7 @@ def setup_error_logging():
         # Qt/CoreGraphics frames.
         faulthandler.enable(file=sys.stderr, all_threads=True)
 
-        print(f"XRD Pro starting...")
+        print("XRD Pro starting...")
         print(f"Python version: {sys.version}")
         print(f"Executable: {sys.executable}")
         print(f"Base directory: {base_dir}")
@@ -70,7 +70,6 @@ import math
 import re
 import shutil
 import subprocess
-import sys
 import time
 import warnings
 from datetime import datetime as dt
@@ -84,9 +83,17 @@ import numpy as np
 import requests
 import sqlite3
 
-from PyQt6.QtCore import Qt, QSettings, QThread, pyqtSignal, QTimer
-from PyQt6.QtGui import QColor, QIcon, QCursor
-from PyQt6.QtWidgets import *
+from PyQt6.QtCore import Qt, QSettings, QThread, QUrl, pyqtSignal, QTimer
+from PyQt6.QtGui import QColor, QCursor, QDesktopServices, QIcon
+from PyQt6.QtWidgets import (
+    QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox,
+    QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
+    QStatusBar, QTabWidget, QTableWidget, QTableWidgetItem, QToolTip,
+    QVBoxLayout, QWidget,
+)
 
 # PdfPages (matplotlib.backends.backend_pdf) is also deferred to its one call site
 # (export_pdf_report): it pulls in fontTools.subset for PDF font embedding, only
@@ -105,6 +112,37 @@ from matplotlib.ticker import AutoMinorLocator
 from scipy.interpolate import CubicSpline, interp1d
 from scipy.optimize import curve_fit
 from scipy.signal import find_peaks, savgol_filter
+
+__version__ = "1.1.0"
+
+# Where the in-app update check looks for new releases. The build workflow
+# attaches one zip per platform to every tagged release, named exactly as
+# UPDATE_ASSET_BY_PLATFORM expects.
+GITHUB_OWNER_REPO = "ffurlanf/xrd-pro"
+GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER_REPO}/releases/latest"
+GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_OWNER_REPO}/releases/latest"
+UPDATE_ASSET_BY_PLATFORM = {
+    "darwin": "XRD_Pro-macOS.zip",
+    "win32": "XRD_Pro-Windows.zip",
+    "linux": "XRD_Pro-Linux.zip",
+}
+
+
+def parse_version(text):
+    """'v1.2.3' / '1.2.3-beta' -> (1, 2, 3) for ordering. Unparseable
+    components sort as 0 rather than raising, so a malformed tag on the
+    release feed can never break the update check."""
+    core = re.split(r'[-+]', str(text).strip().lstrip('vV'), 1)[0]
+    parts = []
+    for chunk in core.split('.')[:3]:
+        try:
+            parts.append(int(chunk))
+        except ValueError:
+            parts.append(0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
 
 try:
     from xrd_pro_final_3 import parse_cif_for_topas
@@ -684,6 +722,22 @@ def _parse_peak_string(s, dtype=np.float64):
         return np.array([], dtype=dtype)
 
 
+# pymatgen's XRDCalculator.get_pattern() defaults to two_theta_range=(0, 90),
+# silently discarding every reflection above 90 degrees 2theta. Every pattern
+# ever compiled into this app's databases (_compile_pattern_job and
+# HklLookupWorker, below) used that default, meaning no experimental peak
+# past 90 degrees could ever match anything, in any database entry,
+# regardless of how correct the identification otherwise was -- confirmed
+# directly on a real Y2O3 pattern where the stored reference for the correct,
+# highest-scoring candidate stopped dead at 89.627 degrees while the
+# experimental data (like most real lab scans -- both datasets used in this
+# app's own manuscript go well past 90) had genuine peaks up to 99.6 degrees.
+# 150 degrees comfortably covers real lab scan ranges (150 degrees and 131.5
+# degrees for the two datasets used to diagnose this) at negligible extra
+# compute cost over the old 90-degree default.
+PATTERN_TWO_THETA_RANGE = (0, 150)
+
+
 def _peaks_to_blob(d_str, i_str, lam):
     d_vals = _parse_peak_string(d_str, dtype=np.float32)
     i_vals = _parse_peak_string(i_str, dtype=np.float32)
@@ -752,7 +806,7 @@ def _compile_pattern_job(args):
 
         # Calculate the diffraction pattern.
         calc = XRDCalculator(wavelength=wavelength)
-        patt = calc.get_pattern(s)
+        patt = calc.get_pattern(s, two_theta_range=PATTERN_TWO_THETA_RANGE)
 
         xs = np.asarray(patt.x, dtype=float)
         ys = np.asarray(patt.y, dtype=float)
@@ -880,6 +934,249 @@ def downsample(x, y, max_points=4000):
     idx = np.linspace(0, len(x) - 1, max_points).astype(int)
     return x[idx], y[idx]
 
+# Threshold and tolerance for candidate-vs-candidate pattern similarity,
+# used by _remove_similar_phases_from_results to clean up pattern-near-
+# duplicate rows (isostructural solid solutions, repeated COD depositions of
+# the same real compound) once the user confirms one of them: validated
+# against a real mixed-lanthanide-oxide search where isostructural solid-
+# solution entries (e.g. Y2O3 vs a Tm-doped Y2O3 deposited as its own COD
+# entry) scored 0.92-0.99 overlap, a structurally-similar-but-distinct
+# sesquioxide (Ho2O3) scored 0.85-0.88, and a chemically unrelated sulfide
+# scored 0.69-0.82 purely from coincidental low-index cubic-lattice overlap
+# -- 0.85 cleanly separates "genuinely near-degenerate pattern" from
+# "coincidentally similar cubic phase".
+CLUSTER_TOL_DEG = 0.15
+CLUSTER_SIMILARITY_THRESHOLD = 0.85
+
+
+def _cluster_top_lines(db_d, db_i, lam, top_n=15):
+    """Extract up to top_n reflections (2theta, intensity normalized to
+    1000) from a candidate's full calculated pattern, for candidate-vs-
+    candidate pattern comparison only -- independent of any experimental
+    data or matching tolerance."""
+    lam_half = lam / 2.0
+    pairs = []
+    for d, i in zip(db_d.tolist(), db_i.tolist()):
+        if not (math.isfinite(d) and math.isfinite(i)) or d <= lam_half or i <= 0:
+            continue
+        ratio = lam / (2.0 * d)
+        ratio = 1.0 if ratio > 1.0 else (-1.0 if ratio < -1.0 else ratio)
+        th2 = math.degrees(2.0 * math.asin(ratio))
+        if not math.isfinite(th2) or th2 <= 0 or th2 >= 180:
+            continue
+        pairs.append((th2, i))
+    if not pairs:
+        return None
+    i_max = max(p[1] for p in pairs)
+    if i_max <= 0:
+        return None
+    top = heapq.nlargest(min(top_n, len(pairs)), pairs, key=lambda t: t[1])
+    scale = 1000.0 / i_max
+    th2_arr = np.asarray([t[0] for t in top], dtype=float)
+    i_arr = np.asarray([t[1] * scale for t in top], dtype=float)
+    return th2_arr, i_arr
+
+
+def _pattern_coverage(th2_x, i_x, th2_y, i_y):
+    """Intensity-weighted fraction of pattern X's lines explained by the
+    nearest line in pattern Y within CLUSTER_TOL_DEG."""
+    order_y = np.argsort(th2_y)
+    th2_y_sorted, i_y_sorted = th2_y[order_y], i_y[order_y]
+    w = i_x / np.sum(i_x)
+    pos = np.searchsorted(th2_y_sorted, th2_x)
+    left = np.clip(pos - 1, 0, len(th2_y_sorted) - 1)
+    right = np.clip(pos, 0, len(th2_y_sorted) - 1)
+    dist_l = np.abs(th2_x - th2_y_sorted[left])
+    dist_r = np.abs(th2_x - th2_y_sorted[right])
+    use_r = dist_r < dist_l
+    best_dist = np.where(use_r, dist_r, dist_l)
+    best_idx = np.where(use_r, right, left)
+    strength = np.zeros_like(th2_x)
+    within = best_dist <= CLUSTER_TOL_DEG
+    if np.any(within):
+        matched_i_y = i_y_sorted[best_idx[within]]
+        int_ratio = np.minimum(i_x[within], matched_i_y) / np.maximum(np.maximum(i_x[within], matched_i_y), 1e-9)
+        dist_w = np.exp(-0.5 * (best_dist[within] / (CLUSTER_TOL_DEG / 2.0)) ** 2)
+        strength[within] = int_ratio * dist_w
+    return float(np.sum(w * strength))
+
+
+def _pattern_similarity(lines_a, lines_b):
+    """Symmetric (worst-of-both-directions) pattern similarity in [0,1].
+    Taking the minimum of both directions keeps a complex/low-symmetry
+    pattern that happens to contain a simpler one's lines (plus many extra
+    ones of its own) from being flagged as a near-duplicate of it."""
+    th2_a, i_a = lines_a
+    th2_b, i_b = lines_b
+    cov_ab = _pattern_coverage(th2_a, i_a, th2_b, i_b)
+    cov_ba = _pattern_coverage(th2_b, i_b, th2_a, i_a)
+    return min(cov_ab, cov_ba)
+
+
+def _is_doped_formula(name):
+    """A fractional (non-integer) subscript is the standard signature of a
+    non-stoichiometric solid-solution/doped composition as refined and
+    deposited in COD (e.g. "Y30.4008Tm1.5992O48", "Fe2.668Cu1.332S1") --
+    validated against the real database, where ideally stoichiometric
+    compounds (Al2O3, Y2O3, NaCl, TiO2, ...) are uniformly written with
+    integer subscripts. No chemistry knowledge of the sample is needed for
+    this check, only the candidate's own formula string."""
+    formula = name.split(" - ")[-1] if " - " in name else name
+    formula = re.sub(r'\s*\[ID\s+\d+\]', '', formula)
+    return bool(re.search(r'\d*\.\d+', formula))
+
+
+# Column names accepted when reading a CIF (and its entry id) out of a
+# reference database. Only names on these lists are ever interpolated into a
+# query, so a database file from an untrusted source cannot inject SQL through
+# a maliciously named column.
+_CIF_COLUMN_CANDIDATES = ('cif', 'cif_text', 'cif_txt', 'cifdata', 'cif_content', 'contents')
+_ID_COLUMN_CANDIDATES = ('id', 'codid', 'cod_id', 'entryid', 'entry_id', 'cod')
+
+COD_CIF_MIRRORS = (
+    "https://www.crystallography.net/cod/{cod_id}.cif",
+    "https://qiserver.ugr.es/cod/{cod_id}.cif",
+)
+
+# --- Inverted line index -------------------------------------------------
+# Search-match without it re-derives 2theta for every line of every entry on
+# every search: ~10^8 Python-level iterations over a 500k-entry database,
+# measured at 92 s per search. The index answers "which entries have a strong
+# line near this d-spacing" instead, so only entries that actually share lines
+# with the experimental pattern are ever loaded and scored -- the same search
+# then takes 2.6 s, with identical results. This mirrors the classic
+# Hanawalt/Fink search indexes of established search-match packages.
+#
+# d-spacing is the key rather than 2theta because it is wavelength-independent:
+# one index serves searches run with any radiation.
+LINE_INDEX_D_BUCKET = 0.002          # angstroms per bucket
+LINE_INDEX_D_SCALE = 1.0 / LINE_INDEX_D_BUCKET
+LINE_INDEX_LINES_PER_ENTRY = 12      # Hanawalt classically uses the 8 strongest
+
+
+def ensure_line_index_schema(cur):
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS line_index ("
+        " d_key INTEGER NOT NULL, entry_id INTEGER NOT NULL, rel_i INTEGER NOT NULL)"
+    )
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_line_index_dkey ON line_index(d_key)")
+
+
+def index_entry_lines(cur, entry_id, d_vals, i_vals):
+    """Add (or refresh) one entry's strongest lines in the search index."""
+    try:
+        d = np.asarray(d_vals, dtype=float)
+        i = np.asarray(i_vals, dtype=float)
+        good = np.isfinite(d) & np.isfinite(i) & (d > 0.3) & (d < 60.0) & (i > 0)
+        d, i = d[good], i[good]
+        if d.size == 0:
+            return
+        i_max = float(i.max())
+        if i_max <= 0:
+            return
+        if d.size > LINE_INDEX_LINES_PER_ENTRY:
+            keep = np.argpartition(i, -LINE_INDEX_LINES_PER_ENTRY)[-LINE_INDEX_LINES_PER_ENTRY:]
+            d, i = d[keep], i[keep]
+        keys = np.rint(d * LINE_INDEX_D_SCALE).astype(int).tolist()
+        rel = np.rint(i / i_max * 1000.0).astype(int).tolist()
+        cur.execute("DELETE FROM line_index WHERE entry_id = ?", (int(entry_id),))
+        cur.executemany(
+            "INSERT INTO line_index (d_key, entry_id, rel_i) VALUES (?, ?, ?)",
+            [(k, int(entry_id), r) for k, r in zip(keys, rel)],
+        )
+    except Exception:
+        # A missing index only costs speed, never correctness: search-match
+        # falls back to the full scan when it finds no usable index.
+        pass
+
+
+def database_has_line_index(db_path):
+    """True when this database carries a populated search index."""
+    try:
+        conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True, timeout=2.0)
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='line_index' LIMIT 1")
+            if cur.fetchone() is None:
+                return False
+            cur.execute("SELECT 1 FROM line_index LIMIT 1")
+            return cur.fetchone() is not None
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def fetch_cif_from_cod(cod_id, timeout=20):
+    """Download one entry's CIF from COD, falling back to the Granada mirror.
+
+    crystallography.net alone was observed to fail a large fraction of
+    requests under sustained load, which is why CODIncrementalUpdaterWorker
+    already carries the same qiserver.ugr.es fallback.
+    """
+    if not cod_id:
+        return None
+    for template in COD_CIF_MIRRORS:
+        try:
+            r = requests.get(template.format(cod_id=cod_id), timeout=timeout)
+            if r.ok and 'data_' in r.text[:2000]:
+                return r.text
+        except Exception:
+            continue
+    return None
+
+
+def load_cif_from_local_dbs(db_paths, cod_id):
+    """Return the cached CIF text for an entry from the first reference
+    database that has one, or None. Databases are opened read-only so a
+    concurrent write (a running COD sync, say) can never be disturbed."""
+    if not db_paths or not cod_id:
+        return None
+
+    for db_path in db_paths:
+        if not db_path or not os.path.exists(db_path):
+            continue
+        conn = None
+        try:
+            uri = f"file:{os.path.abspath(db_path)}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            cur = conn.cursor()
+            try:
+                cur.execute("PRAGMA query_only = ON")
+                cur.execute("PRAGMA busy_timeout = 1500")
+            except Exception:
+                pass
+
+            cur.execute("PRAGMA table_info(id)")
+            by_lower = {r[1].lower(): r[1] for r in cur.fetchall()}
+
+            cif_col = next((by_lower[c] for c in _CIF_COLUMN_CANDIDATES if c in by_lower), None)
+            if not cif_col:
+                continue
+
+            id_cols = [by_lower[c] for c in _ID_COLUMN_CANDIDATES if c in by_lower]
+            if id_cols:
+                where = ' OR '.join(f'{c} = ?' for c in id_cols)
+                params = [str(cod_id)] * len(id_cols)
+            else:
+                where = 'rowid = ?'
+                params = [str(cod_id)]
+
+            cur.execute(f"SELECT {cif_col} FROM id WHERE {where} LIMIT 1", params)
+            row = cur.fetchone()
+            if row and row[0] and 'data_' in str(row[0])[:2000]:
+                return row[0]
+        except Exception:
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return None
+
+
 class SearchMatchWorker(QThread):
     progress = pyqtSignal(str)
     finished_search = pyqtSignal(list, str)
@@ -941,6 +1238,23 @@ class SearchMatchWorker(QThread):
         self.dist_table_list = self.dist_table.tolist()
         self.strong_exp_threshold = max(180.0, float(np.max(self.exp_int_norm)) * 0.22)
         self.match_sigma = max(self.tol_2th / 2.0, 0.03)
+        # Probability that an arbitrary candidate line lands inside one of the
+        # experimental match windows by chance: the windows (+/-tol around
+        # every experimental peak, merged where they overlap) cover this
+        # fraction of the scanned angular range. _final_score subtracts it so
+        # a candidate is scored on its excess over coincidence.
+        span = max(self.exp_max - self.exp_min, 1e-6)
+        window_edges = np.stack([self.exp_2th - self.tol_2th, self.exp_2th + self.tol_2th], axis=1)
+        covered = 0.0
+        cur_lo, cur_hi = window_edges[0]
+        for lo, hi in window_edges[1:]:
+            if lo > cur_hi:
+                covered += cur_hi - cur_lo
+                cur_lo, cur_hi = lo, hi
+            else:
+                cur_hi = max(cur_hi, hi)
+        covered += cur_hi - cur_lo
+        self.p_chance = min(0.85, covered / span)
         self._schema_cache = {}
 
     def stop(self):
@@ -1039,6 +1353,36 @@ class SearchMatchWorker(QThread):
         norm_i_top = np.asarray([t[1] * scale for t in top], dtype=float)
         return th2_top, norm_i_top
 
+    def _full_lines(self, db_d, db_i):
+        """Every stored line of a candidate that falls inside the scanned
+        range, as (2theta, intensity normalised to 1000).
+
+        The screening passes deliberately look at only the strongest ~24
+        lines, which is what makes scanning a 500k-entry database tractable.
+        Final scoring has no such constraint -- it runs on a few hundred
+        shortlisted candidates -- and judging a 100-line low-symmetry phase
+        on a quarter of its pattern systematically understates it against a
+        high-symmetry phase whose whole pattern is only a few lines. Using
+        the full line list here is what separates a real minor phase from a
+        coincidental match.
+        """
+        d = np.asarray(db_d, dtype=float)
+        i = np.asarray(db_i, dtype=float)
+        if d.size == 0 or d.size != i.size:
+            return None
+        with np.errstate(divide='ignore', invalid='ignore'):
+            ratio = np.clip(self.lam / (2.0 * d), -1.0, 1.0)
+            th2 = np.degrees(2.0 * np.arcsin(ratio))
+        ok = (np.isfinite(th2) & np.isfinite(i) & (i > 0)
+              & (th2 >= self.exp_min - 0.75) & (th2 <= self.exp_max + 0.75))
+        th2, i = th2[ok], i[ok]
+        if th2.size < 2:
+            return None
+        i_max = float(i.max())
+        if i_max <= 0:
+            return None
+        return th2, i / i_max * 1000.0
+
     def _coarse_score(self, th2, norm_i):
         # Deliberately pure Python from here down (no numpy), operating on
         # at most ~24 elements: this runs once per candidate row that passes
@@ -1107,11 +1451,29 @@ class SearchMatchWorker(QThread):
             if strength > exp_hit_strength[exp_idx]:
                 exp_hit_strength[exp_idx] = strength
         candidate_coverage = float(np.sum(cand_weights * cand_match_strength))
+        # Corrected for chance: with N experimental peaks each opening a
+        # +/-tol window, a fraction self.p_chance of ANY candidate's lines
+        # falls inside some window purely at random (0.28 for a 145-peak
+        # pattern at 0.1 degrees over a 100-degree range -- not a small
+        # effect). Uncorrected, a high-symmetry phase with a handful of
+        # lines scores near 1.0 on coincidence alone, which is exactly how
+        # spurious cubic phases outranked a real minor phase in a
+        # three-phase mixture benchmark. Rescaling to the excess over chance
+        # leaves a genuine match essentially untouched while collapsing a
+        # coincidental one.
+        candidate_coverage = max(0.0, (candidate_coverage - self.p_chance) / (1.0 - self.p_chance))
         exp_coverage = float(np.sum(self.exp_weights * exp_hit_strength))
         strong_missing = float(np.sum(cand_weights[(~matched) & (norm_i >= 150.0)]))
         strong_exp_mask = self.exp_int_norm >= self.strong_exp_threshold
         unexplained_exp = float(np.sum(self.exp_weights[strong_exp_mask] * (1.0 - exp_hit_strength[strong_exp_mask])))
-        match_balance = min(matched_count / max(min(th2.size, self.exp_2th.size), 1), 1.0)
+        # How much independent evidence supports this candidate. Coverage
+        # terms are fractions and so are blind to sample size: five matched
+        # lines out of five looks identical to forty out of forty. The
+        # number of matched reflections is a primary term of the figures of
+        # merit used by established search-match packages for exactly that
+        # reason. Saturating, so a rich pattern is not rewarded without
+        # bound.
+        evidence = 1.0 - math.exp(-matched_count / 8.0)
         top_cand_idx = int(np.argmax(norm_i))
         top_exp_idx = int(np.argmax(self.exp_int_norm))
         top_bonus = 0.0
@@ -1119,8 +1481,84 @@ class SearchMatchWorker(QThread):
         if top_dist <= self.tol_2th:
             top_int_ratio = min(norm_i[top_cand_idx], self.exp_int_norm[top_exp_idx]) / max(norm_i[top_cand_idx], self.exp_int_norm[top_exp_idx], 1e-9)
             top_bonus = 0.06 * top_int_ratio
-        score = (0.58 * candidate_coverage + 0.27 * exp_coverage + 0.15 * match_balance - 0.30 * strong_missing - 0.18 * unexplained_exp + top_bonus)
+        score = (0.50 * candidate_coverage + 0.24 * exp_coverage + 0.20 * evidence
+                 - 0.30 * strong_missing - 0.18 * unexplained_exp + top_bonus)
         return max(0.0, min(score, 1.0)) * 100.0
+
+
+    def _indexed_candidate_ids(self, conn, limit=6000):
+        """Entry ids worth scoring, from the inverted line index.
+
+        Without the index every search re-derives 2theta for every line of
+        every entry -- ~10^8 Python-level iterations over a 500k-entry
+        database. The index (see build_line_index.py) instead answers "which
+        entries have a strong line near this d-spacing", so only entries that
+        share lines with the experimental pattern are ever loaded. Returns
+        None when the database has no index, in which case the caller falls
+        back to the full scan.
+
+        Candidates are ranked by the summed product of the experimental
+        peak's intensity and the matching reference line's, so an entry that
+        matches several strong peaks outranks one brushing a single weak one.
+        """
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='line_index' LIMIT 1")
+            if cur.fetchone() is None:
+                return None
+        except Exception:
+            return None
+
+        d_scale = 500.0  # 0.002 A buckets, matching build_line_index.py
+        half_tol_rad = math.radians(self.tol_2th / 2.0)
+        windows = []
+        for th2, inten in zip(self.exp_2th.tolist(), self.exp_int_norm.tolist()):
+            theta = math.radians(th2 / 2.0)
+            sin_t = math.sin(theta)
+            if sin_t <= 1e-6:
+                continue
+            d = self.lam / (2.0 * sin_t)
+            if not (self.d_min <= d <= self.d_max):
+                continue
+            # d = lam / (2 sin(theta))  =>  |dd| = d * cot(theta) * |dtheta|
+            tan_t = math.tan(theta)
+            delta_d = abs(d / tan_t) * half_tol_rad if tan_t > 1e-9 else d
+            delta_d = min(delta_d, 0.5)
+            windows.append((
+                int(math.floor((d - delta_d) * d_scale)),
+                int(math.ceil((d + delta_d) * d_scale)),
+            ))
+        if not windows:
+            return set()
+
+        # Ranked by how much of the CANDIDATE's own strong-line set is present
+        # in the data, deliberately not weighted by how tall the matching
+        # experimental peaks are. A minor phase matches only weak peaks by
+        # definition, so weighting by experimental intensity discriminates
+        # against exactly the phases that are hardest to find -- measured
+        # directly: a 15%-weight TiO2 in a three-phase mixture fell outside
+        # the 6000-candidate shortlist entirely under intensity weighting,
+        # and is recovered without it.
+        #
+        # One aggregate query rather than a lookup per experimental peak:
+        # matching a 145-peak pattern touches millions of index rows, and
+        # summing them per entry inside SQLite avoids materialising every one
+        # of them as a Python tuple (measured ~4x faster than accumulating
+        # into a dict here).
+        values_sql = ",".join(["(?,?)"] * len(windows))
+        params = [v for w in windows for v in w]
+        params.append(int(limit))
+        try:
+            cur.execute(
+                f"WITH ew(lo, hi) AS (VALUES {values_sql}) "
+                "SELECT li.entry_id, SUM(li.rel_i) AS s "
+                "FROM ew JOIN line_index li ON li.d_key BETWEEN ew.lo AND ew.hi "
+                "GROUP BY li.entry_id ORDER BY s DESC LIMIT ?",
+                params,
+            )
+            return {row[0] for row in cur.fetchall()}
+        except Exception:
+            return None
 
     def _fast_search_blob(self, conn, db_pfx, exp_peaks):
         shortlist = []
@@ -1130,10 +1568,24 @@ class SearchMatchWorker(QThread):
         id_expr = schema['id']
         formula_expr = schema['formula'] or "''"
         name_expr = schema['name'] or "''"
-        cur.execute(
-            f"SELECT {id_expr}, {formula_expr}, {name_expr}, peaks_blob "
-            "FROM id WHERE peaks_blob IS NOT NULL"
-        )
+
+        candidate_ids = self._indexed_candidate_ids(conn)
+        if candidate_ids is not None:
+            if not candidate_ids:
+                return []
+            self.progress.emit(
+                f"Indexed search on {db_pfx}: {len(candidate_ids)} candidates to score"
+            )
+            id_list = ",".join(str(int(i)) for i in candidate_ids)
+            cur.execute(
+                f"SELECT {id_expr}, {formula_expr}, {name_expr}, peaks_blob "
+                f"FROM id WHERE {id_expr} IN ({id_list}) AND peaks_blob IS NOT NULL"
+            )
+        else:
+            cur.execute(
+                f"SELECT {id_expr}, {formula_expr}, {name_expr}, peaks_blob "
+                "FROM id WHERE peaks_blob IS NOT NULL"
+            )
         d_min, d_max = self.d_min, self.d_max
         th_lo, th_hi = self.exp_min - 0.75, self.exp_max + 0.75
         for step, row in enumerate(cur, start=1):
@@ -1166,13 +1618,33 @@ class SearchMatchWorker(QThread):
             # numpy's per-call dispatch overhead dominates actual compute
             # time on arrays this small (same tradeoff as _coarse_score,
             # see its comment).
+            #
+            # The blob's 3rd column is a 2theta value frozen in at compile
+            # time using whatever wavelength the database was built with
+            # (always Cu Kalpha1, 1.54056 A, for anything produced by this
+            # app's own COD sync). It is intentionally ignored here and
+            # recomputed fresh from the wavelength-independent d-spacing
+            # (column 1) using self.lam -- the wavelength actually selected
+            # for THIS search. Using the stale stored value instead silently
+            # broke every search run with any radiation other than Cu Kalpha1
+            # (Mo/Co/Ag, or any of the Kalpha weighted-average options): the
+            # mismatch between compile-time and search-time wavelength grows
+            # with angle and pushes genuine matches outside tolerance --
+            # confirmed on a real Y2O3 pattern where several strong lines'
+            # stored-vs-correct 2theta differed by up to 0.095 degrees, more
+            # than the default 0.10-degree matching tolerance itself.
+            lam = self.lam
+            lam_half = lam / 2.0
             filtered = []
-            for d, i, th2 in arr.tolist():
-                if not (math.isfinite(d) and math.isfinite(i) and math.isfinite(th2)):
+            for d, i in zip(d_vals.tolist(), i_vals.tolist()):
+                if not (math.isfinite(d) and math.isfinite(i)):
                     continue
-                if d < d_min or d > d_max:
+                if d < d_min or d > d_max or d <= lam_half:
                     continue
-                if th2 < th_lo or th2 > th_hi:
+                ratio = lam / (2.0 * d)
+                ratio = 1.0 if ratio > 1.0 else (-1.0 if ratio < -1.0 else ratio)
+                th2 = math.degrees(2.0 * math.asin(ratio))
+                if not math.isfinite(th2) or th2 < th_lo or th2 > th_hi:
                     continue
                 filtered.append((d, i, th2))
             if len(filtered) < 3:
@@ -1206,6 +1678,9 @@ class SearchMatchWorker(QThread):
                 heapq.heapreplace(shortlist, payload)
         results = []
         for _, _, display_name, cod_id, db_d, db_i, th2_eval, i_eval in sorted(shortlist, key=lambda item: item[0], reverse=True):
+            full = self._full_lines(db_d, db_i)
+            if full is not None:
+                th2_eval, i_eval = full
             final_score = self._final_score(th2_eval, i_eval)
             if final_score is None or final_score < 12.0:
                 continue
@@ -1273,6 +1748,9 @@ class SearchMatchWorker(QThread):
         for idx, (_, _, display_name, cod_id, db_d, db_i, th2_eval, i_eval) in enumerate(shortlisted, start=1):
             if idx % 50 == 0:
                 self.progress.emit(f"Legacy refine {db_pfx}: {idx}/{total_shortlisted}")
+            full = self._full_lines(db_d, db_i)
+            if full is not None:
+                th2_eval, i_eval = full
             final_score = self._final_score(th2_eval, i_eval)
             if final_score is None or final_score < 12.0:
                 continue
@@ -1334,12 +1812,181 @@ class SearchMatchWorker(QThread):
                         all_results.extend(results)
                 finally:
                     conn.close()
+            # Doped/non-stoichiometric entries (fractional formula subscript,
+            # e.g. "Y30.4008Tm1.5992O48") are dropped outright rather than
+            # merged into a "+N similar patterns" grouping: every candidate
+            # stays individually visible and ranked purely by score, so the
+            # list is never surprising, but a pure composition is never
+            # crowded out of view by an isostructural doped variant that
+            # happens to score fractionally higher on peak position alone.
+            # Falls back to the unfiltered list if that would remove
+            # everything (nothing pure matched at all).
+            pure_results = [r for r in all_results if not _is_doped_formula(r[0])]
+            all_results = pure_results if pure_results else all_results
             all_results.sort(key=lambda x: x[1], reverse=True)
             final_results = all_results[:self.results_limit]
             summary = f"Scanned {db_count} DB(s). Found {len(final_results)} matching phases."
             self.finished_search.emit(final_results, summary)
         except Exception as e:
             self.error.emit(str(e))
+
+
+class UpdateCheckWorker(QThread):
+    """Asks GitHub whether a newer release than this build exists.
+
+    Deliberately read-only: it reports what is available and hands the user a
+    download, and never replaces the running application itself. Swapping a
+    live app bundle out from under itself is the kind of operation that leaves
+    a scientific instrument PC with no working install when it goes wrong, and
+    on macOS it would also invalidate the bundle's signature.
+    """
+    result = pyqtSignal(bool, str, str, str)   # update_available, version, notes, asset_url
+    failed = pyqtSignal(str)
+
+    def __init__(self, current_version, timeout=10):
+        super().__init__()
+        self.current_version = current_version
+        self.timeout = timeout
+        self._is_running = True
+
+    def stop(self):
+        self._is_running = False
+
+    def run(self):
+        try:
+            r = requests.get(
+                GITHUB_LATEST_RELEASE_API,
+                timeout=self.timeout,
+                headers={"Accept": "application/vnd.github+json"},
+            )
+            if r.status_code == 404:
+                # GitHub answers 404 -- not 403 -- for a repository the caller
+                # cannot see, so a private repository and one with no release
+                # yet are indistinguishable from here. Say both rather than
+                # asserting the wrong one.
+                self.failed.emit(
+                    "No public release is available for XRD Pro yet.\n\n"
+                    "This check reads the project's public GitHub releases; it will "
+                    "start working once a release is published there."
+                )
+                return
+            if not r.ok:
+                self.failed.emit(f"GitHub returned HTTP {r.status_code}.")
+                return
+            data = r.json()
+        except Exception as e:
+            self.failed.emit(f"Could not reach GitHub: {e}")
+            return
+
+        if not self._is_running:
+            return
+
+        latest_tag = str(data.get("tag_name") or "").strip()
+        if not latest_tag:
+            self.failed.emit("The latest release has no version tag.")
+            return
+
+        notes = str(data.get("body") or "").strip()
+        wanted = UPDATE_ASSET_BY_PLATFORM.get(sys.platform, "")
+        asset_url = ""
+        for asset in data.get("assets") or []:
+            if str(asset.get("name", "")) == wanted:
+                asset_url = str(asset.get("browser_download_url") or "")
+                break
+
+        newer = parse_version(latest_tag) > parse_version(self.current_version)
+        self.result.emit(newer, latest_tag, notes, asset_url)
+
+
+class LineIndexBuilderWorker(QThread):
+    """Builds the inverted line index for a database that has none.
+
+    Roughly a minute for a 500k-entry database, after which every search on it
+    runs about 35x faster (see the LINE_INDEX_* constants for why).
+    """
+    progress = pyqtSignal(int, int, str)
+    finished_build = pyqtSignal(int, str)
+    error = pyqtSignal(str)
+
+    def __init__(self, db_path):
+        super().__init__()
+        self.db_path = db_path
+        self._is_running = True
+
+    def stop(self):
+        self._is_running = False
+
+    def run(self):
+        conn = None
+        read_conn = None
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=120)
+            cur = conn.cursor()
+            ensure_line_index_schema(cur)
+            cur.execute("DELETE FROM line_index")
+            conn.commit()
+
+            read_conn = sqlite3.connect(self.db_path, timeout=120)
+            count_cur = read_conn.cursor()
+            count_cur.execute("SELECT COUNT(*) FROM id WHERE peaks_blob IS NOT NULL")
+            total = count_cur.fetchone()[0] or 1
+
+            read_cur = read_conn.cursor()
+            read_cur.execute("SELECT id, peaks_blob FROM id WHERE peaks_blob IS NOT NULL")
+
+            batch = []
+            done = 0
+            written = 0
+            for entry_id, blob in read_cur:
+                if not self._is_running:
+                    break
+                done += 1
+                if blob:
+                    try:
+                        arr = np.frombuffer(blob, dtype=np.float32).reshape(-1, 3)
+                        d = arr[:, 0].astype(float)
+                        i = arr[:, 1].astype(float)
+                        good = np.isfinite(d) & np.isfinite(i) & (d > 0.3) & (d < 60.0) & (i > 0)
+                        d, i = d[good], i[good]
+                        if d.size:
+                            i_max = float(i.max())
+                            if i_max > 0:
+                                if d.size > LINE_INDEX_LINES_PER_ENTRY:
+                                    keep = np.argpartition(i, -LINE_INDEX_LINES_PER_ENTRY)[-LINE_INDEX_LINES_PER_ENTRY:]
+                                    d, i = d[keep], i[keep]
+                                keys = np.rint(d * LINE_INDEX_D_SCALE).astype(int).tolist()
+                                rel = np.rint(i / i_max * 1000.0).astype(int).tolist()
+                                batch.extend((k, int(entry_id), r) for k, r in zip(keys, rel))
+                    except Exception:
+                        pass
+                if len(batch) >= 200_000:
+                    cur.executemany("INSERT INTO line_index (d_key, entry_id, rel_i) VALUES (?, ?, ?)", batch)
+                    conn.commit()
+                    written += len(batch)
+                    batch.clear()
+                    self.progress.emit(done, total, f"Indexing patterns: {done:,}/{total:,}")
+            if batch:
+                cur.executemany("INSERT INTO line_index (d_key, entry_id, rel_i) VALUES (?, ?, ?)", batch)
+                conn.commit()
+                written += len(batch)
+
+            if not self._is_running:
+                self.finished_build.emit(0, "Index build cancelled.")
+                return
+
+            self.progress.emit(total, total, "Finalising index...")
+            cur.execute("ANALYZE line_index")
+            conn.commit()
+            self.finished_build.emit(written, f"Search index built: {written:,} lines from {done:,} patterns.")
+        except Exception as e:
+            self.error.emit(str(e))
+        finally:
+            for c in (read_conn, conn):
+                if c is not None:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
 
 
 class TopasExportWorker(QThread):
@@ -1359,85 +2006,6 @@ class TopasExportWorker(QThread):
     def stop(self):
         self._is_running = False
 
-    def _download_cif_from_cod(self, codid):
-        """Download CIF from COD"""
-        if not codid:
-            return None
-
-        urls = [
-            f'https://www.crystallography.net/cod/{codid}.cif',
-            f'https://www.crystallography.net/cod/{int(codid)}.cif' if str(codid).isdigit() else None,
-        ]
-
-        for url in urls:
-            if not url:
-                continue
-            try:
-                r = requests.get(url, timeout=20)
-                if r.ok and 'data_' in r.text[:2000]:
-                    return r.text
-            except Exception:
-                continue
-        return None
-
-    def _load_cif_from_db(self, codid):
-        """Load CIF from local database"""
-        if not self.db_paths or not codid:
-            return None
-
-        for dbpath in self.db_paths:
-            conn = None
-            try:
-                if not dbpath or not os.path.exists(dbpath):
-                    continue
-
-                uri = f"file:{os.path.abspath(dbpath)}?mode=ro"
-                conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-                cur = conn.cursor()
-
-                try:
-                    cur.execute("PRAGMA query_only = ON")
-                    cur.execute("PRAGMA busy_timeout = 1500")
-                except Exception:
-                    pass
-
-                cur.execute("PRAGMA table_info(id)")
-                cols = [r[1] for r in cur.fetchall()]
-                low = {c.lower(): c for c in cols}
-
-                cif_col = None
-                for cand in ['cif', 'cif_text', 'cif_txt', 'cifdata', 'cif_content', 'contents']:
-                    if cand in low:
-                        cif_col = low[cand]
-                        break
-
-                if not cif_col:
-                    conn.close()
-                    continue
-
-                id_cols = [low[k] for k in low if k in ['id', 'codid', 'cod_id', 'entryid', 'entry_id', 'cod']]
-                if id_cols:
-                    where = ' OR '.join([f'{c} = ?' for c in id_cols])
-                    params = [str(codid)] * len(id_cols)
-                else:
-                    where = 'rowid = ?'
-                    params = [str(codid)]
-
-                cur.execute(f"SELECT {cif_col} FROM id WHERE {where} LIMIT 1", params)
-                row = cur.fetchone()
-                conn.close()
-
-                if row and row[0] and 'data_' in str(row[0])[:2000]:
-                    return row[0]
-
-            except Exception:
-                try:
-                    if conn:
-                        conn.close()
-                except Exception:
-                    pass
-                continue
-        return None
 
     def _find_str_file(self, cod_id, name):
         """Find STR file in folders"""
@@ -1492,11 +2060,11 @@ class TopasExportWorker(QThread):
 
                 # Try local DB
                 if codid:
-                    txt = self._load_cif_from_db(codid)
+                    txt = load_cif_from_local_dbs(self.db_paths, codid)
 
                 # Try COD web
                 if not txt and codid:
-                    txt = self._download_cif_from_cod(codid)
+                    txt = fetch_cif_from_cod(codid)
 
                 if txt and 'data_' in txt[:2000]:
                     cif_data[str(codid)] = txt
@@ -1545,75 +2113,10 @@ class HklLookupWorker(QThread):
         # case for it.
         pass
 
-    def _download_cif_from_cod(self, codid):
-        if not codid:
-            return None
-        urls = [
-            f'https://www.crystallography.net/cod/{codid}.cif',
-            f'https://www.crystallography.net/cod/{int(codid)}.cif' if str(codid).isdigit() else None,
-        ]
-        for url in urls:
-            if not url:
-                continue
-            try:
-                r = requests.get(url, timeout=20)
-                if r.ok and 'data_' in r.text[:2000]:
-                    return r.text
-            except Exception:
-                continue
-        return None
-
-    def _load_cif_from_db(self, codid):
-        if not self.db_paths or not codid:
-            return None
-        for dbpath in self.db_paths:
-            conn = None
-            try:
-                if not dbpath or not os.path.exists(dbpath):
-                    continue
-                uri = f"file:{os.path.abspath(dbpath)}?mode=ro"
-                conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-                cur = conn.cursor()
-                try:
-                    cur.execute("PRAGMA query_only = ON")
-                    cur.execute("PRAGMA busy_timeout = 1500")
-                except Exception:
-                    pass
-                cur.execute("PRAGMA table_info(id)")
-                cols = [r[1] for r in cur.fetchall()]
-                low = {c.lower(): c for c in cols}
-                cif_col = None
-                for cand in ['cif', 'cif_text', 'cif_txt', 'cifdata', 'cif_content', 'contents']:
-                    if cand in low:
-                        cif_col = low[cand]
-                        break
-                if not cif_col:
-                    conn.close()
-                    continue
-                id_cols = [low[k] for k in low if k in ['id', 'codid', 'cod_id', 'entryid', 'entry_id', 'cod']]
-                if id_cols:
-                    where = ' OR '.join([f'{c} = ?' for c in id_cols])
-                    params = [str(codid)] * len(id_cols)
-                else:
-                    where = 'rowid = ?'
-                    params = [str(codid)]
-                cur.execute(f"SELECT {cif_col} FROM id WHERE {where} LIMIT 1", params)
-                row = cur.fetchone()
-                conn.close()
-                if row and row[0] and 'data_' in str(row[0])[:2000]:
-                    return row[0]
-            except Exception:
-                try:
-                    if conn:
-                        conn.close()
-                except Exception:
-                    pass
-                continue
-        return None
 
     def run(self):
         try:
-            cif_txt = self._load_cif_from_db(self.cod_id) or self._download_cif_from_cod(self.cod_id)
+            cif_txt = load_cif_from_local_dbs(self.db_paths, self.cod_id) or fetch_cif_from_cod(self.cod_id)
             if not cif_txt or 'data_' not in cif_txt[:2000]:
                 self._safe_emit(self.error, self.cod_id, "CIF not found for hkl lookup.")
                 return
@@ -1628,7 +2131,7 @@ class HklLookupWorker(QThread):
                 s = Structure.from_str(cif_txt, fmt="cif", occupancy_tolerance=1.1)
 
             calc = XRDCalculator(wavelength=self.wavelength)
-            patt = calc.get_pattern(s)
+            patt = calc.get_pattern(s, two_theta_range=PATTERN_TWO_THETA_RANGE)
 
             results = []
             for two_theta, d, hkl_group in zip(patt.x, patt.d_hkls, patt.hkls):
@@ -1664,6 +2167,81 @@ class HklLookupWorker(QThread):
             signal.emit(*args)
         except Exception as e:
             print(f"HklLookupWorker: failed to emit result for {self.cod_id}: {e}")
+
+
+class PhasePreviewWorker(QThread):
+    """Loads a search-match candidate's CIF and reports its actual atom
+    inventory (elements, site count, space group) alongside the formula
+    already shown in the results table, flagging when they disagree.
+    Motivated directly by a real, observed problem: some COD entries'
+    stored chemical_formula field does not always match the atom_site list
+    the deposited structure actually contains, which is otherwise
+    invisible until the phase is confirmed and exported. Shares the exact
+    CIF-loading approach (local DB first, then network) as HklLookupWorker,
+    duplicated here rather than factored out for the same reason that
+    class duplicates it from TopasExportWorker: each is a small, self-
+    contained worker with no shared base class to hang a common
+    implementation off without a larger refactor."""
+    finished_preview = pyqtSignal(str, dict)  # cod_id, info
+    error = pyqtSignal(str, str)  # cod_id, message
+
+    def __init__(self, cod_id, db_formula, db_paths=None):
+        super().__init__()
+        self.cod_id = str(cod_id) if cod_id is not None else ""
+        self.db_formula = db_formula or ""
+        self.db_paths = list(db_paths or [])
+
+    def stop(self):
+        pass
+
+
+    def run(self):
+        try:
+            cif_txt = load_cif_from_local_dbs(self.db_paths, self.cod_id) or fetch_cif_from_cod(self.cod_id)
+            if not cif_txt or 'data_' not in cif_txt[:2000]:
+                self._safe_emit(self.error, self.cod_id, "CIF not found for structure preview.")
+                return
+
+            from pymatgen.core import Structure
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                s = Structure.from_str(cif_txt, fmt="cif", occupancy_tolerance=1.1)
+
+            comp = s.composition
+            # .symbol (not str(el)) strips any oxidation state pymatgen
+            # attached from the CIF's _atom_site_type_symbol values (e.g.
+            # "Y3+", "O2-"): comp.elements holds Species objects whenever the
+            # CIF specifies charges, and str(Species) includes that charge
+            # ("Y3+"), which would never equal the plain "Y" parsed from the
+            # database formula below -- a false mismatch on every
+            # oxidation-state-annotated CIF regardless of whether the two
+            # actually agree.
+            cif_elements = sorted(el.symbol for el in comp.elements)
+
+            sg_match = re.search(r"_(?:symmetry|space_group)_space_group_name_H-M[^\s]*\s+['\"]?([^\n\r'\"]+)", cif_txt)
+            space_group = sg_match.group(1).strip() if sg_match else "?"
+
+            # Same element-extraction pattern _remove_similar_phases_from_results
+            # already uses on formula strings, for consistency.
+            db_elements = set(re.findall(r'[A-Z][a-z]*', self.db_formula))
+            lat = s.lattice
+            info = {
+                'cif_formula': comp.reduced_formula,
+                'elements': cif_elements,
+                'lattice': (lat.a, lat.b, lat.c, lat.alpha, lat.beta, lat.gamma),
+                'space_group': space_group,
+                'mismatch': bool(db_elements) and db_elements != set(cif_elements),
+            }
+            self._safe_emit(self.finished_preview, self.cod_id, info)
+        except Exception as e:
+            self._safe_emit(self.error, self.cod_id, str(e))
+
+    def _safe_emit(self, signal, *args):
+        try:
+            signal.emit(*args)
+        except Exception as e:
+            print(f"PhasePreviewWorker: failed to emit result for {self.cod_id}: {e}")
 
 
 class LocalCIFBuilderWorker(QThread):
@@ -1785,6 +2363,20 @@ class DBPatternEnricherWorker(QThread):
         return None
 
     def needs_pattern(self, row, cols):
+        # overwrite means exactly what the "Reprocess entries even if they
+        # already have XRPD patterns" prompt promises: recompute every row,
+        # full stop. The previous version of this check still tried to skip
+        # rows that already had non-empty dvalue/intensita text -- which, on
+        # any database that has gone through the normal compile pipeline, is
+        # every single row, since that pipeline always fills both alongside
+        # peaks_blob. That made "overwrite" silently do nothing on a fully
+        # populated database (confirmed directly: 525,329 of 525,329 rows in
+        # the real database have non-empty dvalue/intensita), which is
+        # exactly the case that matters most -- e.g. recompiling the whole
+        # database after widening PATTERN_TWO_THETA_RANGE.
+        if self.overwrite:
+            return True
+
         lookup = {c.lower(): i for i, c in enumerate(cols)}
         h_idx = lookup.get("has_pattern")
         flag = 0
@@ -1805,16 +2397,7 @@ class DBPatternEnricherWorker(QThread):
         d_ok = bool(d_idx is not None and str(row[d_idx] or "").strip() != "")
         b_ok = bool(b_idx is not None and row[b_idx])
         already_has_pattern = d_ok or b_ok
-
-        if not self.overwrite:
-            return flag == 0 and not already_has_pattern
-        if flag in (0, 2):
-            return not already_has_pattern
-        i_idx = lookup.get("intensita")
-        i_ok = False
-        if i_idx is not None:
-            i_ok = str(row[i_idx] or "").strip() != ""
-        return not (d_ok and i_ok)
+        return flag == 0 and not already_has_pattern
 
     def has_local_cif_in_row(self, row, cols):
         lookup = {c.lower(): i for i, c in enumerate(cols)}
@@ -2058,7 +2641,13 @@ class RadiationDialog(QDialog):
         lay.addWidget(QLabel("Confirm the radiation source:"))
         form = QFormLayout()
         self.combo_rad = QComboBox()
-        self.combo_rad.addItems(["Cu Kα1 (1.54056 Å)", "Mo Kα1 (0.70930 Å)", "Co Kα1 (1.78896 Å)", "Ag Kα1 (0.55941 Å)", "User Defined"])
+        self.combo_rad.addItems([
+            "Cu Kα1 (1.54056 Å)", "Cu Kα (1.54184 Å, weighted avg)",
+            "Mo Kα1 (0.70930 Å)", "Mo Kα (0.71073 Å, weighted avg)",
+            "Co Kα1 (1.78896 Å)", "Co Kα (1.79026 Å, weighted avg)",
+            "Ag Kα1 (0.55941 Å)", "Ag Kα (0.56088 Å, weighted avg)",
+            "User Defined",
+        ])
         self.spin_lambda = QDoubleSpinBox()
         self.spin_lambda.setDecimals(5)
         self.spin_lambda.setRange(0.01, 10.0)
@@ -2422,6 +3011,7 @@ class CODIncrementalUpdaterWorker(QThread):
                 interleaved[:, 2] = th2_vals
                 blob = interleaved.tobytes()
                 cur.execute("UPDATE id SET peaks_blob = ? WHERE rowid = ?", (blob, new_rowid))
+                index_entry_lines(cur, cod_id, d_vals, i_vals)
         return True
 
     def _record_failed(self, conn, cod_id, reason="unknown"):
@@ -3039,7 +3629,7 @@ class XRDOriginPro(QMainWindow):
         """Initialize the main window and all components."""
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle("XRD Pro - Advanced Phase & Microstructure Analysis")
+        self.setWindowTitle(f"XRD Pro {__version__} - Advanced Phase & Microstructure Analysis")
         self.setGeometry(50, 50, 1600, 950)
         self.setAcceptDrops(True)
 
@@ -3053,6 +3643,11 @@ class XRDOriginPro(QMainWindow):
         self._drag_bg_pt = None
         self.overlay_lines = None
         self._last_kinetics_data = None
+        self._peak_crosshair_v = None
+        self._peak_crosshair_h = None
+        self._phase_preview_cache = {}
+        self._phase_preview_workers = []
+        self._current_preview_cod_id = None
 
         # Settings
         self.settings = QSettings("LCCEM", "XRDOriginPro")
@@ -3125,6 +3720,11 @@ class XRDOriginPro(QMainWindow):
             self._startup_stats_worker.finished_stats.connect(self._on_startup_stats_ready)
             self._startup_stats_worker.start()
         self.update_peak_confirmation_banner()
+
+        # Deferred so the window is up and interactive first: the check runs
+        # in its own thread and stays quiet unless a newer release exists.
+        self.update_worker = None
+        QTimer.singleShot(3000, self._maybe_check_updates_on_startup)
 
     # ============================================================
     # UI Helper Methods
@@ -3390,6 +3990,7 @@ class XRDOriginPro(QMainWindow):
         self.table.setColumnWidth(0, 40)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.horizontalHeader().sectionClicked.connect(self.on_header_clicked)
+        self.table.itemSelectionChanged.connect(self._on_file_table_selection_changed)
 
         self.btn_load = QPushButton("Add Files (or Drag & Drop)")
         self.btn_load.clicked.connect(self.load_data)
@@ -3406,8 +4007,13 @@ class XRDOriginPro(QMainWindow):
         f1 = QFormLayout()
 
         self.combo_rad = QComboBox()
-        self.combo_rad.addItems(
-            ["Cu Kα1 (1.54056 Å)", "Mo Kα1 (0.70930 Å)", "Co Kα1 (1.78896 Å)", "Ag Kα1 (0.55941 Å)", "User Defined"])
+        self.combo_rad.addItems([
+            "Cu Kα1 (1.54056 Å)", "Cu Kα (1.54184 Å, weighted avg)",
+            "Mo Kα1 (0.70930 Å)", "Mo Kα (0.71073 Å, weighted avg)",
+            "Co Kα1 (1.78896 Å)", "Co Kα (1.79026 Å, weighted avg)",
+            "Ag Kα1 (0.55941 Å)", "Ag Kα (0.56088 Å, weighted avg)",
+            "User Defined",
+        ])
 
         self.spin_lambda = QDoubleSpinBox()
         self.spin_lambda.setDecimals(5)
@@ -3420,6 +4026,7 @@ class XRDOriginPro(QMainWindow):
         self.combo_xaxis.addItems(["2θ", "d (Interplanar Spacing)", "1/Q"])
         self.combo_xaxis.currentIndexChanged.connect(self.update_plot)
         self.spin_lambda.valueChanged.connect(self.update_plot)
+        self.spin_lambda.valueChanged.connect(self._apply_radiation_to_selected_ds)
 
         f1.addRow("Radiation:", self.combo_rad)
         f1.addRow("λ (Å):", self.spin_lambda)
@@ -3463,6 +4070,15 @@ class XRDOriginPro(QMainWindow):
         self.btn_strip = QPushButton("Strip Kα2 (Rachinger Method)")
         self.btn_strip.clicked.connect(self.apply_ka2_stripping)
 
+        self.spin_zero_shift = QDoubleSpinBox()
+        self.spin_zero_shift.setDecimals(4)
+        self.spin_zero_shift.setRange(-5.0, 5.0)
+        self.spin_zero_shift.setSingleStep(0.001)
+        self.spin_zero_shift.setValue(0.0)
+
+        self.btn_zero_shift = QPushButton("Apply Zero-Shift Correction")
+        self.btn_zero_shift.clicked.connect(self.apply_zero_shift)
+
         self.spin_crop_min = QDoubleSpinBox()
         self.spin_crop_min.setRange(0.0, 180.0)
         self.spin_crop_min.setValue(0.0)
@@ -3495,6 +4111,8 @@ class XRDOriginPro(QMainWindow):
         sf.addRow("", self.btn_sm)
         sf.addRow("Kα2/Kα1 Ratio:", self.spin_ka2_ratio)
         sf.addRow("", self.btn_strip)
+        sf.addRow("Zero-Shift (2θ, °):", self.spin_zero_shift)
+        sf.addRow("", self.btn_zero_shift)
         sf.addRow("Crop Data (2θ):", hl_crop)
         sf.addRow("", self.btn_crop)
         sf.addRow("", self.btn_restore)
@@ -3567,6 +4185,23 @@ class XRDOriginPro(QMainWindow):
         self.spin_peak_prom.setValue(100.0)
         self.spin_peak_prom.setSingleStep(10.0)
         self.spin_peak_prom.valueChanged.connect(self.auto_find_peaks)
+        self.spin_peak_prom.valueChanged.connect(self._sync_prom_slider_from_spin)
+
+        # Log-scale slider covering the same 0.1-10000 range as the spinbox
+        # above: sensitivity is typically tuned by eye against the plot, and
+        # a slider makes that a fast drag instead of repeated typing, but a
+        # LINEAR slider would waste most of its travel on values nobody uses
+        # (the useful range for real patterns is usually 10s-1000s) while
+        # cramming the sensitive low end into a few pixels.
+        self.slider_peak_prom = QSlider(Qt.Orientation.Horizontal)
+        self.slider_peak_prom.setRange(0, 1000)
+        self.slider_peak_prom.setValue(self._prom_to_slider(100.0))
+        self.slider_peak_prom.setToolTip("Drag to scan sensitivity live (log scale)")
+        self.slider_peak_prom.valueChanged.connect(self._sync_prom_spin_from_slider)
+
+        hl_prom = QHBoxLayout()
+        hl_prom.addWidget(self.spin_peak_prom)
+        hl_prom.addWidget(self.slider_peak_prom, 1)
 
         self.spin_peak_min = QDoubleSpinBox()
         self.spin_peak_min.setRange(0.0, 180.0)
@@ -3605,7 +4240,7 @@ class XRDOriginPro(QMainWindow):
         hl_toggles.addWidget(self.check_show_peak_marks)
         hl_toggles.addWidget(self.check_show_peak_labels)
 
-        pf.addRow("Sensitivity:", self.spin_peak_prom)
+        pf.addRow("Sensitivity:", hl_prom)
         pf.addRow("Range (2θ):", hl2)
         pf.addRow("Show on Plot:", hl_toggles)
         pf.addRow(self.btn_auto_peaks)
@@ -3754,6 +4389,14 @@ class XRDOriginPro(QMainWindow):
         self.btn_reset_sync.setStyleSheet("background-color: #F44336; color: white; font-weight: bold;")
         self.btn_reset_sync.clicked.connect(self.reset_sync_checkpoint)
 
+        self.btn_check_updates = QPushButton(f"Check for XRD Pro Updates (v{__version__})")
+        self.btn_check_updates.setStyleSheet("background-color: #455A64; color: white; font-weight: bold;")
+        self.btn_check_updates.setToolTip(
+            "Check GitHub for a newer release of the application itself.\n"
+            "This is separate from updating the reference database."
+        )
+        self.btn_check_updates.clicked.connect(lambda: self.check_for_updates(silent=False))
+
         hl_db = QVBoxLayout()
         hl_db.setSpacing(6)
         # Incremental Update from COD is the most-used action here by far, so
@@ -3767,6 +4410,7 @@ class XRDOriginPro(QMainWindow):
         hl_db.addWidget(self.btn_sync_status)
         hl_db.addWidget(self.btn_reset_sync)
         hl_db.addWidget(self.btn_abort_sync)
+        hl_db.addWidget(self.btn_check_updates)
 
         self.lbl_dbs = QLabel("No DBs loaded")
         self.lbl_dbs.setStyleSheet("color: #555; font-style: italic; font-weight: bold;")
@@ -3810,22 +4454,35 @@ class XRDOriginPro(QMainWindow):
         self.table_matches.horizontalHeader().setStretchLastSection(True)
         self.table_matches.setAutoScroll(False)
         self.table_matches.itemSelectionChanged.connect(self.plot_selected_phase)
+        self.table_matches.itemSelectionChanged.connect(self._update_phase_preview)
 
-        # Button layout for actions
-        btn_layout = QHBoxLayout()
+        self.lbl_phase_preview = QLabel("Select a candidate above to see its actual atom inventory from the CIF.")
+        self.lbl_phase_preview.setWordWrap(True)
+        self.lbl_phase_preview.setMinimumHeight(72)
+        self.lbl_phase_preview.setStyleSheet(
+            "background-color: #f5f5f5; border: 1px solid #ddd; padding: 6px; color: #333;")
+
+        # Button layout for actions. Stacked vertically (not side-by-side)
+        # so each button gets the panel's full width -- side-by-side left
+        # "Skip/Ignore Selected Phase" too narrow for its bold text at
+        # typical side-panel widths, clipping it.
+        btn_layout = QVBoxLayout()
 
         self.btn_confirm_phase = QPushButton("Confirm Selected Phase")
         self.btn_confirm_phase.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;")
+        self.btn_confirm_phase.setMinimumHeight(32)
         self.btn_confirm_phase.clicked.connect(self.confirm_phase)
         btn_layout.addWidget(self.btn_confirm_phase)
 
         self.btn_skip_phase = QPushButton("Skip/Ignore Selected Phase")
         self.btn_skip_phase.setStyleSheet("background-color: #FF9800; color: white; font-weight: bold;")
+        self.btn_skip_phase.setMinimumHeight(32)
         self.btn_skip_phase.clicked.connect(self.skip_phase)
         btn_layout.addWidget(self.btn_skip_phase)
 
         v3.addWidget(QLabel("<b>Possible Matches:</b>"))
         v3.addWidget(self.table_matches)
+        v3.addWidget(self.lbl_phase_preview)
         v3.addLayout(btn_layout)
 
         cv = QVBoxLayout()
@@ -4766,6 +5423,49 @@ class XRDOriginPro(QMainWindow):
         self.spin_lambda.setEnabled("User Defined" in txt)
         if "User Defined" not in txt:
             self.spin_lambda.setValue(float(txt.split("(")[1].split(" ")[0]))
+        self._apply_radiation_to_selected_ds()
+
+    def _apply_radiation_to_selected_ds(self):
+        """Push the Tab 1 radiation/wavelength controls onto whichever
+        dataset row(s) are currently selected in the file table, so each
+        loaded file keeps its own radiation independent of the others (a
+        file measured with Mo and one measured with Cu can be open at the
+        same time, each converting its own d-spacing/2theta correctly)."""
+        if not hasattr(self, 'table'):
+            return
+        rows = sorted(set(idx.row() for idx in self.table.selectedIndexes()))
+        if not rows:
+            return
+        lam = self.spin_lambda.value()
+        rad_index = self.combo_rad.currentIndex()
+        changed = False
+        for r in rows:
+            if 0 <= r < len(self.datasets):
+                self.datasets[r]["lambda"] = lam
+                self.datasets[r]["rad_index"] = rad_index
+                changed = True
+        if changed:
+            self.update_plot_keep_zoom()
+
+    def _on_file_table_selection_changed(self):
+        """Mirror the selected dataset's own radiation/wavelength into the
+        Tab 1 controls, so they show and edit THAT file's setting rather
+        than a single workspace-wide value. With zero or multiple rows
+        selected, the controls are left alone (editing then applies to all
+        of the selected rows via _apply_radiation_to_selected_ds)."""
+        rows = sorted(set(idx.row() for idx in self.table.selectedIndexes()))
+        if len(rows) != 1 or rows[0] >= len(self.datasets):
+            return
+        ds = self.datasets[rows[0]]
+        rad_index = ds.get("rad_index", self.combo_rad.currentIndex())
+        lam = ds.get("lambda", self.spin_lambda.value())
+        self.combo_rad.blockSignals(True)
+        self.spin_lambda.blockSignals(True)
+        self.combo_rad.setCurrentIndex(rad_index)
+        self.spin_lambda.setValue(lam)
+        self.spin_lambda.setEnabled("User Defined" in self.combo_rad.currentText())
+        self.combo_rad.blockSignals(False)
+        self.spin_lambda.blockSignals(False)
 
     # ============================================================
     # Drag and Drop Handlers
@@ -4830,9 +5530,16 @@ class XRDOriginPro(QMainWindow):
         self.table_micro.setRowCount(0)
         self.table_fits.setRowCount(0)
         self.list_confirmed.clear()
-        if self.overlay_lines:
-            self.overlay_lines.remove()
-            self.overlay_lines = None
+        # Not a plain "if set: .remove()" -- update_plot() (called just before
+        # this in remove_data()'s last-dataset path) already clears self.ax,
+        # which detaches this same artist from the axes without going
+        # through its own remove() or resetting this reference. Calling
+        # .remove() again on an already-detached artist is exactly what threw
+        # "NotImplementedError: cannot remove artist" here (reported by a
+        # user, reproduced by that exact sequence). clear_peak_overlay()
+        # already has the right defensive handling for this; reuse it
+        # instead of duplicating a second, unguarded copy of the same logic.
+        self.clear_peak_overlay()
         self.ax.clear()
         self.ax_wh.clear()
         self.figure_insitu.clf()
@@ -4883,7 +5590,7 @@ class XRDOriginPro(QMainWindow):
                 f"e.g. an in-situ/temperature series)."
             )
             btn_series = box.addButton(f"Load Entire Series ({len(expanded_files)} files)", QMessageBox.ButtonRole.AcceptRole)
-            btn_selected = box.addButton(f"Load Only Selected ({len(files)} file{'s' if len(files) != 1 else ''})", QMessageBox.ButtonRole.RejectRole)
+            box.addButton(f"Load Only Selected ({len(files)} file{'s' if len(files) != 1 else ''})", QMessageBox.ButtonRole.RejectRole)
             box.setDefaultButton(btn_series)
             box.exec()
             files_to_load = sorted(list(expanded_files), key=natural_sort_key) if box.clickedButton() is btn_series else sorted(files, key=natural_sort_key)
@@ -4892,21 +5599,27 @@ class XRDOriginPro(QMainWindow):
 
         sorted_files = files_to_load
 
-        # Show radiation dialog if no data loaded
-        if len(self.datasets) == 0:
-            dialog = RadiationDialog()
-            dialog.combo_rad.setCurrentIndex(self.combo_rad.currentIndex())
-            dialog.spin_lambda.setValue(self.spin_lambda.value())
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                idx, lam_val = dialog.get_values()
-                self.combo_rad.blockSignals(True)
-                self.spin_lambda.blockSignals(True)
-                self.combo_rad.setCurrentIndex(idx)
-                self.spin_lambda.setValue(lam_val)
-                self.combo_rad.blockSignals(False)
-                self.spin_lambda.blockSignals(False)
-            else:
-                return
+        # Always confirm radiation for this batch, not just for the very
+        # first load into an empty workspace: different loaded files can
+        # genuinely have been measured with different radiation (e.g. a Cu
+        # dataset and a Mo dataset worked on side by side), and each newly
+        # loaded batch remembers its own choice on ds["lambda"]/ds["rad_index"]
+        # below rather than sharing one workspace-wide value. Seeded with the
+        # current Tab 1 values, so the common case of "same radiation as
+        # before" is just hitting OK.
+        dialog = RadiationDialog()
+        dialog.combo_rad.setCurrentIndex(self.combo_rad.currentIndex())
+        dialog.spin_lambda.setValue(self.spin_lambda.value())
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            batch_rad_index, batch_lam = dialog.get_values()
+            self.combo_rad.blockSignals(True)
+            self.spin_lambda.blockSignals(True)
+            self.combo_rad.setCurrentIndex(batch_rad_index)
+            self.spin_lambda.setValue(batch_lam)
+            self.combo_rad.blockSignals(False)
+            self.spin_lambda.blockSignals(False)
+        else:
+            return
 
         # Check for STOE data
         has_stoe = any(f.lower().endswith('.raw') or f.lower().endswith('.xyd') for f in sorted_files)
@@ -4922,7 +5635,8 @@ class XRDOriginPro(QMainWindow):
                 color = standard_colors[len(self.datasets) % len(standard_colors)]
                 self.datasets.append({
                     "x": data[:, 0], "y": data[:, 1], "y_orig": np.copy(data[:, 1]), "label": name, "color": color,
-                    "peak_x_vals": set(), "bg_anchors": [], "fits": []
+                    "peak_x_vals": set(), "bg_anchors": [], "fits": [],
+                    "lambda": batch_lam, "rad_index": batch_rad_index,
                 })
                 row = self.table.rowCount()
                 self.table.insertRow(row)
@@ -4991,6 +5705,26 @@ class XRDOriginPro(QMainWindow):
         self.combo_search_ds.blockSignals(False)
         self.combo_micro_ds.blockSignals(False)
 
+    def _ds_lambda(self, ds):
+        """The wavelength to use for this specific dataset's own physics
+        (d-spacing/2theta conversion, Ka2 handling, RIR, TOPAS export,
+        search-match, microstructure). Each dataset remembers the radiation
+        selected for it at load time (see process_loaded_files), since
+        different loaded files can genuinely have been measured with
+        different radiation -- falls back to whatever the Tab 1 controls
+        currently show for any dataset loaded before this existed."""
+        return ds.get("lambda", self.spin_lambda.value()) if ds else self.spin_lambda.value()
+
+    def _ds_radiation_text(self, ds):
+        """The Radiation combo box label for this dataset's own recorded
+        choice (e.g. deciding which Kalpha1/Kalpha2 pair or weighted-average
+        applies for Ka2 handling, or which named source a TOPAS export
+        should assume) -- same fallback rationale as _ds_lambda."""
+        if not ds or "rad_index" not in ds:
+            return self.combo_rad.currentText()
+        idx = ds["rad_index"]
+        return self.combo_rad.itemText(idx) if 0 <= idx < self.combo_rad.count() else self.combo_rad.currentText()
+
     def robust_text_parser(self, filepath):
         """Robust parser for various ASCII data formats."""
         try:
@@ -5041,18 +5775,19 @@ class XRDOriginPro(QMainWindow):
         if not self.datasets:
             return
         try:
-            rad_txt = self.combo_rad.currentText()
-            lam1 = self.spin_lambda.value()
             lam2_dict = {"Cu": 1.54439, "Mo": 0.71359, "Co": 1.79285, "Ag": 0.56381}
-            lam2 = next((lam2_dict[k] for k in lam2_dict if k in rad_txt), None)
-            if not lam2:
-                QMessageBox.warning(self, "Not Supported", "Kα2 stripping requires standard radiation.")
-                return
             ratio = self.spin_ka2_ratio.value()
             if ratio == 0.0:
                 return
+            skipped = 0
             for i, ds in enumerate(self.datasets):
                 if not self.is_visible(i):
+                    continue
+                rad_txt = self._ds_radiation_text(ds)
+                lam1 = self._ds_lambda(ds)
+                lam2 = next((lam2_dict[k] for k in lam2_dict if k in rad_txt), None)
+                if not lam2:
+                    skipped += 1
                     continue
                 x_arr, y_arr = ds["x"].flatten(), ds["y"].flatten()
                 y_pure = _rachinger_vectorized(x_arr, y_arr, lam1, lam2, ratio)
@@ -5062,9 +5797,40 @@ class XRDOriginPro(QMainWindow):
                 # do) silently broke "Restore Original Data" for any dataset
                 # that had gone through Kα2 stripping.
                 ds["y"] = y_pure
+            if skipped:
+                QMessageBox.warning(
+                    self, "Not Supported",
+                    f"Kα2 stripping requires a standard Cu/Mo/Co/Ag radiation; skipped {skipped} "
+                    f"visible dataset(s) using a different or user-defined radiation."
+                )
             self.update_plot_keep_zoom()
         except Exception as e:
             QMessageBox.critical(self, "Stripping Error", f"Failed:\n{e}")
+
+    def apply_zero_shift(self):
+        """Correct a diffractometer zero-point (or sample displacement) error
+        by shifting the 2θ axis of visible datasets by a fixed amount."""
+        if not self.datasets:
+            return
+        shift = self.spin_zero_shift.value()
+        if shift == 0.0:
+            return
+        for i, ds in enumerate(self.datasets):
+            if not self.is_visible(i):
+                continue
+            if "x_orig" not in ds:
+                ds["x_orig"] = np.copy(ds["x"])
+            ds["x"] = ds["x"] - shift
+            if "bg_anchors" in ds:
+                ds["bg_anchors"] = [(x - shift, y) for x, y in ds["bg_anchors"]]
+            if "peak_x_vals" in ds:
+                ds["peak_x_vals"] = set(x - shift for x in ds["peak_x_vals"])
+            if "fits" in ds:
+                for f in ds["fits"]:
+                    f["x0"] = f["x0"] - shift
+            if "current_bg_line" in ds:
+                del ds["current_bg_line"]
+        self.update_plot_keep_zoom()
 
     def apply_crop(self):
         """Crop data to specified 2θ range."""
@@ -5212,11 +5978,72 @@ class XRDOriginPro(QMainWindow):
         else:
             QMessageBox.warning(self, "Missing Data", "Please fit a background line first.")
 
+    # (h1, h2) Kalpha1/Kalpha2 wavelengths, matching apply_ka2_stripping's own
+    # lam2_dict exactly -- shared here so the Kalpha2-echo prediction below
+    # uses the same physical constants as actual Kalpha2 stripping.
+    KALPHA_PAIRS = {"Cu": (1.54056, 1.54439), "Mo": (0.70930, 0.71359), "Co": (1.78896, 1.79285), "Ag": (0.55941, 0.56381)}
+
+    def _kalpha2_echo_positions(self, peak_positions, lam1, lam2, tol_deg=0.10):
+        """Given detected 2theta positions from data measured with an
+        unresolved-doublet source (i.e. NOT Kalpha2-stripped), predicts where
+        each peak's Kalpha2 "echo" would fall (Bragg's law: sin(theta2) =
+        (lam2/lam1)*sin(theta1), same relation _rachinger_vectorized uses in
+        the other direction) and returns the subset of peak_positions that
+        land close enough to one of those predictions to be that echo rather
+        than an independent reflection. Only ever removes an ALREADY-
+        DETECTED peak from automatic detection -- ds["peak_x_vals"] is a
+        plain set the user can still add to by hand afterward, so a genuine
+        reflection that happens to coincide with a predicted Kalpha2 position
+        is never permanently blocked, only skipped by the automatic pass."""
+        positions = sorted(peak_positions)
+        echoes = set()
+        for p1 in positions:
+            sin_th2 = (lam2 / lam1) * np.sin(np.radians(p1 / 2.0))
+            if sin_th2 > 1.0:
+                continue
+            predicted_p2 = np.degrees(2.0 * np.arcsin(sin_th2))
+            for p2 in positions:
+                if p2 <= p1 or p2 in echoes:
+                    continue
+                if abs(p2 - predicted_p2) <= tol_deg:
+                    echoes.add(p2)
+        return echoes
+
+    _PROM_LOG_MIN = -1.0  # log10(0.1), matches spin_peak_prom's minimum
+    _PROM_LOG_MAX = 4.0   # log10(10000.0), matches spin_peak_prom's maximum
+    _PROM_SLIDER_STEPS = 1000
+
+    def _prom_to_slider(self, value):
+        value = max(0.1, min(10000.0, value))
+        t = (math.log10(value) - self._PROM_LOG_MIN) / (self._PROM_LOG_MAX - self._PROM_LOG_MIN)
+        return int(round(t * self._PROM_SLIDER_STEPS))
+
+    def _slider_to_prom(self, slider_val):
+        t = slider_val / self._PROM_SLIDER_STEPS
+        return 10 ** (self._PROM_LOG_MIN + t * (self._PROM_LOG_MAX - self._PROM_LOG_MIN))
+
+    def _sync_prom_slider_from_spin(self, value):
+        target = self._prom_to_slider(value)
+        if self.slider_peak_prom.value() != target:
+            self.slider_peak_prom.blockSignals(True)
+            self.slider_peak_prom.setValue(target)
+            self.slider_peak_prom.blockSignals(False)
+
+    def _sync_prom_spin_from_slider(self, slider_val):
+        prom = self._slider_to_prom(slider_val)
+        if abs(self.spin_peak_prom.value() - prom) > 1e-6:
+            self.spin_peak_prom.blockSignals(True)
+            self.spin_peak_prom.setValue(prom)
+            self.spin_peak_prom.blockSignals(False)
+            self.auto_find_peaks()
+
     def auto_find_peaks(self):
         """Automatically find peaks in the visible datasets."""
         if not self.datasets:
             return
         prom, search_min, search_max = self.spin_peak_prom.value(), self.spin_peak_min.value(), self.spin_peak_max.value()
+        rad_txt = self.combo_rad.currentText()
+        kalpha_element = next((el for el in self.KALPHA_PAIRS if el in rad_txt), None) if "weighted avg" in rad_txt else None
         for i, ds in enumerate(self.datasets):
             if not self.is_visible(i):
                 continue
@@ -5227,7 +6054,18 @@ class XRDOriginPro(QMainWindow):
             range_mask = (x_raw >= search_min) & (x_raw <= search_max)
             x_search, y_search = x_raw[range_mask], y_val[range_mask]
             peaks_idx, _ = find_peaks(y_search, prominence=prom)
-            ds["peak_x_vals"] = set(x_search[peaks_idx])
+            peak_positions = x_search[peaks_idx]
+            if kalpha_element is not None:
+                # A "weighted avg" radiation means this data was NOT
+                # Kalpha2-stripped, so at higher 2theta the doublet can be
+                # resolved enough that the prominence-based finder above
+                # reports the Kalpha2 satellite as its own separate peak
+                # right next to the real (Kalpha1) one.
+                lam1, lam2 = self.KALPHA_PAIRS[kalpha_element]
+                echoes = self._kalpha2_echo_positions(peak_positions, lam1, lam2)
+                if echoes:
+                    peak_positions = [p for p in peak_positions if p not in echoes]
+            ds["peak_x_vals"] = set(peak_positions)
         self.update_plot_keep_zoom()
 
     def clear_all_peaks(self):
@@ -5275,7 +6113,7 @@ class XRDOriginPro(QMainWindow):
 
     def _get_search_match_peaks(self, ds):
         """Get peaks formatted for Search-Match."""
-        lam = self.spin_lambda.value()
+        lam = self._ds_lambda(ds)
         x_raw = ds["current_x_raw"] if "current_x_raw" in ds else ds["x"]
         if self.check_apply_bg.isChecked() and "current_bg_subtracted_y" in ds:
             y_val = np.asarray(ds["current_bg_subtracted_y"], dtype=float)
@@ -5315,14 +6153,20 @@ class XRDOriginPro(QMainWindow):
             return QMessageBox.information(self, "No Peaks", "Peak extraction did not produce valid search peaks.")
         ds["extracted_d_spacings"] = []
         self.table_extracted_peaks.setRowCount(0)
-        for twotheta, d_space, intensity, rel_int in peaks_data:
+        explained = self._peaks_explained_by_confirmed(peaks_data, ds)
+        for (twotheta, d_space, intensity, rel_int), is_explained in zip(peaks_data, explained):
             ds["extracted_d_spacings"].append((d_space, rel_int))
             row = self.table_extracted_peaks.rowCount()
             self.table_extracted_peaks.insertRow(row)
-            self.table_extracted_peaks.setItem(row, 0, QTableWidgetItem(f"{twotheta:.3f}"))
-            self.table_extracted_peaks.setItem(row, 1, QTableWidgetItem(f"{d_space:.4f}"))
-            self.table_extracted_peaks.setItem(row, 2, QTableWidgetItem(f"{intensity:.1f}"))
-            self.table_extracted_peaks.setItem(row, 3, QTableWidgetItem(f"{rel_int:.1f}"))
+            items = [
+                QTableWidgetItem(f"{twotheta:.3f}"), QTableWidgetItem(f"{d_space:.4f}"),
+                QTableWidgetItem(f"{intensity:.1f}"), QTableWidgetItem(f"{rel_int:.1f}"),
+            ]
+            for col, item in enumerate(items):
+                if is_explained:
+                    item.setBackground(QColor("#E0E0E0"))
+                    item.setToolTip("Already accounted for by a confirmed phase -- excluded from the next Run Search.")
+                self.table_extracted_peaks.setItem(row, col, item)
 
     def _reset_search_match_button(self):
         """Reset the Search-Match button to default state."""
@@ -5392,6 +6236,215 @@ class XRDOriginPro(QMainWindow):
         self.statusBar().showMessage("Search-Match failed.", 5000)
         QMessageBox.warning(self, "Search Error", f"An error occurred:\n{err_msg}")
 
+    def _peaks_explained_by_confirmed(self, peaks_data, ds):
+        """Mark which of this dataset's extracted (2theta, d, intensity,
+        rel_int) peaks are already accounted for by a phase already
+        confirmed for THIS SAME dataset (scoped by dataset_id -- see
+        confirm_phase -- so confirming a phase for one loaded file never
+        suppresses peaks on a different one). This is what turns repeated
+        Run Search calls into the iterative residual search that dedicated
+        multi-phase search-match tools (QualX, Match!, Crystallographica)
+        use for mineral/mixture samples: identify the best phase, confirm
+        it, and only the peaks it does not explain are searched for the
+        next one, rather than re-scanning the full mixed peak list -- which
+        otherwise strongly favors complex, many-line candidates that
+        coincidentally overlap a few peaks from EVERY phase in the mixture
+        over the true, simpler individual phases.
+        Returns a boolean list the same length as peaks_data."""
+        target_id = id(ds)
+        relevant = [p for p in self.confirmed_phases if p.get("dataset_id") == target_id]
+        if not relevant or not peaks_data:
+            return [False] * len(peaks_data)
+        lam = self._ds_lambda(ds)
+        tol = self.spin_2th_tol.value()
+        lam_half = lam / 2.0
+        candidate_th2_lists = []
+        for phase in relevant:
+            d_arr = np.asarray(phase.get("d", []), dtype=float)
+            valid = np.isfinite(d_arr) & (d_arr > lam_half)
+            d_arr = d_arr[valid]
+            if d_arr.size == 0:
+                continue
+            ratio = np.clip(lam / (2.0 * d_arr), -1.0, 1.0)
+            candidate_th2_lists.append(np.degrees(2.0 * np.arcsin(ratio)))
+        explained = []
+        for twotheta, _, _, _ in peaks_data:
+            hit = any(np.any(np.abs(th2_arr - twotheta) <= tol) for th2_arr in candidate_th2_lists)
+            explained.append(hit)
+        return explained
+
+    def check_for_updates(self, silent=False):
+        """Ask GitHub for a newer release.
+
+        `silent` is used for the automatic check at startup: it reports only
+        when there is actually something new, so a normal launch is never
+        interrupted by a dialog (or by a network failure on an offline
+        instrument PC).
+        """
+        if getattr(self, "update_worker", None) is not None and self.update_worker.isRunning():
+            return
+        self._update_silent = silent
+        if not silent:
+            self._show_status("Checking for updates...")
+        self.update_worker = UpdateCheckWorker(__version__)
+        self.update_worker.result.connect(self._on_update_check_result)
+        self.update_worker.failed.connect(self._on_update_check_failed)
+        self.update_worker.start()
+
+    def _on_update_check_failed(self, message):
+        if getattr(self, "_update_silent", False):
+            return
+        self._show_status("Update check failed.", 5000)
+        QMessageBox.information(self, "Check for Updates", message)
+
+    def _on_update_check_result(self, available, version, notes, asset_url):
+        if not available:
+            if getattr(self, "_update_silent", False):
+                return
+            self._show_status("XRD Pro is up to date.", 5000)
+            QMessageBox.information(
+                self, "Check for Updates",
+                f"XRD Pro {__version__} is the latest version."
+            )
+            return
+
+        self._show_status(f"Update available: {version}", 8000)
+        if notes:
+            trimmed = notes if len(notes) <= 1200 else notes[:1200] + "\n..."
+        else:
+            trimmed = "(no release notes provided)"
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Update Available")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"XRD Pro {version} is available (you have {__version__}).")
+        box.setInformativeText(
+            "Your databases, settings and workspace are untouched by an update: "
+            "they live outside the application itself."
+        )
+        box.setDetailedText(trimmed)
+        btn_download = box.addButton("Download", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Release Page", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_download)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked is None or clicked.text() == "Later":
+            return
+        if clicked is btn_download and asset_url:
+            self._download_update(asset_url, version)
+        else:
+            QDesktopServices.openUrl(QUrl(GITHUB_RELEASES_PAGE))
+
+    def _download_update(self, asset_url, version):
+        """Fetch the release archive for this platform into a folder the user
+        chooses, then reveal it. Installing is left to the user: replacing a
+        running application is not something to do behind their back."""
+        suggested = os.path.join(
+            os.path.expanduser("~/Downloads"),
+            UPDATE_ASSET_BY_PLATFORM.get(sys.platform, f"XRD_Pro-{version}.zip"),
+        )
+        target, _ = QFileDialog.getSaveFileName(self, "Save Update Archive", suggested, "Zip archives (*.zip)")
+        if not target:
+            return
+
+        QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+        self._show_status(f"Downloading XRD Pro {version}...")
+        try:
+            with requests.get(asset_url, timeout=60, stream=True) as r:
+                r.raise_for_status()
+                total = int(r.headers.get("content-length") or 0)
+                written = 0
+                with open(target, "wb") as fh:
+                    for chunk in r.iter_content(chunk_size=1 << 20):
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        written += len(chunk)
+                        if total:
+                            self._show_status(
+                                f"Downloading XRD Pro {version}: {100 * written // total}%"
+                            )
+                        QApplication.processEvents()
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            self._show_status("Update download failed.", 5000)
+            QMessageBox.warning(self, "Download Failed", f"Could not download the update:\n\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+
+        self._show_status(f"XRD Pro {version} downloaded.", 8000)
+        QMessageBox.information(
+            self, "Download Complete",
+            f"XRD Pro {version} was saved to:\n\n{target}\n\n"
+            "Quit XRD Pro, unzip the archive and replace your current "
+            "installation with the new one."
+        )
+        QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(target)))
+
+    def _maybe_check_updates_on_startup(self):
+        """At most one automatic check per day, and never a dialog unless
+        something new exists."""
+        try:
+            settings = QSettings("LCCEM", "XRDOriginPro")
+            if not settings.value("check_updates_on_startup", True, type=bool):
+                return
+            last = str(settings.value("last_update_check", "") or "")
+            today = dt.now().date().isoformat()
+            if last == today:
+                return
+            settings.setValue("last_update_check", today)
+            self.check_for_updates(silent=True)
+        except Exception:
+            pass
+
+    def _offer_to_build_line_index(self):
+        """Build the search index for any loaded database still missing one.
+
+        Returns False only if the user cancelled out of the whole search.
+        Declining the build is fine -- search-match falls back to the full
+        scan, which is correct, just far slower.
+        """
+        unindexed = [p for p in self.db_paths
+                     if p and os.path.exists(p) and not database_has_line_index(p)]
+        if not unindexed:
+            return True
+        if getattr(self, "_line_index_declined", False):
+            return True
+
+        names = "\n".join(f"  - {os.path.basename(p)}" for p in unindexed)
+        answer = QMessageBox.question(
+            self, "Build Search Index?",
+            f"{'This database has' if len(unindexed) == 1 else 'These databases have'} no search index:\n\n{names}\n\n"
+            "Building it takes about a minute per 500,000 patterns and makes every "
+            "later search-match roughly 35x faster, with identical results.\n\n"
+            "Build it now?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            # Asked once per session; the search still runs, just unindexed.
+            self._line_index_declined = True
+            return True
+
+        for db_path in unindexed:
+            worker = LineIndexBuilderWorker(db_path)
+            worker.progress.connect(
+                lambda done, total, msg: self._show_status(msg)
+            )
+            worker.error.connect(
+                lambda err: QMessageBox.warning(self, "Index Build Failed", err)
+            )
+            self._show_status(f"Building search index for {os.path.basename(db_path)}...")
+            QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+            try:
+                worker.run()  # synchronous: the search depends on its result
+            finally:
+                QApplication.restoreOverrideCursor()
+        self._show_status("Search index ready.", 5000)
+        return True
+
     def run_search_match(self):
         """Run Search-Match against loaded databases."""
         if not self.db_paths:
@@ -5416,10 +6469,47 @@ class XRDOriginPro(QMainWindow):
         if "peak_x_vals" not in ds or not ds["peak_x_vals"]:
             return QMessageBox.information(self, "No Peaks", "No peaks to search. Extract peaks first.")
 
-        exp_2th_array = np.array(list(ds["peak_x_vals"]))
-        exp_int_array = np.array([1.0] * len(exp_2th_array))
+        # Real relative intensities (the same ones shown in the Extracted
+        # Peaks table), not a flat weight of 1.0 for every peak. Treating
+        # every peak as equally significant silently discarded the single
+        # most important signal search-match has for telling a genuine match
+        # from a coincidental one: a candidate that only explains a sample's
+        # weak/minor lines is not nearly as convincing as one that explains
+        # its strongest, most diagnostic reflections. It also unfairly
+        # penalized structurally complex phases (e.g. a low-symmetry cell
+        # with many legitimate weak high-angle reflections) at generous peak
+        # -detection sensitivities, since every extra weak peak they could
+        # not be scored against counted as a fully-weighted miss.
+        peaks_data = self._get_search_match_peaks(ds)
+        if not peaks_data:
+            return QMessageBox.information(self, "No Peaks", "Peak extraction did not produce valid search peaks.")
+
+        if not self._offer_to_build_line_index():
+            return
+
+        explained = self._peaks_explained_by_confirmed(peaks_data, ds)
+        n_confirmed_here = sum(1 for p in self.confirmed_phases if p.get("dataset_id") == id(ds))
+        if n_confirmed_here > 0:
+            residual = [p for p, e in zip(peaks_data, explained) if not e]
+            if not residual:
+                return QMessageBox.information(
+                    self, "All Peaks Explained",
+                    f"All {len(peaks_data)} extracted peaks are already accounted for by the "
+                    f"{n_confirmed_here} phase(s) confirmed for this dataset. Nothing left to search -- "
+                    "add more peaks, or clear a confirmed phase to search its lines again."
+                )
+            search_peaks = residual
+            self._show_status(
+                f"Iterative search: {len(residual)} of {len(peaks_data)} peaks remain unexplained by "
+                f"{n_confirmed_here} confirmed phase(s); searching those.", 4000
+            )
+        else:
+            search_peaks = peaks_data
+
+        exp_2th_array = np.array([p[0] for p in search_peaks])
+        exp_int_array = np.array([p[2] for p in search_peaks])
         tol_2th = self.spin_2th_tol.value()
-        lam = self.spin_lambda.value()
+        lam = self._ds_lambda(ds)
         inc_els = [x for x in self.input_include_els.text().replace(' ', '').split(',') if x]
         exc_els = [x for x in self.input_exclude_els.text().replace(' ', '').split(',') if x]
 
@@ -5460,7 +6550,8 @@ class XRDOriginPro(QMainWindow):
         db_i = np.array(data_tuple[1])
         self.clear_peak_overlay()
         y_max = self.ax.get_ylim()[1]
-        lam = self.spin_lambda.value()
+        search_idx = self.combo_search_ds.currentIndex()
+        lam = self._ds_lambda(self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None)
         with np.errstate(invalid='ignore', divide='ignore'):
             plot_x = np.degrees(2.0 * np.arcsin(np.clip(lam / (2.0 * db_d), -1, 1)))
         xlim = self.ax.get_xlim()
@@ -5506,8 +6597,16 @@ class XRDOriginPro(QMainWindow):
             if phase["name"] == phase_name:
                 return
 
+        # Tagging with the dataset that was actually searched (rather than
+        # applying confirmed phases to every loaded dataset indiscriminately)
+        # is what lets _peaks_explained_by_confirmed correctly scope
+        # iterative residual search to just this sample when more than one
+        # file is loaded at once.
+        search_idx = self.combo_search_ds.currentIndex()
+        dataset_id = id(self.datasets[search_idx]) if 0 <= search_idx < len(self.datasets) else None
+
         # Add to confirmed phases
-        self.confirmed_phases.append({"name": phase_name, "d": db_d, "i": db_i, "cod_id": cod_id})
+        self.confirmed_phases.append({"name": phase_name, "d": db_d, "i": db_i, "cod_id": cod_id, "dataset_id": dataset_id})
         self._start_hkl_lookup(cod_id)
         list_item = QListWidgetItem(phase_name)
         list_item.setData(Qt.ItemDataRole.UserRole, phase_name)
@@ -5536,6 +6635,11 @@ class XRDOriginPro(QMainWindow):
 
         self._keep_zoom = False
         self.update_plot()
+
+        # Refresh the explained/unexplained shading in the Extracted Peaks
+        # table now that a new phase was just confirmed.
+        if self.table_extracted_peaks.rowCount() > 0:
+            self.populate_peak_table()
 
         # Check if all peaks are explained
         self._check_all_peaks_explained()
@@ -5573,7 +6677,9 @@ class XRDOriginPro(QMainWindow):
             return
         if not hasattr(self, '_hkl_workers'):
             self._hkl_workers = []
-        worker = HklLookupWorker(cod_id, db_paths=self.db_paths, wavelength=self.spin_lambda.value())
+        search_idx = self.combo_search_ds.currentIndex()
+        lam = self._ds_lambda(self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None)
+        worker = HklLookupWorker(cod_id, db_paths=self.db_paths, wavelength=lam)
         worker.finished_hkl.connect(self._on_hkl_lookup_finished)
         worker.error.connect(self._on_hkl_lookup_error)
         self._hkl_workers.append(worker)
@@ -5588,6 +6694,77 @@ class XRDOriginPro(QMainWindow):
     def _on_hkl_lookup_error(self, cod_id, message):
         print(f"hkl lookup for {cod_id}: {message}")
         self._hkl_workers = [w for w in getattr(self, '_hkl_workers', []) if w.isRunning()]
+
+    def _update_phase_preview(self):
+        """Load and show the currently-selected search-match candidate's
+        actual atom inventory from its CIF, flagging when it disagrees with
+        the formula shown in the results table -- some COD entries' stored
+        formula does not always match what the deposited structure actually
+        contains, which this surfaces before the phase is confirmed rather
+        than only after export. Cached per COD ID so re-selecting an
+        already-checked candidate is instant; a stale in-flight lookup for a
+        candidate the user has since clicked away from is dropped rather
+        than overwriting the panel (see the cod_id check in the finished/
+        error handlers below)."""
+        selected_items = self.table_matches.selectedItems()
+        if not selected_items:
+            self._current_preview_cod_id = None
+            self.lbl_phase_preview.setText("Select a candidate above to see its actual atom inventory from the CIF.")
+            return
+        phase_name = self.table_matches.item(selected_items[0].row(), 0).text()
+        if phase_name not in self.search_results_memory:
+            return
+        _, _, cod_id = self.search_results_memory[phase_name]
+        if not cod_id:
+            self._current_preview_cod_id = None
+            self.lbl_phase_preview.setText(
+                "No COD identifier for this candidate (e.g. a locally-built entry) -- structure preview unavailable.")
+            return
+        cache_key = str(cod_id)
+        self._current_preview_cod_id = cache_key
+        if cache_key in self._phase_preview_cache:
+            self._render_phase_preview(self._phase_preview_cache[cache_key])
+            return
+        self.lbl_phase_preview.setText(f"Loading structure info for COD {cod_id}...")
+        # Same base-name cleanup _remove_similar_phases_from_results already
+        # applies, so the formula compared against the CIF matches what a
+        # user actually reads in the results table (no "[STA]"/"[ID ...]"
+        # decoration).
+        base_name = re.sub(r'^\[[A-Z]+\]\s*', '', phase_name)
+        base_name = re.sub(r'\s*\[ID\s+\d+\]', '', base_name)
+        db_formula = base_name.split(" - ")[-1] if " - " in base_name else base_name
+        worker = PhasePreviewWorker(cod_id, db_formula, db_paths=self.db_paths)
+        worker.finished_preview.connect(self._on_phase_preview_finished)
+        worker.error.connect(self._on_phase_preview_error)
+        self._phase_preview_workers.append(worker)
+        worker.start()
+
+    def _render_phase_preview(self, info):
+        elements_str = ", ".join(info['elements']) if info['elements'] else "?"
+        a, b, c, alpha, beta, gamma = info['lattice']
+        lattice_str = f"a={a:.4f}, b={b:.4f}, c={c:.4f} Å; α={alpha:.2f}°, β={beta:.2f}°, γ={gamma:.2f}°"
+        warn = ""
+        if info.get('mismatch'):
+            warn = ("<br><b style='color:#b71c1c;'>⚠ Possible mismatch:</b> the database formula's "
+                    "elements do not match the CIF's actual atom list.")
+        self.lbl_phase_preview.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_phase_preview.setText(
+            f"<b>Formula (from CIF):</b> {info['cif_formula']} &nbsp; "
+            f"<b>Space group:</b> {info['space_group']}<br>"
+            f"<b>Lattice:</b> {lattice_str}<br>"
+            f"<b>Elements:</b> {elements_str}{warn}"
+        )
+
+    def _on_phase_preview_finished(self, cod_id, info):
+        self._phase_preview_cache[str(cod_id)] = info
+        self._phase_preview_workers = [w for w in getattr(self, '_phase_preview_workers', []) if w.isRunning()]
+        if getattr(self, '_current_preview_cod_id', None) == str(cod_id):
+            self._render_phase_preview(info)
+
+    def _on_phase_preview_error(self, cod_id, message):
+        self._phase_preview_workers = [w for w in getattr(self, '_phase_preview_workers', []) if w.isRunning()]
+        if getattr(self, '_current_preview_cod_id', None) == str(cod_id):
+            self.lbl_phase_preview.setText(f"Could not load structure preview for COD {cod_id}: {message}")
 
     def _remove_similar_phases_from_results(self, phase_name):
         """Remove similar phases from search results to avoid duplicates."""
@@ -5609,8 +6786,20 @@ class XRDOriginPro(QMainWindow):
         # Get list of confirmed phase names to avoid removing them
         confirmed_names = [phase["name"] for phase in self.confirmed_phases]
 
-        print(f"DEBUG: Removing phases similar to: {base_name}")
-        print(f"DEBUG: Confirmed phases: {confirmed_names}")
+        # Pattern-based dedup (below) catches genuinely different formulas
+        # whose calculated pattern is nearly indistinguishable from the
+        # just-confirmed phase's own -- isostructural solid solutions (e.g.
+        # Ho2O3 sitting next to a confirmed Y2O3) or a doped variant
+        # deposited under its own COD entry -- which the formula/element-set
+        # checks below can never catch since their formulas are genuinely
+        # different. Search results deliberately keep every pattern-similar
+        # candidate individually visible (no hidden "+N similar" grouping)
+        # so this is the only place such duplicates get cleaned up, and only
+        # once the user has picked which one is actually correct.
+        search_idx = self.combo_search_ds.currentIndex()
+        lam = self._ds_lambda(self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None)
+        confirmed_entry = self.search_results_memory.get(phase_name)
+        confirmed_lines = _cluster_top_lines(confirmed_entry[0], confirmed_entry[1], lam) if confirmed_entry else None
 
         # Collect rows to remove
         rows_to_remove = []
@@ -5622,7 +6811,6 @@ class XRDOriginPro(QMainWindow):
 
             # Skip if it's a confirmed phase
             if current_name in confirmed_names:
-                print(f"DEBUG: Skipping confirmed phase: {current_name}")
                 continue
 
             # Check if this is a similar phase
@@ -5651,11 +6839,18 @@ class XRDOriginPro(QMainWindow):
                 base_elements = set(re.findall(r'[A-Z][a-z]*', base_name))
                 if len(base_elements) >= 2 and current_elements == base_elements:
                     rows_to_remove.append(r)
+                    continue
+
+            if confirmed_lines is not None:
+                row_entry = self.search_results_memory.get(current_name)
+                if row_entry is not None:
+                    row_lines = _cluster_top_lines(row_entry[0], row_entry[1], lam)
+                    if row_lines is not None and _pattern_similarity(confirmed_lines, row_lines) >= CLUSTER_SIMILARITY_THRESHOLD:
+                        rows_to_remove.append(r)
 
         # Remove rows from bottom to top to avoid index shifting
-        for r in sorted(rows_to_remove, reverse=True):
+        for r in sorted(set(rows_to_remove), reverse=True):
             self.table_matches.removeRow(r)
-            print(f"DEBUG: Removed similar phase at row {r}")
 
         # Update status
         remaining = self.table_matches.rowCount()
@@ -5663,7 +6858,11 @@ class XRDOriginPro(QMainWindow):
             self._show_status(f"Phase confirmed. {remaining} candidate(s) remaining in search results.", 3000)
 
     def _check_all_peaks_explained(self):
-        """Check if all extracted peaks have been explained by confirmed phases."""
+        """Check if all extracted peaks have been explained by phases
+        confirmed for this same dataset, and let the user know how much of
+        the pattern is still unaccounted for -- this is also exactly the
+        residual set the next Run Search will use (see
+        _peaks_explained_by_confirmed / run_search_match)."""
         idx = self.combo_search_ds.currentIndex()
         if idx < 0 or idx >= len(self.datasets):
             return
@@ -5672,29 +6871,15 @@ class XRDOriginPro(QMainWindow):
         if not ds.get("peak_x_vals"):
             return
 
-        tol_2th = self.spin_2th_tol.value()
-        lam = self.spin_lambda.value()
-
-        # Get all confirmed peak positions
-        all_confirmed_2th = []
-        for phase in self.confirmed_phases:
-            d_arr = phase["d"]
-            valid_d = d_arr[d_arr > lam / 2.0]
-            if len(valid_d) > 0:
-                th2_val = np.degrees(2.0 * np.arcsin(lam / (2.0 * valid_d)))
-                all_confirmed_2th.extend(th2_val)
-
-        if not all_confirmed_2th:
+        peaks_data = self._get_search_match_peaks(ds)
+        if not peaks_data:
+            return
+        explained = self._peaks_explained_by_confirmed(peaks_data, ds)
+        if not any(explained):
             return
 
-        all_confirmed_2th = np.array(all_confirmed_2th)
-        matched_count = 0
-        total_peaks = len(ds["peak_x_vals"])
-
-        for exp_2th in ds["peak_x_vals"]:
-            min_diff = np.min(np.abs(all_confirmed_2th - exp_2th))
-            if min_diff <= tol_2th:
-                matched_count += 1
+        total_peaks = len(peaks_data)
+        matched_count = sum(explained)
 
         if total_peaks > 0:
             if matched_count == total_peaks:
@@ -5804,7 +6989,7 @@ class XRDOriginPro(QMainWindow):
         self.table_rir.setRowCount(0)
         idx = self.combo_search_ds.currentIndex()
         ds = self.datasets[idx] if (0 <= idx < len(self.datasets)) else None
-        lam = self.spin_lambda.value()
+        lam = self._ds_lambda(ds)
         tol = self.spin_2th_tol.value()
         for phase in self.confirmed_phases:
             r = self.table_rir.rowCount()
@@ -5921,7 +7106,7 @@ class XRDOriginPro(QMainWindow):
             inp_fp = os.path.join(f_dir, f"{base_name}_Rietveld.inp")
             missing_cifs = []
 
-            rad, lam = self.combo_rad.currentText(), self.spin_lambda.value()
+            rad, lam = self._ds_radiation_text(ds), self._ds_lambda(ds)
             U, V, W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
 
             def get_tchz_profile(filename):
@@ -6056,18 +7241,18 @@ class XRDOriginPro(QMainWindow):
                             f.write(f"'Phase: {name} (COD {cid}) - MINIMAL STRUCTURE\n")
                             f.write(f"\tSTR(P1:{i}, \"{clean_name}\")\n")
                             f.write(f"\t\tCubic(lpa{i} 5.000000)\n")
-                            f.write(f"\t\tMVW(0, 0, 0)\n")
+                            f.write("\t\tMVW(0, 0, 0)\n")
                             f.write(f"\t\tmacro ref{i} {{ }}\n")
-                            f.write(f"\t\tsite Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n")
+                            f.write("\t\tsite Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n")
                             f.write("\n")
                     else:
                         missing_cifs.append(f"{name} (COD {cid})")
                         f.write(f"'Phase: {name} (COD {cid}) - NO CIF FOUND\n")
                         f.write(f"\tSTR(P1:{i}, \"{clean_name}\")\n")
                         f.write(f"\t\tCubic(lpa{i} 5.000000)\n")
-                        f.write(f"\t\tMVW(0, 0, 0)\n")
+                        f.write("\t\tMVW(0, 0, 0)\n")
                         f.write(f"\t\tmacro ref{i} {{ }}\n")
-                        f.write(f"\t\tsite Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n")
+                        f.write("\t\tsite Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n")
                         f.write("\n")
 
                     f.write("    scale @ 0.0001\n")
@@ -6105,7 +7290,7 @@ class XRDOriginPro(QMainWindow):
             msg += "\nThe CIF file will be generated by TOPAS during refinement."
 
             if missing_cifs:
-                msg += f"\n\nWARNING: CIF not found or parsing error for:\n- " + "\n- ".join(missing_cifs[:10])
+                msg += "\n\nWARNING: CIF not found or parsing error for:\n- " + "\n- ".join(missing_cifs[:10])
                 if len(missing_cifs) > 10:
                     msg += f"\n- ... and {len(missing_cifs)-10} more"
                 msg += "\n\nThese phases will use minimal structures. Please add CIF manually."
@@ -6282,7 +7467,7 @@ class XRDOriginPro(QMainWindow):
         ds = self.datasets[idx]
         if "fits" not in ds or len(ds["fits"]) == 0:
             return QMessageBox.warning(self, "No Peaks", "Fit a peak first.")
-        K, lam = self.spin_k_factor.value(), self.spin_lambda.value()
+        K, lam = self.spin_k_factor.value(), self._ds_lambda(ds)
         U, V, W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
         is_gauss = "Gaussian" in self.combo_profile_shape.currentText()
         self.table_micro.setRowCount(0)
@@ -6532,7 +7717,58 @@ class XRDOriginPro(QMainWindow):
             self.btn_edit_peaks.setText("Manual Peak Edit: OFF")
             self.btn_edit_peaks.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
             self.lbl_instr.setVisible(False)
+            self._clear_peak_crosshair()
         self.update_plot_keep_zoom()
+
+    def _clear_peak_crosshair(self):
+        """Remove the crosshair guide lines drawn during Manual Peak Edit,
+        if present. Safe to call even when they were never created, or were
+        already invalidated by a full plot redraw (update_plot clears and
+        rebuilds self.ax's artists, which silently orphans any Line2D added
+        directly to it -- see on_mouse_move's own staleness check)."""
+        redraw = False
+        for attr in ('_peak_crosshair_v', '_peak_crosshair_h'):
+            line = getattr(self, attr, None)
+            if line is not None:
+                try:
+                    line.remove()
+                    redraw = True
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        if redraw:
+            self.canvas.draw_idle()
+
+    def _find_peak_snap_point(self, event):
+        """Returns the (plot_x, plot_y) of the actual data point a click at
+        this event would snap to in Manual Peak Edit mode, or None if no
+        visible dataset has plotted data under the cursor. Mirrors on_click's
+        own is_peak_mode selection exactly: the visible dataset whose curve
+        is closest in y to the cursor at this x (so an overlaid/offset
+        dataset is picked correctly), then the nearest actual sample on that
+        curve -- kept as a separate read-only lookup (not shared code with
+        on_click) so this purely-visual helper can never itself affect which
+        point actually gets inserted on click."""
+        best_ds_idx, min_dy = -1, float('inf')
+        for i, ds in enumerate(self.datasets):
+            if not self.is_visible(i):
+                continue
+            if "current_x_plot" not in ds:
+                continue
+            x_p, y_p = ds["current_x_plot"], ds["current_y_plot"]
+            if len(x_p) == 0 or not (np.min(x_p) <= event.xdata <= np.max(x_p)):
+                continue
+            sort_idx = np.argsort(x_p)
+            interp_y = np.interp(event.xdata, x_p[sort_idx], y_p[sort_idx])
+            dy = abs(interp_y - event.ydata)
+            if dy < min_dy:
+                min_dy, best_ds_idx = dy, i
+        if best_ds_idx == -1:
+            return None
+        ds = self.datasets[best_ds_idx]
+        x_p, y_p = ds["current_x_plot"], ds["current_y_plot"]
+        nearest_idx = int(np.argmin(np.abs(x_p - event.xdata)))
+        return float(x_p[nearest_idx]), float(y_p[nearest_idx])
 
     def toggle_bg_edit(self):
         """Toggle manual background editing mode."""
@@ -6607,7 +7843,6 @@ class XRDOriginPro(QMainWindow):
     def recalc_scherrer(self):
         """Recalculate Scherrer size for all fitted peaks."""
         K_sch = self.spin_k_factor.value()
-        lam = self.spin_lambda.value()
         U, V, W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
         is_gauss = "Gaussian" in self.combo_profile_shape.currentText()
         selected_idx = self.combo_micro_ds.currentIndex()
@@ -6617,6 +7852,7 @@ class XRDOriginPro(QMainWindow):
                 continue
             if selected_idx >= 0 and ds_idx != selected_idx:
                 continue
+            lam = self._ds_lambda(ds)
             for fit in ds["fits"]:
                 pfwhm = fit["fwhm"]
                 px0 = fit["x0"]
@@ -6760,7 +7996,7 @@ class XRDOriginPro(QMainWindow):
                                     best_peak_idx = k
                             px0, pI0, pfwhm, peta, pA = popt[best_peak_idx * 5:(best_peak_idx + 1) * 5]
                             area = pI0 * (peta * (pfwhm / 2) * np.pi + (1 - peta) * (pfwhm / 2) * np.sqrt(np.pi / np.log(2)))
-                            lam = self.spin_lambda.value()
+                            lam = self._ds_lambda(ds)
                             K_sch = self.spin_k_factor.value()
                             U, V, W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
                             is_gauss = "Gaussian" in self.combo_profile_shape.currentText()
@@ -6949,8 +8185,37 @@ class XRDOriginPro(QMainWindow):
             else:
                 self.canvas.setCursor(Qt.CursorShape.ArrowCursor)
                 self._update_phase_tick_tooltip(event)
+
+            if is_peak_mode and event.xdata is not None and event.ydata is not None:
+                # Full-height/width guide lines (not just the small fixed-size
+                # CrossCursor icon) so the exact insertion point is visible
+                # even zoomed out or far from the cursor. Snapped to the
+                # nearest actual data point (see _find_peak_snap_point),
+                # not just the raw cursor position -- a first version drew
+                # this at the literal mouse coordinates, which meant the
+                # crosshair's intersection didn't actually mark where a
+                # click would insert a peak, only where the mouse happened
+                # to be (reported directly: clicking at the crosshair's
+                # intersection over a peak's top did not place the peak
+                # there).
+                snap = self._find_peak_snap_point(event)
+                snap_x, snap_y = snap if snap is not None else (event.xdata, event.ydata)
+                v_line = self._peak_crosshair_v
+                h_line = self._peak_crosshair_h
+                if v_line is None or v_line.axes is not self.ax:
+                    self._peak_crosshair_v = self.ax.axvline(
+                        snap_x, color='0.4', linestyle=':', linewidth=0.8, zorder=10)
+                    self._peak_crosshair_h = self.ax.axhline(
+                        snap_y, color='0.4', linestyle=':', linewidth=0.8, zorder=10)
+                else:
+                    v_line.set_xdata([snap_x, snap_x])
+                    h_line.set_ydata([snap_y, snap_y])
+                self.canvas.draw_idle()
+            else:
+                self._clear_peak_crosshair()
         else:
             QToolTip.hideText()
+            self._clear_peak_crosshair()
 
     def _update_phase_tick_tooltip(self, event):
         """Show hkl/2θ/d for the nearest reflection when hovering over a
@@ -7191,12 +8456,18 @@ class XRDOriginPro(QMainWindow):
                     if not apply_bg and len(bg_anchors) > 0:
                         bg_line = np.sqrt(np.where(bg_line < 0, 0, bg_line))
 
+                # Each dataset converts with its OWN wavelength (see
+                # _ds_lambda) rather than the single Tab 1 value, since two
+                # loaded files can genuinely have been measured with
+                # different radiation -- only 2theta mode plots the raw
+                # angle directly and needs no wavelength at all.
+                lam_i = self._ds_lambda(data)
                 if "2θ" in x_mode:
                     x_plot = x_raw
                 elif "d" in x_mode:
-                    x_plot = lam / (2.0 * np.sin(np.radians(x_raw / 2.0)))
+                    x_plot = lam_i / (2.0 * np.sin(np.radians(x_raw / 2.0)))
                 elif "1/Q" in x_mode:
-                    x_plot = lam / (4.0 * np.pi * np.sin(np.radians(x_raw / 2.0)))
+                    x_plot = lam_i / (4.0 * np.pi * np.sin(np.radians(x_raw / 2.0)))
 
                 base_y = y_val + (i * offset)
                 data["current_x_plot"], data["current_y_plot"], data["current_x_raw"] = x_plot, base_y, x_raw
@@ -7253,9 +8524,9 @@ class XRDOriginPro(QMainWindow):
                         if "2θ" in x_mode:
                             fx_plot = fx_raw
                         elif "d" in x_mode:
-                            fx_plot = lam / (2.0 * np.sin(np.radians(fx_raw / 2.0)))
+                            fx_plot = lam_i / (2.0 * np.sin(np.radians(fx_raw / 2.0)))
                         elif "1/Q" in x_mode:
-                            fx_plot = lam / (4.0 * np.pi * np.sin(np.radians(fx_raw / 2.0)))
+                            fx_plot = lam_i / (4.0 * np.pi * np.sin(np.radians(fx_raw / 2.0)))
                         f_bg = None
                         if not apply_bg and len(bg_anchors) > 0:
                             f_bg = interp1d(x_raw, bg_line, bounds_error=False, fill_value="extrapolate")
@@ -7291,13 +8562,24 @@ class XRDOriginPro(QMainWindow):
                 xlim = self.ax.get_xlim()
                 for k, phase in enumerate(self.confirmed_phases):
                     color, y_base = tick_colors[k % len(tick_colors)], - (k + 1) * tick_step
+                    owner_ds = next((d for d in self.datasets if id(d) == phase.get("dataset_id")), None)
+                    lam_phase = self._ds_lambda(owner_ds)
                     plot_x = []
+                    # No intensity cutoff here: this used to skip any
+                    # calculated line under 5% relative intensity (intensity
+                    # < 50 on the 0-1000 normalized scale), which silently
+                    # hid real, weak-but-genuine reflections of a correctly
+                    # identified phase from the tick marks -- making a
+                    # complete, correct match visually look incomplete, even
+                    # though the actual completeness check
+                    # (_peaks_explained_by_confirmed) never applied this
+                    # threshold and always used every line. The candidate-
+                    # preview overlay (_plot_phase_from_memory) never filtered
+                    # by intensity either; this now matches both.
                     for d, intensity in zip(phase["d"], phase["i"]):
-                        if intensity < 50.0:
-                            continue
                         val = None
-                        if "2θ" in x_mode and d > lam / 2.0:
-                            val = np.degrees(2.0 * np.arcsin(lam / (2.0 * d)))
+                        if "2θ" in x_mode and d > lam_phase / 2.0:
+                            val = np.degrees(2.0 * np.arcsin(lam_phase / (2.0 * d)))
                         elif "d" in x_mode:
                             val = d
                         elif "1/Q" in x_mode:
@@ -7318,12 +8600,14 @@ class XRDOriginPro(QMainWindow):
                 phase_name = self.table_matches.item(self.table_matches.selectedItems()[0].row(), 0).text()
                 if phase_name in self.search_results_memory:
                     db_d, db_i, _ = self.search_results_memory[phase_name]
+                    search_idx = self.combo_search_ds.currentIndex()
+                    lam_search = self._ds_lambda(self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None)
                     plot_x, plot_y = [], []
                     xlim = self.ax.get_xlim()
                     for d, intensity in zip(db_d, db_i):
                         val = None
-                        if "2θ" in x_mode and d > lam / 2.0:
-                            val = np.degrees(2.0 * np.arcsin(lam / (2.0 * d)))
+                        if "2θ" in x_mode and d > lam_search / 2.0:
+                            val = np.degrees(2.0 * np.arcsin(lam_search / (2.0 * d)))
                         elif "d" in x_mode:
                             val = d
                         elif "1/Q" in x_mode:
@@ -8006,6 +9290,14 @@ class XRDOriginPro(QMainWindow):
                 worker.stop()
                 worker.wait(2000)
 
+        # Same reasoning as _hkl_workers just above: one PhasePreviewWorker
+        # is spawned per search-match candidate selection (see
+        # _update_phase_preview) and kept in this list.
+        for worker in getattr(self, '_phase_preview_workers', []):
+            if worker is not None and worker.isRunning():
+                worker.stop()
+                worker.wait(2000)
+
         # Accept the close event
         event.accept()
 
@@ -8147,6 +9439,19 @@ if __name__ == "__main__":
             win.process_loaded_files(sys.argv[1:])
 
         sys.exit(app.exec())
-    except Exception as e:
+    except Exception:
+        # No input() here: a windowed PyInstaller bundle has no stdin, so
+        # prompting would itself raise and bury the real traceback. The
+        # traceback goes to the log file set up by setup_error_logging(),
+        # and the user gets a dialog if Qt is far enough along to show one.
         traceback.print_exc()
-        input("Press Enter to exit...")
+        try:
+            QMessageBox.critical(
+                None, "XRD Pro - Fatal Error",
+                "XRD Pro could not start.\n\n"
+                f"{traceback.format_exc().strip().splitlines()[-1]}\n\n"
+                "Details were written to the log file next to the application."
+            )
+        except Exception:
+            pass
+        sys.exit(1)
