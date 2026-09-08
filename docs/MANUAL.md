@@ -10,6 +10,10 @@ You can drag and drop files onto the window at any time: diffraction data files 
 
 ## Tab 1 — Data & Physics
 
+![The XRD Pro window: the seven-tab control panel on the left, the plot panel on the right.](img/fig01_overview.png)
+
+*The whole window, with a three-phase mixture loaded. Every figure in this manual is a real screenshot of the program working on real data — the Al₂O₃/TiO₂/NaCl mixture used as the worked example throughout.*
+
 *Accepted data formats: **Bruker DIFFRAC `.raw`** files are read directly, in both generations that are in circulation — the older `RAW2` and the current `RAW4.00` — with the 2θ range, step, point count and the tube's Kα₁/Kα₂ wavelengths taken from the header. RAW4 files are usually continuous scans, so the step is not a round number (0.0071316° in one measured example) and the last point can overshoot the nominal end of the range by a fraction of a degree; the data are read exactly as recorded rather than trimmed, so nothing measured is discarded. Because a Bruker laboratory instrument is normally run **without** a monochromator, both Kα components reach the detector: the radiation is set to the Kα **weighted average** and the Kα₂/Kα₁ ratio to 0.5, ready for stripping in Tab 2 if you want a pure Kα₁ profile. This is the opposite of the STOE convention below, and it is decided from the file's own magic bytes, not from the `.raw` extension the two formats share. STOE/WinXPOW `.raw` instrument files are also read directly (the counts are decoded from the binary and match WinXPOW's own ASCII export exactly; the scan range, step and wavelength are read from the file header, and the recorded Kα1 wavelength is applied automatically — when every file in the batch names the same known source, the Confirm Radiation dialog is skipped altogether and the choice is reported in the status bar). Note that a STOE header also carries a Kα2 field holding WinXPOW's template value, which says nothing about whether the beam was monochromated — it is deliberately ignored, so a monochromatic Kα1 measurement is never mistaken for a Kα1/Kα2 doublet. Otherwise, two columns of numbers (2θ and intensity) in a plain text file, separated by spaces, tabs, commas or semicolons. Header and comment lines are skipped automatically, extra columns (e.g. the error column of an `.xye`) are ignored, and decimal commas are understood, so a file exported in a Portuguese, Spanish, French or German locale loads without conversion.*
 
 This is where you load your diffraction data and tell the app what radiation was used to collect it.
@@ -33,6 +37,8 @@ This is where you load your diffraction data and tell the app what radiation was
 ---
 
 ## Tab 2 — Analysis Tools
+
+![Tab 2, with a SNIP background applied and peaks located.](img/fig02_tab2_analysis.png)
 
 Signal treatment, background subtraction, and peak detection — everything you do before search-match.
 
@@ -105,6 +111,10 @@ A fast, simple lookup separate from full search-match — useful when you alread
 
 ### 3. Search-Match Controls
 
+![Search-match controls and the ranked candidate list.](img/fig03_searchmatch.png)
+
+*The three real phases take the top three places. The **Cell** column of the results table shows how far each candidate's unit cell had to be scaled to fit.*
+
 - **Run Search (All Peaks)** — compares the target dataset's extracted peaks against every loaded database within the 2θ tolerance, honoring the include/exclude element filters, and fills the Possible Matches table with scored candidates. Runs in the background; the button shows live progress. If one or more phases are already confirmed for this dataset, the search automatically narrows to only the peaks those phases don't already explain — this is what lets you identify a mineral mixture one phase at a time (find the best match → confirm it → search again for the next phase from what's left), the same iterative approach used by dedicated multi-phase search-match tools. The Extracted Peaks table (below) greys out any peak already explained by a confirmed phase, so you can see at a glance what's left to identify; clearing a confirmed phase makes its peaks searchable again.
 
   The first search against a database that has no **search index** offers to build one (about a minute per 500,000 patterns, done once and stored inside the database file). The index records each reference pattern's strongest lines by d-spacing, so a search only loads and scores the entries that actually share lines with your data instead of reading every pattern in the database — the same idea as the classic Hanawalt/Fink search indexes used by established search-match software. On a 525,000-entry database this takes a full search from about 92 s to 2.6 s, with identical results. Declining is safe: the search still runs, just without the speedup. Because the index is keyed on d-spacing (which does not depend on wavelength), one index serves searches run with any radiation, and entries added later by Incremental Update are indexed as they arrive.
@@ -142,6 +152,10 @@ A fast, simple lookup separate from full search-match — useful when you alread
 - **EXPORT TO TOPAS (.inp)** — builds a ready-to-run TOPAS-Academic refinement file (Fundamental Parameters approach) from every confirmed phase plus the current dataset. Prompts for an output folder.
 
 ### 5. Semi-Quantitative Analysis (RIR)
+
+![The RIR table filled from the phases' own crystal structures.](img/fig05_rir.png)
+
+*I/Ic computed from each structure — 3.721, 0.999 and 4.875 — paired with the integrated intensity of the line each value refers to. The recovered composition, 30.9 / 35.4 / 33.8 %, is within about two points of the nominal 33.3 % with nothing entered by hand.*
 
 - **Load Confirmed Phases for RIR Quant** — fills the table with one row per confirmed phase, auto-estimating each phase's experimental intensity from its strongest matching peak (default RIR = 1.00).
 - **Compute RIR from Structures** — calculates each phase's I/Ic from its own deposited crystal structure and writes it into the table, together with the integrated intensity of the line the value refers to. Nothing has to be looked up, and phases with no tabulated RIR are covered like any other.
