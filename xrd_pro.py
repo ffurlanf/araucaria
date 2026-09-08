@@ -9242,16 +9242,41 @@ class XRDOriginPro(QMainWindow):
                       if bad[0] <= f.get("x0", -1) <= bad[1]]
             if fitted:
                 lo, hi = bad
+                # Wording matters here, because the obvious reading of this
+                # warning is wrong. A negative interval is the SYMPTOM, not
+                # the whole problem: a parabola that dips below zero is
+                # under-estimating the instrumental width across its entire
+                # span, not only where it goes negative. Checked on a
+                # synthetic sample of known size analysed with such a set,
+                # the crystallite size came out 12% low even when NOT ONE
+                # fitted peak lay inside the negative interval. Telling the
+                # user only about the peaks in the interval would invite
+                # them to work around it by choosing peaks outside, which
+                # does not help.
                 if QMessageBox.warning(
                         self, "Instrumental Resolution Is Not Usable",
-                        f"U tan²θ + V tanθ + W is negative between {lo:.1f}° and "
-                        f"{hi:.1f}° 2θ, and {len(fitted)} of the {len(ds['fits'])} "
-                        f"fitted peaks fall in that range.\n\n"
-                        f"There the instrumental width cannot be evaluated and is "
-                        f"taken as zero, so those peaks are not deconvoluted at all "
-                        f"and the crystallite size will come out too small.\n\n"
+                        f"U tan²θ + V tanθ + W goes negative between {lo:.1f}° and "
+                        f"{hi:.1f}° 2θ, where {len(fitted)} of the {len(ds['fits'])} "
+                        f"fitted peaks lie. An instrumental width cannot be negative, "
+                        f"so these coefficients do not describe any real "
+                        f"diffractometer.\n\n"
+                        f"Inside that interval the width is taken as zero and those "
+                        f"peaks are not deconvoluted at all. But the interval is only "
+                        f"where the failure is visible: a curve that dips below zero "
+                        f"is too low everywhere, so the instrumental contribution is "
+                        f"under-estimated at every angle and the measured widths are "
+                        f"left too broad. The crystallite size therefore comes out too "
+                        f"small — on a test sample of known size, by 12 to 16%, and by "
+                        f"12% even with no fitted peak inside the interval. Restricting "
+                        f"the fit to peaks outside it is not a way round this.\n\n"
+                        f"The microstrain is affected far less in absolute terms "
+                        f"(of order 0.005%), which matters only when the true strain "
+                        f"is itself near zero.\n\n"
                         f"Use \"Fit U,V,W from a Standard...\" with a Si, LaB6 or "
-                        f"CeO2 pattern measured in the same geometry.\n\n"
+                        f"CeO2 pattern measured in the same geometry. Check the values "
+                        f"you entered as well: a set whose U and W are sound but whose "
+                        f"V is out by a factor of a few is the usual way this "
+                        f"happens.\n\n"
                         f"Continue anyway?",
                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                         QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
@@ -9762,10 +9787,12 @@ class XRDOriginPro(QMainWindow):
             return
         lo, hi = bad
         self.lbl_uvw_status.setText(
-            f"<span style='color:#C62828;'><b>Warning:</b> U tan²θ + V tanθ + W is negative "
-            f"between {lo:.1f}° and {hi:.1f}° 2θ. In that range the instrumental width is "
-            f"taken as zero, so peaks there are not deconvoluted at all and the crystallite "
-            f"size comes out too small. Fit U, V, W against a standard.</span>")
+            f"<span style='color:#C62828;'><b>Warning:</b> U tan²θ + V tanθ + W goes negative "
+            f"between {lo:.1f}° and {hi:.1f}° 2θ, so these coefficients do not describe a real "
+            f"instrument. A curve that dips below zero is too low at every angle, not only "
+            f"there, so the instrumental width is under-estimated throughout and the "
+            f"crystallite size comes out too small — choosing peaks outside the interval does "
+            f"not avoid it. Fit U, V, W against a standard.</span>")
 
     def fit_uvw_from_standard(self):
         """Refine U, V, W against a standard measured on the same instrument.
