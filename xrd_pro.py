@@ -6113,8 +6113,9 @@ class XRDOriginPro(QMainWindow):
         # whether the beam was actually monochromated -- which it commonly
         # is, leaving Kalpha1 alone in the data. Guessing a weighted average
         # from it would silently shift every d-spacing.
-        lam_hint = self.peek_file_wavelength(sorted_files)
-        auto_index = self._radiation_index_for_lambda(lam_hint) if lam_hint else None
+        peeked = self.peek_file_wavelength(sorted_files)
+        lam_hint, lam_kind = peeked if peeked else (None, "ka1")
+        auto_index = self._radiation_index_for_lambda(lam_hint, lam_kind) if lam_hint else None
 
         if auto_index is not None:
             batch_rad_index, batch_lam = auto_index, lam_hint
@@ -6148,10 +6149,22 @@ class XRDOriginPro(QMainWindow):
         self.combo_rad.blockSignals(False)
         self.spin_lambda.blockSignals(False)
 
-        # Check for STOE data
-        has_stoe = any(f.lower().endswith('.raw') or f.lower().endswith('.xyd') for f in sorted_files)
-        if has_stoe:
+        # The Kalpha2/Kalpha1 ratio follows the instrument, not the file
+        # extension: both STOE and Bruker write ".raw". A STOE beam is
+        # normally monochromated, leaving no Kalpha2 to strip, while a Bruker
+        # laboratory instrument normally has both components present.
+        magics = []
+        for f in sorted_files:
+            try:
+                with open(f, 'rb') as fh:
+                    magics.append(fh.read(8))
+            except OSError:
+                continue
+        if any(m.startswith(self.STOE_MAGIC) for m in magics):
             self.spin_ka2_ratio.setValue(0.0)
+        elif any(m.startswith(self.BRUKER_RAW4_MAGIC) or m.startswith(self.BRUKER_RAW2_MAGIC)
+                 for m in magics):
+            self.spin_ka2_ratio.setValue(0.5)
 
         # Load each file
         standard_colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b']
@@ -6315,21 +6328,33 @@ class XRDOriginPro(QMainWindow):
         self.combo_search_ds.blockSignals(False)
         self.combo_micro_ds.blockSignals(False)
 
-    def _radiation_index_for_lambda(self, lam):
-        """Index of the Radiation combo entry whose Kalpha1 is `lam`, or None.
+    def _radiation_index_for_lambda(self, lam, kind="ka1"):
+        """Index of the Radiation combo entry matching `lam`, or None.
 
-        Only the pure Kalpha1 entries are candidates: a header wavelength is
-        the characteristic line of the tube, not a Kalpha1/Kalpha2 weighted
-        average, so silently selecting an average entry would bias every
-        derived d-spacing. The tolerance is loose enough to absorb the
-        rounding in both the file (float32) and the combo label (5 decimals),
-        and far tighter than the gap between any two tube materials.
+        `kind` decides which family of entries may match, and it is not a
+        detail. A STOE header records the characteristic Kalpha1 line of a
+        beam that is usually monochromated, so only the pure Kalpha1 entries
+        may match it. A Bruker laboratory instrument is normally run without
+        a monochromator, so both components reach the detector and its header
+        records their weighted average alongside them -- there the average
+        entry is the correct one, and picking Kalpha1 instead would bias
+        every derived d-spacing in the opposite direction.
+
+        The tolerance is loose enough to absorb the rounding in both the file
+        and the combo label, and far tighter than the gap between any two
+        tube materials.
         """
         if not lam:
             return None
+        want_avg = (kind == "weighted")
         for i in range(self.combo_rad.count()):
             text = self.combo_rad.itemText(i)
-            if "Kα1" not in text or "(" not in text:
+            if "(" not in text:
+                continue
+            is_avg = "weighted avg" in text
+            if is_avg != want_avg:
+                continue
+            if not is_avg and "Kα1" not in text:
                 continue
             try:
                 lam_item = float(text.split("(")[1].split(" ")[0])
@@ -6341,35 +6366,60 @@ class XRDOriginPro(QMainWindow):
 
     @classmethod
     def peek_file_wavelength(cls, files):
-        """Kalpha1 recorded in the headers of `files`, or None.
+        """(wavelength, kind) recorded in the headers of `files`, or None.
 
         Reads only the header, so it is cheap enough to run before the files
         themselves are loaded -- which is the point: the radiation has to be
-        settled before parsing, not after. Returns a value only when every
-        file that states a wavelength states the same one (within float32
-        rounding); a batch mixing radiations has no single answer and must
-        fall back to asking.
+        settled before parsing, not after. `kind` is "ka1" for a STOE file
+        and "weighted" for a Bruker one, because the two instruments mean
+        different things by the wavelength they record (see
+        _radiation_index_for_lambda).
+
+        Returns a value only when every file that states a wavelength states
+        the same one, of the same kind; a batch mixing radiations, or mixing
+        a monochromated instrument with an unmonochromated one, has no single
+        answer and must fall back to asking.
         """
         found = []
         for path in files or []:
             try:
                 with open(path, 'rb') as fh:
-                    head = fh.read(cls.STOE_OFF_LAMBDA2 + 4)
+                    head = fh.read(4096)
             except OSError:
                 continue
-            if not head.startswith(cls.STOE_MAGIC) or len(head) < cls.STOE_OFF_LAMBDA2 + 4:
-                continue
-            try:
-                val = struct.unpack_from('<f', head, cls.STOE_OFF_LAMBDA1)[0]
-            except struct.error:
+            val = kind = None
+            if head.startswith(cls.STOE_MAGIC) and len(head) > cls.STOE_OFF_LAMBDA1 + 4:
+                try:
+                    val = struct.unpack_from('<f', head, cls.STOE_OFF_LAMBDA1)[0]
+                    kind = "ka1"
+                except struct.error:
+                    val = None
+            elif head.startswith(cls.BRUKER_RAW4_MAGIC) and len(head) > cls.RAW4_OFF_LAMBDA_AVG + 8:
+                try:
+                    val = struct.unpack_from('<d', head, cls.RAW4_OFF_LAMBDA_AVG)[0]
+                    kind = "weighted"
+                except struct.error:
+                    val = None
+            elif head.startswith(cls.BRUKER_RAW2_MAGIC) and len(head) > cls.RAW2_OFF_LAMBDA2 + 4:
+                try:
+                    l1 = struct.unpack_from('<f', head, cls.RAW2_OFF_LAMBDA1)[0]
+                    l2 = struct.unpack_from('<f', head, cls.RAW2_OFF_LAMBDA2)[0]
+                    # RAW2 stores the two components but not their average.
+                    if all(math.isfinite(v) and 0.3 < v < 3.0 for v in (l1, l2)):
+                        val, kind = (2.0 * l1 + l2) / 3.0, "weighted"
+                except struct.error:
+                    val = None
+            if val is None or kind is None:
                 continue
             if math.isfinite(val) and 0.3 < val < 3.0:
-                found.append(float(val))
+                found.append((float(val), kind))
         if not found:
             return None
-        if max(found) - min(found) > 1e-4:
+        kinds = {k for _, k in found}
+        vals = [v for v, _ in found]
+        if len(kinds) > 1 or max(vals) - min(vals) > 1e-4:
             return None
-        return found[0]
+        return vals[0], kinds.pop()
 
     @staticmethod
     def _measured_x_bounds(ds, x_mode, lam, fallback_lo, fallback_hi):
@@ -6444,6 +6494,133 @@ class XRDOriginPro(QMainWindow):
     STOE_OFF_DATA = 0xA00         # uint32 counts, one per point
     STOE_OFF_DATE = 0x10          # NUL-terminated text
     STOE_OFF_TITLE = 0x21         # NUL-terminated text
+
+    # Bruker DIFFRAC .raw. Two generations are in circulation and both are
+    # called .raw, so the magic decides which. Offsets below were established
+    # by decoding real instrument files and checking the result end to end:
+    # the RAW2 layout gives 2theta 10-160 in 6001 steps of 0.025 for a PbSO4
+    # standard whose reflections then fall on the calculated anglesite pattern
+    # from COD line for line, and the RAW4 layout reproduces the same start,
+    # step and point count across six files from two different measurement
+    # programmes.
+    BRUKER_RAW2_MAGIC = b"RAW2"
+    BRUKER_RAW4_MAGIC = b"RAW4.00"
+    # RAW2: a 256-byte file header, then a range header whose own length is
+    # its first field, then float32 counts.
+    RAW2_OFF_LAMBDA1 = 0x00BE    # float32
+    RAW2_OFF_LAMBDA2 = 0x00C2    # float32
+    RAW2_OFF_RANGE = 0x0100      # uint16 header length, uint16 point count
+    RAW2_OFF_STEP = 0x010C       # float32
+    RAW2_OFF_START = 0x0110      # float32, 2theta (0x0114 holds theta, half of it)
+    # RAW4: a variable-length chunked header, so the data block is located
+    # rather than assumed; the axis fields sit at fixed offsets BEFORE it.
+    RAW4_OFF_LAMBDA_AVG = 0x0184  # float64, Kalpha weighted average
+    RAW4_OFF_LAMBDA1 = 0x018C     # float64
+    RAW4_OFF_LAMBDA2 = 0x0194     # float64
+    RAW4_REL_START = -368         # float64, relative to the data block
+    RAW4_REL_STEP = -360          # float64, relative to the data block
+
+    @classmethod
+    def _find_raw4_data_block(cls, b):
+        """Offset of the float32 counts in a RAW4 file, or None.
+
+        The header is a chain of variable-length records, so its size differs
+        from file to file -- measured at 1062, 1066 and 1072 bytes across six
+        files from the same laboratory. Rather than parse the chain, the data
+        block is found by the constraints it must satisfy simultaneously: it
+        runs to the end of the file, every value in it is a finite
+        non-negative count, and the two float64 immediately before it are a
+        plausible start angle and step. Three files of identical size agree
+        on the answer, which a looser test did not.
+        """
+        n_bytes = len(b)
+        for off in range(400, min(n_bytes - 800, 8192)):
+            if (n_bytes - off) % 4:
+                continue
+            if off + cls.RAW4_REL_START < 0:
+                continue
+            try:
+                start = struct.unpack_from('<d', b, off + cls.RAW4_REL_START)[0]
+                step = struct.unpack_from('<d', b, off + cls.RAW4_REL_STEP)[0]
+            except struct.error:
+                continue
+            if not (math.isfinite(start) and math.isfinite(step)):
+                continue
+            if not (0.0 < start < 170.0 and 1e-5 < step < 1.0):
+                continue
+            count = (n_bytes - off) // 4
+            if count < 100:
+                continue
+            if start + (count - 1) * step > 180.0:
+                continue
+            vals = np.frombuffer(b, dtype='<f4', count=count, offset=off)
+            if not np.all(np.isfinite(vals)):
+                continue
+            if np.any(vals < 0) or float(np.max(vals)) > 1e8:
+                continue
+            return off, float(start), float(step), count
+        return None
+
+    @classmethod
+    def read_bruker_raw(cls, filepath):
+        """Read a Bruker DIFFRAC .raw file (RAW2 or RAW4.00)."""
+        with open(filepath, 'rb') as fh:
+            b = fh.read()
+        meta = {"series_value": None, "series_unit": None}
+
+        if b.startswith(cls.BRUKER_RAW4_MAGIC):
+            block = cls._find_raw4_data_block(b)
+            if block is None:
+                raise ValueError("Bruker RAW4 file: could not locate the data block.")
+            off, start, step, count = block
+            counts = np.frombuffer(b, dtype='<f4', count=count, offset=off).astype(float)
+            two_theta = start + np.arange(count, dtype=float) * step
+            for key, o in (("lambda_avg", cls.RAW4_OFF_LAMBDA_AVG),
+                           ("lambda1", cls.RAW4_OFF_LAMBDA1),
+                           ("lambda2", cls.RAW4_OFF_LAMBDA2)):
+                if o + 8 <= len(b):
+                    v = struct.unpack_from('<d', b, o)[0]
+                    if math.isfinite(v) and 0.3 < v < 3.0:
+                        meta[key] = float(v)
+            date = b[0x0C:0x16].split(b'\x00')[0].decode('latin-1', 'replace').strip()
+            meta.update({"format": "Bruker RAW4.00", "start": start, "end": float(two_theta[-1]),
+                         "step": step, "n_points": count, "date": date,
+                         "continuous_scan": True})
+        elif b.startswith(cls.BRUKER_RAW2_MAGIC):
+            hdr_len = struct.unpack_from('<H', b, cls.RAW2_OFF_RANGE)[0]
+            count = struct.unpack_from('<H', b, cls.RAW2_OFF_RANGE + 2)[0]
+            step = struct.unpack_from('<f', b, cls.RAW2_OFF_STEP)[0]
+            start = struct.unpack_from('<f', b, cls.RAW2_OFF_START)[0]
+            off = cls.RAW2_OFF_RANGE + hdr_len
+            if count <= 0 or not (0 < step < 10) or off + 4 * count > len(b):
+                raise ValueError("Bruker RAW2 file: header values are not usable.")
+            counts = np.frombuffer(b, dtype='<f4', count=count, offset=off).astype(float)
+            two_theta = start + np.arange(count, dtype=float) * float(step)
+            for key, o in (("lambda1", cls.RAW2_OFF_LAMBDA1),
+                           ("lambda2", cls.RAW2_OFF_LAMBDA2)):
+                v = struct.unpack_from('<f', b, o)[0]
+                if math.isfinite(v) and 0.3 < v < 3.0:
+                    meta[key] = float(v)
+            meta.update({"format": "Bruker RAW2", "start": float(start),
+                         "end": float(two_theta[-1]), "step": float(step),
+                         "n_points": int(count), "continuous_scan": False})
+        else:
+            raise ValueError("Not a recognised Bruker .raw file.")
+
+        # A Bruker laboratory diffractometer is normally run without a
+        # monochromator, so both Kalpha1 and Kalpha2 reach the detector and
+        # the header records the weighted average alongside them. The
+        # radiation to select is therefore the weighted average, not Kalpha1
+        # -- the opposite of a STOE file, whose Kalpha2 field is a template
+        # value and whose beam is usually monochromated.
+        meta["radiation_kind"] = "weighted"
+        if meta.get("lambda_avg"):
+            meta["lambda_hint"] = meta["lambda_avg"]
+        elif meta.get("lambda1") and meta.get("lambda2"):
+            meta["lambda_hint"] = (2.0 * meta["lambda1"] + meta["lambda2"]) / 3.0
+        else:
+            meta["lambda_hint"] = meta.get("lambda1")
+        return np.column_stack((two_theta, counts)), meta
 
     @staticmethod
     def read_stoe_natc_program(natc_path):
@@ -6607,6 +6784,12 @@ class XRDOriginPro(QMainWindow):
             magic = b""
         if magic.startswith(self.STOE_MAGIC):
             data, meta = self.read_stoe_raw(filepath)
+            meta.setdefault("radiation_kind", "ka1")
+            meta.setdefault("lambda_hint", meta.get("lambda1"))
+            self._last_file_meta = meta
+            return data
+        if magic.startswith(self.BRUKER_RAW4_MAGIC) or magic.startswith(self.BRUKER_RAW2_MAGIC):
+            data, meta = self.read_bruker_raw(filepath)
             self._last_file_meta = meta
             return data
         self._last_file_meta = None
@@ -10633,7 +10816,9 @@ class XRDOriginPro(QMainWindow):
                     info = self.cif_summary(row[6]) if len(row) > 6 else None
                     r = self.table_quick_results.rowCount()
                     self.table_quick_results.insertRow(r)
-                    self.table_quick_results.setItem(r, 0, QTableWidgetItem(formula))
+                    item_formula = QTableWidgetItem(formula)
+                    item_formula.setData(Qt.ItemDataRole.UserRole, name_key)
+                    self.table_quick_results.setItem(r, 0, item_formula)
                     self.table_quick_results.setItem(r, 1, QTableWidgetItem(mineral))
                     self.table_quick_results.setItem(r, 2, QTableWidgetItem(
                         (info or {}).get("space_group") or ""))
@@ -10692,11 +10877,30 @@ class XRDOriginPro(QMainWindow):
         if not selected:
             return
         r = selected[0].row()
-        formula = self.table_quick_results.item(r, 0).text()
-        mineral = self.table_quick_results.item(r, 1).text()
-        name_key = f"{mineral} - {formula}" if mineral else formula
+        name_key = self._quick_row_key(r)
+        if name_key is None:
+            return
         self._render_quick_detail(name_key)
         self._plot_phase_from_memory(name_key)
+
+    def _quick_row_key(self, row):
+        """The lookup key stored on a results row when the search filled it.
+
+        Read back rather than rebuilt from the visible text: two entries can
+        share a formula and have no mineral name -- the monoclinic and cubic
+        CsSnCl3 polymorphs both appear as plain \"CsSnCl3\" -- and a
+        reconstructed key would collide, silently showing and plotting the
+        first of them for every such row.
+        """
+        item = self.table_quick_results.item(row, 0)
+        if item is None:
+            return None
+        key = item.data(Qt.ItemDataRole.UserRole)
+        if key:
+            return key
+        mineral = self.table_quick_results.item(row, 1)
+        mineral = mineral.text() if mineral else ""
+        return f"{mineral} - {item.text()}" if mineral else item.text()
 
     def _render_quick_detail(self, name_key):
         """Fill the details panel for the selected database entry."""
@@ -10741,17 +10945,11 @@ class XRDOriginPro(QMainWindow):
         if not selected:
             return
         r = selected[0].row()
-        formula = self.table_quick_results.item(r, 0).text()
-        mineral = self.table_quick_results.item(r, 1).text()
         full_id_str = self.table_quick_results.item(r, 4).text()
         cod_id = full_id_str.split('-')[1]
-        # Built exactly as quick_search_db stored it. It used to test
-        # `mineral != "Unknown"`, but the search writes the plain formula
-        # whenever the mineral name is EMPTY -- which is most COD entries --
-        # so the key was " - Formula" against a stored "Formula", missed the
-        # lookup, and the button silently did nothing.
-        name_key = f"{mineral} - {formula}" if mineral else formula
-        if name_key not in self.search_results_memory:
+        # Read back from the row rather than rebuilt: see _quick_row_key.
+        name_key = self._quick_row_key(r)
+        if name_key is None or name_key not in self.search_results_memory:
             QMessageBox.warning(
                 self, "Entry Not Available",
                 "That entry's calculated pattern is no longer in memory. "
