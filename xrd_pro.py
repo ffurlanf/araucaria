@@ -5153,6 +5153,28 @@ class XRDOriginPro(QMainWindow):
         hl_uvw.addWidget(QLabel("W:"))
         hl_uvw.addWidget(self.spin_w)
 
+        # Caglioti coefficients are easy to get wrong and their failure is
+        # silent: FWHM^2 = U tan^2(th) + V tan(th) + W is a parabola in
+        # tan(th) that can dip below zero over a wide angular range, where
+        # the instrumental width is then clamped to zero and every peak is
+        # treated as if the diffractometer contributed no broadening at all.
+        # Fitting them against a standard measured on the same instrument
+        # removes the guesswork entirely.
+        self.btn_fit_uvw = QPushButton("Fit U,V,W from a Standard...")
+        self.btn_fit_uvw.setToolTip(
+            "Refine the instrumental U, V, W against a standard (Si, LaB6, CeO2) "
+            "measured in the same geometry.\n"
+            "Load the standard as a dataset first; its peaks are fitted "
+            "automatically and the Caglioti equation is least-squared to their "
+            "widths.")
+        self.btn_fit_uvw.clicked.connect(self.fit_uvw_from_standard)
+
+        self.lbl_uvw_status = QLabel("")
+        self.lbl_uvw_status.setWordWrap(True)
+        self.lbl_uvw_status.setStyleSheet("font-size: 11px;")
+        for _sp in (self.spin_u, self.spin_v, self.spin_w):
+            _sp.valueChanged.connect(self.refresh_uvw_status)
+
         self.combo_profile_shape = QComboBox()
         self.combo_profile_shape.addItems(["Lorentzian (B_obs - B_inst)", "Gaussian (sqrt(B_obs^2 - B_inst^2))"])
 
@@ -5163,6 +5185,9 @@ class XRDOriginPro(QMainWindow):
         mic_f.addRow("Dataset (Fit peaks first):", self.combo_micro_ds)
         mic_f.addRow("Shape Factor (K):", self.spin_k_factor)
         mic_f.addRow("Inst. IRF (U,V,W):", hl_uvw)
+        mic_f.addRow("", self.btn_fit_uvw)
+        mic_f.addRow("", self.lbl_uvw_status)
+        self.refresh_uvw_status()
         mic_f.addRow("Subtraction Model:", self.combo_profile_shape)
         mic_f.addRow(self.btn_calc_micro)
         mic_g.setLayout(mic_f)
@@ -6728,6 +6753,23 @@ class XRDOriginPro(QMainWindow):
         self.update_plot()
         self.toolbar.update()
 
+    @staticmethod
+    def _snip_background(y_raw, n_iter=40):
+        """SNIP background estimate (Ryan et al. 1988): each channel is
+        repeatedly replaced by the lesser of itself and the mean of two
+        channels an equal distance either side, over widening windows, so
+        narrow features are clipped away and broad ones survive."""
+        bg = np.array(y_raw, dtype=float, copy=True)
+        for p in range(1, int(n_iter) + 1):
+            if 2 * p >= bg.size:
+                break
+            temp = np.copy(bg)
+            temp[p:-p] = np.minimum(bg[p:-p], (bg[:-2 * p] + bg[2 * p:]) / 2.0)
+            bg = temp
+        if len(bg) > 11:
+            bg = savgol_filter(bg, window_length=11, polyorder=2)
+        return bg
+
     def apply_snip_bg(self):
         """Apply SNIP background subtraction."""
         if not self.datasets:
@@ -6738,13 +6780,7 @@ class XRDOriginPro(QMainWindow):
                 continue
             mask = ds["x"] > 0.001
             x_raw, y_raw = ds["x"][mask], ds["y"][mask]
-            bg = np.copy(y_raw)
-            for p in range(1, n_iter+1):
-                temp = np.copy(bg)
-                temp[p:-p] = np.minimum(bg[p:-p], (bg[:-2*p] + bg[2*p:]) / 2.0)
-                bg = temp
-            if len(bg) > 11:
-                bg = savgol_filter(bg, window_length=11, polyorder=2)
+            bg = self._snip_background(y_raw, n_iter)
             step = max(1, len(x_raw) // 60)
             ds["bg_anchors"] = [(x_raw[idx], bg[idx]) for idx in range(0, len(x_raw), step)]
             if (x_raw[-1], bg[-1]) not in ds["bg_anchors"]:
@@ -8530,6 +8566,32 @@ class XRDOriginPro(QMainWindow):
             return QMessageBox.warning(self, "No Peaks", "Fit a peak first.")
         K, lam = self.spin_k_factor.value(), self._ds_lambda(ds)
         U, V, W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
+        # Refuse to report a size and strain that were silently computed with
+        # no instrumental correction. Where U tan^2(th) + V tan(th) + W is
+        # negative the width cannot be evaluated and was previously clamped to
+        # zero, so every peak in that range was deconvoluted against an
+        # instrument contributing nothing -- which makes the crystallite size
+        # come out far too small with no indication that anything is wrong.
+        bad = self.caglioti_invalid_range(U, V, W)
+        if bad is not None:
+            fitted = [f["x0"] for f in ds["fits"]
+                      if bad[0] <= f.get("x0", -1) <= bad[1]]
+            if fitted:
+                lo, hi = bad
+                if QMessageBox.warning(
+                        self, "Instrumental Resolution Is Not Usable",
+                        f"U tan²θ + V tanθ + W is negative between {lo:.1f}° and "
+                        f"{hi:.1f}° 2θ, and {len(fitted)} of the {len(ds['fits'])} "
+                        f"fitted peaks fall in that range.\n\n"
+                        f"There the instrumental width cannot be evaluated and is "
+                        f"taken as zero, so those peaks are not deconvoluted at all "
+                        f"and the crystallite size will come out too small.\n\n"
+                        f"Use \"Fit U,V,W from a Standard...\" with a Si, LaB6 or "
+                        f"CeO2 pattern measured in the same geometry.\n\n"
+                        f"Continue anyway?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                    return
         is_gauss = "Gaussian" in self.combo_profile_shape.currentText()
         self.table_micro.setRowCount(0)
         self.ax_wh.clear()
@@ -8919,6 +8981,165 @@ class XRDOriginPro(QMainWindow):
                     ds["fits"].clear()
             self.table_fits.setRowCount(0)
             self.update_plot_keep_zoom()
+
+    @staticmethod
+    def caglioti_invalid_range(U, V, W):
+        """The 2theta interval over which U tan^2(th) + V tan(th) + W < 0.
+
+        Returns (lo, hi) in degrees, or None when the instrumental width is
+        positive at every angle. A refined instrumental resolution function
+        must be positive everywhere it is used: where it is not, the width
+        cannot be evaluated and the code silently clamps it to zero, so every
+        peak in that range is deconvoluted against an instrument that
+        contributes nothing. Measured on a real case -- U=0.0059, V=-0.0133,
+        W=0.0037, taken from a Rietveld refinement -- the expression is
+        negative from 36.0 to 125.2 degrees, which is nearly the whole of a
+        typical lab scan.
+        """
+        if abs(U) < 1e-12:
+            if abs(V) < 1e-12:
+                return None if W >= 0 else (0.0, 180.0)
+            root = -W / V
+            if root <= 0:
+                return None if (V > 0 or W >= 0) else (0.0, 180.0)
+            edge = 2.0 * math.degrees(math.atan(root))
+            return (0.0, edge) if V > 0 else (edge, 180.0)
+        disc = V * V - 4.0 * U * W
+        if disc <= 0:
+            # No real root: the parabola never crosses zero, so its sign is
+            # the sign of U everywhere.
+            return None if U > 0 else (0.0, 180.0)
+        r1 = (-V - math.sqrt(disc)) / (2.0 * U)
+        r2 = (-V + math.sqrt(disc)) / (2.0 * U)
+        lo_t, hi_t = min(r1, r2), max(r1, r2)
+        if U > 0:
+            # Negative strictly between the roots.
+            if hi_t <= 0:
+                return None
+            lo_t = max(lo_t, 0.0)
+            return (2.0 * math.degrees(math.atan(lo_t)),
+                    2.0 * math.degrees(math.atan(hi_t)))
+        # U < 0: negative outside the roots, so it always fails at high angle.
+        return (2.0 * math.degrees(math.atan(max(hi_t, 0.0))), 180.0)
+
+    def refresh_uvw_status(self):
+        """Say plainly whether the current U, V, W can be used at all."""
+        if not hasattr(self, "lbl_uvw_status"):
+            return
+        U, V, W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
+        bad = self.caglioti_invalid_range(U, V, W)
+        if bad is None:
+            self.lbl_uvw_status.setText(
+                "<span style='color:#2E7D32;'>Instrumental width is positive at every angle.</span>")
+            return
+        lo, hi = bad
+        self.lbl_uvw_status.setText(
+            f"<span style='color:#C62828;'><b>Warning:</b> U tan²θ + V tanθ + W is negative "
+            f"between {lo:.1f}° and {hi:.1f}° 2θ. In that range the instrumental width is "
+            f"taken as zero, so peaks there are not deconvoluted at all and the crystallite "
+            f"size comes out too small. Fit U, V, W against a standard.</span>")
+
+    def fit_uvw_from_standard(self):
+        """Refine U, V, W against a standard measured on the same instrument.
+
+        The peaks of a line-width standard carry no sample broadening worth
+        speaking of, so their fitted widths ARE the instrumental resolution
+        function; least-squares of FWHM^2 against tan(theta) then gives the
+        three Caglioti coefficients directly. This replaces typing in values
+        from elsewhere, which is where the silently-negative case comes from.
+        """
+        if not self.datasets:
+            QMessageBox.warning(self, "No Data", "Load the standard's pattern first.")
+            return
+        names = [ds.get("legend") or ds.get("name") or f"Dataset {i+1}"
+                 for i, ds in enumerate(self.datasets)]
+        name, ok = QInputDialog.getItem(
+            self, "Fit U, V, W from a Standard",
+            "Which loaded dataset is the line-width standard\n"
+            "(Si, LaB6, CeO2 ... measured in the same geometry)?",
+            names, 0, False)
+        if not ok:
+            return
+        ds = self.datasets[names.index(name)]
+        lam = self._ds_lambda(ds)
+        res = self._caglioti_from_pattern(ds)
+        if res is None:
+            QMessageBox.warning(
+                self, "Not Enough Peaks",
+                "Fewer than three peaks could be fitted in that pattern, which is "
+                "not enough to determine three coefficients. Check that it is the "
+                "right dataset and that it covers a reasonable angular range.")
+            return
+        U, V, W, rms, npk, lo2th, hi2th, fw_lo, fw_hi = res
+        bad = self.caglioti_invalid_range(U, V, W)
+        warn = ""
+        if bad is not None:
+            warn = (f"\n\nNote: even the fitted values go negative between "
+                    f"{bad[0]:.1f}° and {bad[1]:.1f}° 2θ, which usually means the "
+                    f"standard's peaks were poorly fitted or span too narrow a range.")
+        cur_U, cur_V, cur_W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
+        msg = (f"Fitted to {npk} peaks of \"{name}\" over {lo2th:.1f}-{hi2th:.1f}° 2θ "
+               f"(λ = {lam:.5f} Å), whose widths run {fw_lo:.4f}-{fw_hi:.4f}°.\n\n"
+               f"    U = {U:+.6f}\n    V = {V:+.6f}\n    W = {W:+.6f}\n\n"
+               f"Agreement: rms(observed − calculated FWHM) = {rms:.4f}°.\n\n"
+               f"Current values are U = {cur_U:+.6f}, V = {cur_V:+.6f}, W = {cur_W:+.6f}."
+               f"{warn}\n\nApply the fitted values?")
+        if QMessageBox.question(self, "Fitted Instrumental Resolution", msg,
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.Yes) != QMessageBox.StandardButton.Yes:
+            return
+        for spin, val in ((self.spin_u, U), (self.spin_v, V), (self.spin_w, W)):
+            spin.setValue(val)
+        self.refresh_uvw_status()
+        self.statusBar().showMessage(
+            f"Instrumental U, V, W fitted to {npk} peaks of {name} (rms {rms:.4f}°)", 8000)
+
+    def _caglioti_from_pattern(self, ds):
+        """Fit every resolvable peak of `ds` and least-square the Caglioti
+        equation to their widths. Returns None if too few peaks survive."""
+        x = np.asarray(ds["x"], dtype=float)
+        y = np.asarray(ds["y"], dtype=float)
+        keep = x > 0.001
+        x, y = x[keep], y[keep]
+        if x.size < 50:
+            return None
+        net = np.clip(y - self._snip_background(y), 0.0, None)
+        if not np.isfinite(net).any() or net.max() <= 0:
+            return None
+        idx, _ = find_peaks(net, height=0.02 * net.max(), distance=10)
+        centres, widths = [], []
+        for i in idx:
+            c = x[i]
+            m = (x > c - 0.8) & (x < c + 0.8)
+            xs, ys = x[m], net[m]
+            if xs.size < 10 or ys.max() <= 0:
+                continue
+            try:
+                q, _ = curve_fit(pseudo_voigt, xs, ys,
+                                 p0=[c, ys.max(), 0.1, 0.5, 0.0],
+                                 bounds=([c - 0.3, 0, 0.005, 0.0, -0.9],
+                                         [c + 0.3, ys.max() * 2.0, 3.0, 1.0, 0.9]),
+                                 maxfev=8000)
+            except Exception:
+                continue
+            if abs(q[0] - c) > 0.3 or not (0.005 < q[2] < 3.0):
+                continue
+            centres.append(q[0])
+            widths.append(q[2])
+        if len(centres) < 3:
+            return None
+        t2 = np.asarray(centres)
+        fw = np.asarray(widths)
+        tn = np.tan(np.radians(t2 / 2.0))
+        A = np.vstack([tn ** 2, tn, np.ones_like(tn)]).T
+        try:
+            sol, *_ = np.linalg.lstsq(A, fw ** 2, rcond=None)
+        except np.linalg.LinAlgError:
+            return None
+        pred = np.sqrt(np.clip(A @ sol, 1e-12, None))
+        rms = float(np.sqrt(np.mean((fw - pred) ** 2)))
+        return (float(sol[0]), float(sol[1]), float(sol[2]), rms, len(centres),
+                float(t2.min()), float(t2.max()), float(fw.min()), float(fw.max()))
 
     def recalc_scherrer(self):
         """Recalculate Scherrer size for all fitted peaks."""
