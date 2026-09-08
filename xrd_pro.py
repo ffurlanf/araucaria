@@ -4343,8 +4343,14 @@ class XRDOriginPro(QMainWindow):
         f1.addRow("X-Axis Mode:", self.combo_xaxis)
         g2.setLayout(f1)
 
-        l1.addWidget(g1)
-        l1.addWidget(g2)
+        sa1 = QScrollArea()
+        sa1.setWidgetResizable(True)
+        sc1 = QWidget()
+        sl1 = QVBoxLayout(sc1)
+        sl1.addWidget(g1)
+        sl1.addWidget(g2)
+        sa1.setWidget(sc1)
+        l1.addWidget(sa1)
         self.tabs.addTab(t1, "1. Data & Physics")
 
     def _init_tab_analysis(self):
@@ -4608,10 +4614,14 @@ class XRDOriginPro(QMainWindow):
         qf = QFormLayout()
 
         self.input_quick_search = QLineEdit()
-        self.input_quick_search.setPlaceholderText("TiO2, Rutile, or a composition: Cs, Sn, Cl")
+        self.input_quick_search.setPlaceholderText("TiO2, Rutile, or a composition: Cs, Sn, Cl|Br, -O")
         self.input_quick_search.setToolTip(
-            "Type a formula or mineral name to match it literally, or list elements\n"
-            "separated by commas (Cs, Sn, Cl) to find every entry containing all of them.\n"
+            "Type a formula or mineral name to match it literally, or write a\n"
+            "composition from element symbols:\n"
+            "    Cs, Sn, Cl      all three present\n"
+            "    Cs, Cl|Br       caesium, with chlorine or bromine\n"
+            "    Cs, Sn, -O      caesium and tin, no oxygen\n"
+            "    Cs and Sn not O   the same, spelled out\n"
             "Combine with \"# Elements\" to require that many distinct elements in total.")
         self.input_quick_search.returnPressed.connect(self.quick_search_db)
 
@@ -5077,13 +5087,23 @@ class XRDOriginPro(QMainWindow):
         self.btn_export_pdf.setStyleSheet("background-color: #D32F2F; color: white; font-weight: bold; height: 45px;")
         self.btn_export_pdf.clicked.connect(self.export_pdf_report)
 
-        l4.addWidget(eg)
-        l4.addWidget(dg)
-        l4.addWidget(leg_g)
-        l4.addWidget(pl_g)
-        l4.addWidget(self.btn_export)
-        l4.addWidget(self.btn_export_pdf)
-        l4.addStretch()
+        # Scrollable, like tabs 2, 3 and 5. On a 14-inch laptop the control
+        # panel is barely 600 px tall, and this tab's four groups plus two
+        # large buttons do not fit: without a scroll area the widgets are
+        # squeezed until rows become unreadable, with no way to reach them.
+        sa4 = QScrollArea()
+        sa4.setWidgetResizable(True)
+        sc4 = QWidget()
+        sl4 = QVBoxLayout(sc4)
+        sl4.addWidget(eg)
+        sl4.addWidget(dg)
+        sl4.addWidget(leg_g)
+        sl4.addWidget(pl_g)
+        sl4.addWidget(self.btn_export)
+        sl4.addWidget(self.btn_export_pdf)
+        sl4.addStretch()
+        sa4.setWidget(sc4)
+        l4.addWidget(sa4)
         self.tabs.addTab(t4, "4. Export")
 
     def _init_tab_microstructure(self):
@@ -5252,7 +5272,7 @@ class XRDOriginPro(QMainWindow):
         fi.addRow("", self.check_insitu_norm)
         fi.addRow("", self.btn_plot_insitu)
         ig.setLayout(fi)
-        l6.addWidget(ig)
+
 
         # Kinetic Extraction
         kg = QGroupBox("Kinetic / Thermal Extraction (Phase Transitions)")
@@ -5332,8 +5352,15 @@ class XRDOriginPro(QMainWindow):
         fk.addRow(self.btn_kin_analyse)
         fk.addRow(self.btn_export_kin)
         kg.setLayout(fk)
-        l6.addWidget(kg)
-        l6.addStretch()
+        sa6 = QScrollArea()
+        sa6.setWidgetResizable(True)
+        sc6 = QWidget()
+        sl6 = QVBoxLayout(sc6)
+        sl6.addWidget(ig)
+        sl6.addWidget(kg)
+        sl6.addStretch()
+        sa6.setWidget(sc6)
+        l6.addWidget(sa6)
         self.tabs.addTab(t6, "6. In-Situ")
 
     def _init_tab_rigid_body(self):
@@ -10207,24 +10234,64 @@ class XRDOriginPro(QMainWindow):
 
     @classmethod
     def parse_element_query(cls, text):
-        """Read a search box as a list of required elements, or None.
+        """Read a search box as a boolean composition query, or None.
 
-        Returns None whenever the text is not unambiguously a list of element
-        symbols, so that "TiO2" and "Rutile" keep working as the free-text
-        formula/name search they have always been. A comma is what marks the
-        compositional intent: "Cs, Sn, Cl" is a composition, "CsSnCl3" is a
-        formula to look up literally.
+        Returns (groups, excluded), where `groups` is a list of alternative
+        sets that must EACH be satisfied and `excluded` a list of elements
+        that must be absent -- so the query as a whole reads
+
+            (a1 or a2 ...) and (b1 or b2 ...) and ... and not x and not y
+
+        The syntax stays close to how a chemist would write it:
+
+            Cs, Sn, Cl      all three present
+            Cs, Cl|Br       caesium with either chloride or bromide
+            Cs, Sn, -O      caesium and tin, no oxygen
+            Cs and Sn not O the same, spelled out
+
+        Returns None whenever the text is not unambiguously composed of
+        element symbols, so "TiO2" and "Rutile" keep working as the free-text
+        formula/name search they have always been. A separator is what marks
+        the compositional intent: "Cs, Sn, Cl" is a composition, "CsSnCl3" is
+        a formula to look up literally.
         """
-        raw = [t.strip() for t in str(text or "").split(",")]
-        if len(raw) < 2 or not all(raw):
+        raw = str(text or "").strip()
+        if not raw:
             return None
-        out = []
-        for token in raw:
-            if token not in cls.ELEMENT_SYMBOLS:
+        # Spelled-out operators are accepted as synonyms of the symbols, so a
+        # user who writes "Cs and Sn not O" gets what they meant.
+        norm = re.sub(r"\s+(?:and|AND|e|E)\s+", ",", raw)
+        norm = re.sub(r"\s+(?:not|NOT|sem|SEM)\s+", ",-", norm)
+        norm = re.sub(r"\s+(?:or|OR|ou|OU)\s+", "|", norm)
+        tokens = [t.strip() for t in re.split(r"[,;]+", norm) if t.strip()]
+        if not tokens:
+            return None
+        groups, excluded = [], []
+        for token in tokens:
+            negated = token[0] in "-!~"
+            body = token[1:].strip() if negated else token
+            if not body:
                 return None
-            if token not in out:
-                out.append(token)
-        return out
+            alts = [a.strip() for a in body.split("|") if a.strip()]
+            if not alts or any(a not in cls.ELEMENT_SYMBOLS for a in alts):
+                return None
+            if negated:
+                # "not (Cl or Br)" means neither, so each alternative of a
+                # negated group is excluded on its own.
+                for a in alts:
+                    if a not in excluded:
+                        excluded.append(a)
+            else:
+                if alts not in groups:
+                    groups.append(alts)
+        if not groups and not excluded:
+            return None
+        # A single bare symbol is ambiguous -- "Si" is as likely to mean the
+        # formula Si as the element -- so require either more than one term or
+        # an explicit operator before treating it as a composition.
+        if len(groups) == 1 and len(groups[0]) == 1 and not excluded:
+            return None
+        return groups, excluded
 
     def quick_search_db(self):
         """Quick search the database for a phase."""
@@ -10238,7 +10305,9 @@ class XRDOriginPro(QMainWindow):
         # searches by COMPOSITION: every named element must be present.
         # Anything else keeps the original literal formula/name substring
         # search, so "TiO2" and "Rutile" behave as they always have.
-        required = self.parse_element_query(query)
+        parsed = self.parse_element_query(query)
+        required = parsed[0] if parsed else None
+        excluded = parsed[1] if parsed else []
         self.table_quick_results.setRowCount(0)
         self.search_results_memory.clear()
         added_count = 0
@@ -10271,7 +10340,7 @@ class XRDOriginPro(QMainWindow):
                         has_blob = True
                 search_terms = []
                 sql_parts = []
-                if required:
+                if parsed:
                     if not formula_col:
                         continue
                     # Coarse, deliberately over-inclusive prefilter: LIKE is
@@ -10279,8 +10348,15 @@ class XRDOriginPro(QMainWindow):
                     # HgCSNCl. That is the safe direction -- it must never
                     # drop an entry the exact test would keep -- and
                     # formula_elements() applies the exact test below.
-                    sql_parts.append(" AND ".join(f"{formula_col} LIKE ?" for _ in required))
-                    search_terms.extend(f"%{el}%" for el in required)
+                    # Each required group becomes an OR of LIKEs, and the
+                    # groups are ANDed together. Exclusions are deliberately
+                    # NOT expressed here: the coarse LIKE over-matches, so a
+                    # NOT LIKE would drop entries the exact test would keep.
+                    clauses = []
+                    for alts in required:
+                        clauses.append("(" + " OR ".join(f"{formula_col} LIKE ?" for _ in alts) + ")")
+                        search_terms.extend(f"%{el}%" for el in alts)
+                    sql_parts.append(" AND ".join(clauses))
                 else:
                     if formula_col:
                         sql_parts.append(f"{formula_col} LIKE ? COLLATE NOCASE")
@@ -10293,7 +10369,7 @@ class XRDOriginPro(QMainWindow):
                 # A compositional search rejects most of what the coarse
                 # prefilter returns, so it has to read more rows than it
                 # keeps; the literal search keeps almost everything it reads.
-                remaining = (100 - added_count) * (40 if required else 1)
+                remaining = (100 - added_count) * (40 if parsed else 1)
                 blob_expr = "peaks_blob" if has_blob else "NULL"
                 pattern_clause = "((dvalue IS NOT NULL AND TRIM(dvalue) != '') OR peaks_blob IS NOT NULL)" if has_blob else "(dvalue IS NOT NULL AND TRIM(dvalue) != '')"
                 c.execute(
@@ -10309,10 +10385,12 @@ class XRDOriginPro(QMainWindow):
                     mineral = row[2] if row[2] else ""
                     scanned += 1
                     els = None
-                    if required or n_els_wanted:
+                    if parsed or n_els_wanted:
                         els = self.formula_elements(formula)
                     # Exact composition test, on real element symbols.
-                    if required and not all(el in els for el in required):
+                    if required and not all(any(a in els for a in alts) for alts in required):
+                        continue
+                    if excluded and any(el in els for el in excluded):
                         continue
                     # "# Elements" restricts to entries with exactly that many
                     # distinct elements -- the difference between "contains Cs,
@@ -10347,8 +10425,11 @@ class XRDOriginPro(QMainWindow):
                 continue
             finally:
                 conn.close()
-        if required:
-            detail = "containing " + ", ".join(required)
+        if parsed:
+            bits = [" or ".join(alts) if len(alts) > 1 else alts[0] for alts in (required or [])]
+            detail = ("containing " + " and ".join(bits)) if bits else "matching any composition"
+            if excluded:
+                detail += (" and " if bits else "") + "without " + ", ".join(excluded)
         else:
             detail = f"matching \"{query}\""
         if n_els_wanted:
@@ -10364,7 +10445,10 @@ class XRDOriginPro(QMainWindow):
                 + (f"{scanned} entries were examined.\n\n" if scanned else "")
                 + "To search by composition, list the elements separated by commas "
                   "(for example \"Cs, Sn, Cl\"); every one of them must be present. "
-                  "Without commas the text is matched literally against the formula "
+                  "Use | for alternatives and - to exclude, so \"Cs, Cl|Br, -O\" means "
+                  "caesium, with chlorine or bromine, and no oxygen. The words and, or "
+                  "and not work as well.\n"
+                  "Without a separator the text is matched literally against the formula "
                   "and mineral name, so \"TiO2\" and \"Rutile\" both work.\n"
                   "\"# Elements\" additionally requires that many distinct elements "
                   "in total, which is how you separate CsSnCl3 from Cs2CuSbCl6.")

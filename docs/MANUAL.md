@@ -84,7 +84,16 @@ A fast, simple lookup separate from full search-match — useful when you alread
 
 - **Search Phase** (text) — finds entries across all loaded databases (up to 100 results), in either of two ways depending on what you type. Press Enter or use **Search Database** to run it.
   - **A formula or mineral name**, matched literally against both fields: `TiO2`, `Rutile`, `Al2O3`.
-  - **A composition**, written as element symbols separated by commas: `Cs, Sn, Cl` returns every entry containing all three, whatever else it also contains. This is a genuine compositional search, not a text match — the formula is decomposed into real element symbols, so `Cs` does not spuriously match the "CS" in `HgCSNCl` the way a substring search does. On a 527,000-entry COD database, `Cs, Sn, Cl` returns 16 entries where a substring search returns 41, the extra 25 being organics that merely contain the letter pairs.
+  - **A composition**, written from element symbols with boolean operators. This is a genuine compositional search, not a text match — the formula is decomposed into real element symbols, so `Cs` does not spuriously match the "CS" in `HgCSNCl` the way a substring search does. On a 527,000-entry COD database, `Cs, Sn, Cl` returns 16 entries where a substring search returns 41, the extra 25 being organics that merely contain the letter pairs.
+
+    | Query | Meaning |
+    |---|---|
+    | `Cs, Sn, Cl` | all three present (comma = AND) |
+    | `Cs, Cl\|Br` | caesium, with chlorine **or** bromine |
+    | `Cs, Sn, -O` | caesium and tin, **no** oxygen |
+    | `Cs and Sn not O` | the same, spelled out (`and`, `or`, `not` all work) |
+
+    Exclusions are applied after the entries are retrieved rather than in the database query, because the coarse text prefilter over-matches and a negated text filter would discard entries the exact test would have kept.
 - **# Elements** — require exactly this many distinct elements in total, or **Any** for no restriction. This is what separates "contains Cs, Sn and Cl" from "is a caesium tin chloride and nothing else": `Cs, Sn, Cl` alone returns 16 entries; with **3** it returns the 7 true ternaries (CsSnCl₃, Cs₂SnCl₆, CsSn₂Cl₅), and with **5** the single CsBa₂SnS₄Cl.
 - **Search Database** — runs the lookup, filling the results table (Formula, Name, COD ID). Selecting a row previews that entry's calculated pattern on the plot; **Add Selected to Confirmed** adds it directly, bypassing search-match scoring.
 - Selecting a result row overlays its reference stick pattern (purple lines) on the plot.
