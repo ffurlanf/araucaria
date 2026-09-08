@@ -10,7 +10,7 @@ You can drag and drop files onto the window at any time: diffraction data files 
 
 ## Tab 1 — Data & Physics
 
-![The XRD Pro window: the seven-tab control panel on the left, the plot panel on the right.](img/fig01_overview.png)
+![The XRD Pro window: the seven-tab control panel on the left, the plot panel on the right.][image-1]
 
 *The whole window, with a three-phase mixture loaded. Every figure in this manual is a real screenshot of the program working on real data — the Al₂O₃/TiO₂/NaCl mixture used as the worked example throughout.*
 
@@ -30,7 +30,7 @@ This is where you load your diffraction data and tell the app what radiation was
 
 ### Physical Parameters
 
-- **Radiation** — for each of Cu, Mo, Co, and Ag, you can pick either the **Kα1** wavelength alone (1.54056, 0.70930, 1.78896, or 0.55941 Å) or the **Kα weighted average** of Kα1 and Kα2 (1.54184, 0.71073, 1.79026, or 0.56088 Å; λ̄ = (2λ_Kα1 + λ_Kα2)/3), plus **User Defined**. Selecting a named source auto-fills the wavelength below and locks it; choose **User Defined** to type your own. Use the weighted-average option if you have *not* stripped Kα2 (Tab 2) and want d-spacings/search-match to account for the small systematic shift the unresolved Kα2 component introduces, without altering the recorded intensity profile itself. See "Peak Detection" in Tab 2 for how this choice also affects automatic peak finding. **This setting is per file**: select a row in the file table (Tab 1) to see and edit that dataset's own radiation — with more than one row selected, a change here applies to all of them at once. Every dataset then converts its own d-spacing/2θ/1Q with its own wavelength everywhere this matters (plotting, peak detection, RIR, TOPAS export, search-match, microstructure).
+- **Radiation** — for each of Cu, Mo, Co, and Ag, you can pick either the **Kα1** wavelength alone (1.54056, 0.70930, 1.78896, or 0.55941 Å) or the **Kα weighted average** of Kα1 and Kα2 (1.54184, 0.71073, 1.79026, or 0.56088 Å; λ̄ = (2λ\_Kα1 + λ\_Kα2)/3), plus **User Defined**. Selecting a named source auto-fills the wavelength below and locks it; choose **User Defined** to type your own. Use the weighted-average option if you have *not* stripped Kα2 (Tab 2) and want d-spacings/search-match to account for the small systematic shift the unresolved Kα2 component introduces, without altering the recorded intensity profile itself. See "Peak Detection" in Tab 2 for how this choice also affects automatic peak finding. **This setting is per file**: select a row in the file table (Tab 1) to see and edit that dataset's own radiation — with more than one row selected, a change here applies to all of them at once. Every dataset then converts its own d-spacing/2θ/1Q with its own wavelength everywhere this matters (plotting, peak detection, RIR, TOPAS export, search-match, microstructure).
 - **λ (Å)** — wavelength, 0.01–10.0 Å. Editable only when Radiation is "User Defined". Changing it recomputes every d-spacing/1/Q value for the selected dataset(s).
 - **X-Axis Mode** — plot the pattern against **2θ**, **d-spacing**, or **1/Q**.
 
@@ -38,7 +38,7 @@ This is where you load your diffraction data and tell the app what radiation was
 
 ## Tab 2 — Analysis Tools
 
-![Tab 2, with a SNIP background applied and peaks located.](img/fig02_tab2_analysis.png)
+![Tab 2, with a SNIP background applied and peaks located.][image-2]
 
 Signal treatment, background subtraction, and peak detection — everything you do before search-match.
 
@@ -57,7 +57,7 @@ Signal treatment, background subtraction, and peak detection — everything you 
   SNIP works by repeatedly replacing each point with the lower of itself and the average of two points an equal distance to either side, over windows that widen with each iteration. Narrow features — Bragg peaks — cannot survive that comparison and are progressively clipped away, while broad features — the background and any amorphous halo — are left standing, so what remains after the last iteration is an estimate of the background alone. **SNIP Window** sets how many iterations run, which is what decides the narrowest feature treated as background: too few iterations leave peak tails in the background (under-subtraction), too many begin clipping genuinely broad features such as an amorphous halo, subtracting away signal you may want to keep. Values around 20–40 suit typical laboratory scans; increase it for patterns with unusually broad peaks. The estimate is smoothed and then used exactly like a manually fitted background, so you can always inspect the resulting curve on the plot before relying on it.
 - **Fit Method** — Cubic Spline, Polynomial, or Linear Spline, used to turn your background anchor points into a continuous curve.
 - **Poly Degree** — degree of the polynomial fit (only used when Fit Method is Polynomial).
-- **Auto BG Anchors** — places one background point per ~20 windows across the spectrum, at each window's local minimum.
+- **Auto BG Anchors** — places one background point per \~20 windows across the spectrum, at each window's local minimum.
 - **Clear All BG Anchors** — removes every background point and turns off subtraction.
 - **Manual BG Edit (OFF/ON)** — while ON, click the plot to add/drag a background point, right-click to remove one. Turns off Manual Peak Edit and Interactive Peak Fitting while active.
 - **Apply Subtraction to Plot** — switches the displayed pattern between raw and background-subtracted. This also affects peak finding, RIR intensities, and what gets exported to TOPAS.
@@ -86,9 +86,9 @@ The core of XRD Pro: turning peaks into identified phases, managing your referen
 
 ### 2. Database Lookup — by formula, mineral name or composition
 
-![Database Lookup: a composition query, with each entry's space group and cell, and the details panel for the selected row.](img/fig04_dblookup.png)
+![Database Lookup: a composition query, with each entry's space group and cell, and the details panel for the selected row.][image-3]
 
-*Searching `Cs, Sn, Cl` with **# Elements** 3 returns the seven true ternaries, and the two CsSnCl₃ polymorphs — monoclinic P2₁/n and cubic Pm-3m — are told apart in the list itself.*
+*Searching `Cs, Sn, Cl` with **\# Elements** 3 returns the seven true ternaries, and the two CsSnCl₃ polymorphs — monoclinic P2₁/n and cubic Pm-3m — are told apart in the list itself.*
 
 A fast, simple lookup separate from full search-match — useful when you already know roughly what you're looking for.
 
@@ -96,16 +96,11 @@ A fast, simple lookup separate from full search-match — useful when you alread
   - **A formula or mineral name**, matched literally against both fields: `TiO2`, `Rutile`, `Al2O3`.
   - **A composition**, written from element symbols with boolean operators. This is a genuine compositional search, not a text match — the formula is decomposed into real element symbols, so `Cs` does not spuriously match the "CS" in `HgCSNCl` the way a substring search does. On a 527,000-entry COD database, `Cs, Sn, Cl` returns 16 entries where a substring search returns 41, the extra 25 being organics that merely contain the letter pairs.
 
-    | Query | Meaning |
-    |---|---|
-    | `Cs, Sn, Cl` | all three present (comma = AND) |
-    | `Cs, Cl\|Br` | caesium, with chlorine **or** bromine |
-    | `Cs, Sn, -O` | caesium and tin, **no** oxygen |
-    | `Cs and Sn not O` | the same, spelled out (`and`, `or`, `not` all work) |
+	(tbl)
 
-    Exclusions are applied after the entries are retrieved rather than in the database query, because the coarse text prefilter over-matches and a negated text filter would discard entries the exact test would have kept.
-- **# Elements** — require exactly this many distinct elements in total, or **Any** for no restriction. This is what separates "contains Cs, Sn and Cl" from "is a caesium tin chloride and nothing else": `Cs, Sn, Cl` alone returns 16 entries; with **3** it returns the 7 true ternaries (CsSnCl₃, Cs₂SnCl₆, CsSn₂Cl₅), and with **5** the single CsBa₂SnS₄Cl.
-- **Search Database** — runs the lookup, filling the results table with **Formula**, **Name**, **Space group**, **Cell a, b, c** and **COD ID**. The space group and cell are read from each entry's stored CIF, so the polymorphs can be told apart in the list itself — searching `Cs, Sn, Cl` with **# Elements** 3 shows at a glance that CsSnCl₃ is deposited both as monoclinic *P2₁/n* (a = 16.10, b = 7.425, c = 5.748 Å, β = 93.2°) and as cubic *Pm-3m* (a = 5.504 Å).
+	Exclusions are applied after the entries are retrieved rather than in the database query, because the coarse text prefilter over-matches and a negated text filter would discard entries the exact test would have kept.
+- **\# Elements** — require exactly this many distinct elements in total, or **Any** for no restriction. This is what separates "contains Cs, Sn and Cl" from "is a caesium tin chloride and nothing else": `Cs, Sn, Cl` alone returns 16 entries; with **3** it returns the 7 true ternaries (CsSnCl₃, Cs₂SnCl₆, CsSn₂Cl₅), and with **5** the single CsBa₂SnS₄Cl.
+- **Search Database** — runs the lookup, filling the results table with **Formula**, **Name**, **Space group**, **Cell a, b, c** and **COD ID**. The space group and cell are read from each entry's stored CIF, so the polymorphs can be told apart in the list itself — searching `Cs, Sn, Cl` with **\# Elements** 3 shows at a glance that CsSnCl₃ is deposited both as monoclinic *P2₁/n* (a = 16.10, b = 7.425, c = 5.748 Å, β = 93.2°) and as cubic *Pm-3m* (a = 5.504 Å).
 - Selecting a row previews that entry's calculated pattern on the plot and fills the **details panel** beneath the table: formula, mineral name, COD ID, space group, the full cell with all three angles, the cell volume, and how many reflections the calculated pattern holds over what d range. An entry stored without a CIF says so rather than showing blanks — its pattern is still usable.
 - **Add Selected to Confirmed** adds the selected entry directly as a confirmed phase, bypassing search-match scoring. Use it when you already know what a phase is and only want its tick marks on the plot.
 - Selecting a result row overlays its reference stick pattern (purple lines) on the plot.
@@ -115,7 +110,7 @@ A fast, simple lookup separate from full search-match — useful when you alread
 
 ### 3. Search-Match Controls
 
-![Search-match controls and the ranked candidate list.](img/fig03_searchmatch.png)
+![Search-match controls and the ranked candidate list.][image-4]
 
 *The three real phases take the top three places. The **Cell** column of the results table shows how far each candidate's unit cell had to be scaled to fit.*
 
@@ -157,14 +152,14 @@ A fast, simple lookup separate from full search-match — useful when you alread
 
 ### 5. Semi-Quantitative Analysis (RIR)
 
-![The RIR table filled from the phases' own crystal structures.](img/fig05_rir.png)
+![The RIR table filled from the phases' own crystal structures.][image-5]
 
 *I/Ic computed from each structure — 3.721, 0.999 and 4.875 — paired with the integrated intensity of the line each value refers to. The recovered composition, 30.9 / 35.4 / 33.8 %, is within about two points of the nominal 33.3 % with nothing entered by hand.*
 
 - **Load Confirmed Phases for RIR Quant** — fills the table with one row per confirmed phase, auto-estimating each phase's experimental intensity from its strongest matching peak (default RIR = 1.00).
 - **Compute RIR from Structures** — calculates each phase's I/Ic from its own deposited crystal structure and writes it into the table, together with the integrated intensity of the line the value refers to. Nothing has to be looked up, and phases with no tabulated RIR are covered like any other.
 
-  For a Rietveld scale factor S = w/(ρV²) with ρ = m_cell/(N_A·V), the weight-normalised intensity of a reflection reduces to |F|²·m·LP/(V·m_cell). The ratio of that quantity to corundum's — computed with the same wavelength, the same scattering factors and the same thermal treatment, from a corundum entry in your own database — is the RIR, with every constant cancelling. Corundum comes out at 1.000 by definition; when the confirmed corundum is a *different* COD entry from the internal reference it should still land within a few thousandths, which is a free check that the calculation is behaving.
+  For a Rietveld scale factor S = w/(ρV²) with ρ = m\_cell/(N\_A·V), the weight-normalised intensity of a reflection reduces to |F|²·m·LP/(V·m\_cell). The ratio of that quantity to corundum's — computed with the same wavelength, the same scattering factors and the same thermal treatment, from a corundum entry in your own database — is the RIR, with every constant cancelling. Corundum comes out at 1.000 by definition; when the confirmed corundum is a *different* COD entry from the internal reference it should still land within a few thousandths, which is a free check that the calculation is behaving.
 
   Two details are not optional. Thermal displacement parameters are read from each CIF (falling back to B = 0.5 Å² where the entry has none), because without any damping the calculated intensities of near-degenerate reflections can rank in the wrong order and the RIR is defined on whichever line is strongest — for corundum the two candidates differ by 1.4%, and undamped the calculation picks the 57.48° line while the measured pattern of a real corundum-bearing mixture puts 43.34° clearly strongest. And the intensity written beside each value is an **integrated** one, because that is what I/Ic is defined on: on the 1:1:1 Al₂O₃/TiO₂/NaCl mixture, pairing the computed ratios with peak *heights* puts the composition 6.2 points from the nominal 33.3%, while the integrated intensities of the very same lines land within 1.6. The gap is widest for a broadened phase — the halite there was ground by hand and carries microstrain, so the same area arrives as a lower peak.
 
@@ -205,7 +200,7 @@ Note that the tick marks themselves are drawn only across the 2θ range your dat
 
 ## Tab 5 — Microstructure
 
-![Tab 5, warning that the instrumental resolution function cannot be used over most of the scan.](img/fig08_tab5_micro.png)
+![Tab 5, warning that the instrumental resolution function cannot be used over most of the scan.][image-6]
 
 *The status line reports that U tan²θ + V tanθ + W is negative between 36.0° and 125.2° 2θ for the values entered, so peaks in that range would receive no instrumental correction at all.*
 
@@ -275,7 +270,7 @@ For an **isothermal** series — one labelled in time, held at constant temperat
 
 > α(t) = 1 − exp[−(k t)ⁿ]
 
-which describes a transformation proceeding by nucleation and growth. Taking logarithms twice gives ln[−ln(1 − α)] = n ln t + n ln k, a straight line whose slope is **n** and whose intercept yields **k**; the fit uses only the 0.05 < α < 0.95 range, where the double logarithm is numerically stable and where the model is conventionally applied.
+which describes a transformation proceeding by nucleation and growth. Taking logarithms twice gives ln[−ln(1 − α)] = n ln t + n ln k, a straight line whose slope is **n** and whose intercept yields **k**; the fit uses only the 0.05 \< α \< 0.95 range, where the double logarithm is numerically stable and where the model is conventionally applied.
 
 **n** carries the mechanism. It is the sum of a growth-dimensionality term (1, 2 or 3) and a nucleation term (0 when a fixed number of nuclei is present from the start, 1 when nuclei keep appearing at a constant rate). That is why n ≈ 3 and n ≈ 4 both mean three-dimensional growth and differ only in whether nucleation continues; n ≈ 2 indicates two-dimensional (plate or disc) growth, and n ≈ 1 one-dimensional growth on saturated sites. **k** is the overall rate constant, in reciprocal units of the series axis. A reported n between the integers usually means mixed geometry or nucleation that neither starts nor continues cleanly, and is reported as such rather than rounded to the nearest textbook case.
 
@@ -285,7 +280,7 @@ For a **temperature ramp**, no Avrami fit is reported: JMAK describes isothermal
 
 *References:* Kolmogorov (1937), *Izv. Akad. Nauk SSSR Ser. Mat.* **1**, 355; Johnson & Mehl (1939), *Trans. AIME* **135**, 416; Avrami (1939), *J. Chem. Phys.* **7**, 1103; (1940) **8**, 212; (1941) **9**, 177.
 
-*Tip: when clicking on the In-Situ plot to set a target, click directly on the diffraction line itself (not blank space), and prefer a scan near the middle of the series rather than the first or last. Because the peak position shifts across the series (that's the whole point of tracking it) but the Search Window stays fixed, clicking mid-series minimizes how far the peak has to drift from your click point at either end — reducing the chance it drifts outside the window. Size the window to comfortably cover the total expected shift across the whole series (e.g. if you expect the peak to move ~0.3° from one end to the other, a ±0.4-0.5° window keeps it well inside at both extremes); after extracting, check that the position curve in the Kinetic Evolution plot moves smoothly with no abrupt jumps, which is the tell-tale sign the peak briefly left the window.*
+*Tip: when clicking on the In-Situ plot to set a target, click directly on the diffraction line itself (not blank space), and prefer a scan near the middle of the series rather than the first or last. Because the peak position shifts across the series (that's the whole point of tracking it) but the Search Window stays fixed, clicking mid-series minimizes how far the peak has to drift from your click point at either end — reducing the chance it drifts outside the window. Size the window to comfortably cover the total expected shift across the whole series (e.g. if you expect the peak to move \~0.3° from one end to the other, a ±0.4-0.5° window keeps it well inside at both extremes); after extracting, check that the position curve in the Kinetic Evolution plot moves smoothly with no abrupt jumps, which is the tell-tale sign the peak briefly left the window.*
 
 ---
 
@@ -303,10 +298,10 @@ Converts a 3D molecule file into TOPAS rigid-body syntax, for refining molecular
 Four sub-tabs, each with its own standard matplotlib toolbar (pan, zoom, save, and a Home button reset to the full data range):
 
 1. **Main XRD Pattern** — your primary diffraction plot. Mouse behavior depends on which edit mode (if any) is active:
-   - No edit mode: left-drag or middle-drag pans; scroll wheel zooms in/out around the cursor.
-   - Manual BG Edit ON (Tab 2): left-click adds/drags a background point, right-click removes one.
-   - Manual Peak Edit ON (Tab 2): left-click snaps a peak marker to the nearest point, right-click removes one.
-   - Interactive Peak Fitting ON (Tab 5): left-click fits a peak near the cursor, right-click removes the nearest fit.
+   2. No edit mode: left-drag or middle-drag pans; scroll wheel zooms in/out around the cursor.
+   3. Manual BG Edit ON (Tab 2): left-click adds/drags a background point, right-click removes one.
+   4. Manual Peak Edit ON (Tab 2): left-click snaps a peak marker to the nearest point, right-click removes one.
+   5. Interactive Peak Fitting ON (Tab 5): left-click fits a peak near the cursor, right-click removes the nearest fit.
 2. **W-H Plot** — displays the Williamson-Hall analysis from Tab 5.
 3. **In-Situ / 3D Maps** — displays the map from Tab 6; left-clicking it (outside pan/zoom mode) also feeds a 2θ value into Tab 6's next empty kinetics target.
 4. **Kinetic Evolution** — displays the peak-position/area-vs-temperature plot from Tab 6.
@@ -318,3 +313,10 @@ Four sub-tabs, each with its own standard matplotlib toolbar (pan, zoom, save, a
 - **Database growth is incremental, not instant.** A brand-new database will start with nothing and grow as "Incremental Update from COD" runs — this is by design, so you can start using the app immediately with a small sample and let coverage grow in the background.
 - **Element filters and 2θ tolerance matter a lot for search-match quality.** If you're getting too many or too few candidates, adjust the tolerance and include/exclude filters before assuming the database is missing your phase.
 - **Reset Sync Checkpoint is rarely what you want.** If a sync seems stuck or incomplete, check "Check Sync Status" first — the app resumes automatically on its own.
+
+[image-1]:	img/fig01_overview.png
+[image-2]:	img/fig02_tab2_analysis.png
+[image-3]:	img/fig04_dblookup.png
+[image-4]:	img/fig03_searchmatch.png
+[image-5]:	img/fig05_rir.png
+[image-6]:	img/fig08_tab5_micro.png
