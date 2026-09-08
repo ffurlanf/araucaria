@@ -4608,12 +4608,21 @@ class XRDOriginPro(QMainWindow):
         qf = QFormLayout()
 
         self.input_quick_search = QLineEdit()
-        self.input_quick_search.setPlaceholderText("e.g., TiO2 or Rutile")
+        self.input_quick_search.setPlaceholderText("TiO2, Rutile, or a composition: Cs, Sn, Cl")
+        self.input_quick_search.setToolTip(
+            "Type a formula or mineral name to match it literally, or list elements\n"
+            "separated by commas (Cs, Sn, Cl) to find every entry containing all of them.\n"
+            "Combine with \"# Elements\" to require that many distinct elements in total.")
+        self.input_quick_search.returnPressed.connect(self.quick_search_db)
 
         self.spin_quick_n_els = QSpinBox()
         self.spin_quick_n_els.setRange(0, 10)
         self.spin_quick_n_els.setValue(0)
         self.spin_quick_n_els.setSpecialValueText("Any")
+        self.spin_quick_n_els.setToolTip(
+            "Require exactly this many distinct elements in the formula.\n"
+            "\"Cs, Sn, Cl\" with 3 finds CsSnCl3 but not Cs2CuSbCl6; \"Any\" "
+            "places no restriction.")
 
         hl_quick_search = QHBoxLayout()
         hl_quick_search.addWidget(self.input_quick_search)
@@ -10167,16 +10176,73 @@ class XRDOriginPro(QMainWindow):
     # Quick Search Methods
     # ============================================================
 
+    # Every element symbol, so a formula can be decomposed exactly rather
+    # than by substring. Substring matching is what makes "%Cs%" also hit the
+    # "CS" in HgCSNCl; splitting the formula into real symbols does not.
+    ELEMENT_SYMBOLS = frozenset("""
+        H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co
+        Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb
+        Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re
+        Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es
+        Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og
+    """.split())
+
+    @classmethod
+    def formula_elements(cls, formula):
+        """The distinct element symbols appearing in a chemical formula.
+
+        Two-letter symbols are matched before one-letter ones, so CsSnCl3
+        decomposes as {Cs, Sn, Cl} and not as {C, S, N, l...}. Anything that
+        is not a real symbol is ignored rather than guessed at.
+        """
+        found = set()
+        for token in re.findall(r"[A-Z][a-z]?", str(formula or "")):
+            if token in cls.ELEMENT_SYMBOLS:
+                found.add(token)
+            elif token[0] in cls.ELEMENT_SYMBOLS:
+                # e.g. "Xx" is not an element but "X" may be: keep the part
+                # that is real rather than discarding the site entirely.
+                found.add(token[0])
+        return found
+
+    @classmethod
+    def parse_element_query(cls, text):
+        """Read a search box as a list of required elements, or None.
+
+        Returns None whenever the text is not unambiguously a list of element
+        symbols, so that "TiO2" and "Rutile" keep working as the free-text
+        formula/name search they have always been. A comma is what marks the
+        compositional intent: "Cs, Sn, Cl" is a composition, "CsSnCl3" is a
+        formula to look up literally.
+        """
+        raw = [t.strip() for t in str(text or "").split(",")]
+        if len(raw) < 2 or not all(raw):
+            return None
+        out = []
+        for token in raw:
+            if token not in cls.ELEMENT_SYMBOLS:
+                return None
+            if token not in out:
+                out.append(token)
+        return out
+
     def quick_search_db(self):
         """Quick search the database for a phase."""
         if not self.db_paths:
             return QMessageBox.warning(self, "Missing Database", "Please load at least one DB first.")
         query = self.input_quick_search.text().strip()
+        n_els_wanted = self.spin_quick_n_els.value()
         if not query:
             return
+        # Two modes. A comma-separated list of element symbols ("Cs, Sn, Cl")
+        # searches by COMPOSITION: every named element must be present.
+        # Anything else keeps the original literal formula/name substring
+        # search, so "TiO2" and "Rutile" behave as they always have.
+        required = self.parse_element_query(query)
         self.table_quick_results.setRowCount(0)
         self.search_results_memory.clear()
         added_count = 0
+        scanned = 0
         for db in self.db_paths:
             if added_count >= 100:
                 break
@@ -10205,15 +10271,29 @@ class XRDOriginPro(QMainWindow):
                         has_blob = True
                 search_terms = []
                 sql_parts = []
-                if formula_col:
-                    sql_parts.append(f"{formula_col} LIKE ? COLLATE NOCASE")
-                    search_terms.append(f"%{query}%")
-                if name_col:
-                    sql_parts.append(f"{name_col} LIKE ? COLLATE NOCASE")
-                    search_terms.append(f"%{query}%")
+                if required:
+                    if not formula_col:
+                        continue
+                    # Coarse, deliberately over-inclusive prefilter: LIKE is
+                    # case-insensitive, so '%Cs%' also matches the "CS" in
+                    # HgCSNCl. That is the safe direction -- it must never
+                    # drop an entry the exact test would keep -- and
+                    # formula_elements() applies the exact test below.
+                    sql_parts.append(" AND ".join(f"{formula_col} LIKE ?" for _ in required))
+                    search_terms.extend(f"%{el}%" for el in required)
+                else:
+                    if formula_col:
+                        sql_parts.append(f"{formula_col} LIKE ? COLLATE NOCASE")
+                        search_terms.append(f"%{query}%")
+                    if name_col:
+                        sql_parts.append(f"{name_col} LIKE ? COLLATE NOCASE")
+                        search_terms.append(f"%{query}%")
                 if not sql_parts:
                     continue
-                remaining = 100 - added_count
+                # A compositional search rejects most of what the coarse
+                # prefilter returns, so it has to read more rows than it
+                # keeps; the literal search keeps almost everything it reads.
+                remaining = (100 - added_count) * (40 if required else 1)
                 blob_expr = "peaks_blob" if has_blob else "NULL"
                 pattern_clause = "((dvalue IS NOT NULL AND TRIM(dvalue) != '') OR peaks_blob IS NOT NULL)" if has_blob else "(dvalue IS NOT NULL AND TRIM(dvalue) != '')"
                 c.execute(
@@ -10227,6 +10307,20 @@ class XRDOriginPro(QMainWindow):
                     cod_id = row[0]
                     formula = row[1] if row[1] else "Unknown"
                     mineral = row[2] if row[2] else ""
+                    scanned += 1
+                    els = None
+                    if required or n_els_wanted:
+                        els = self.formula_elements(formula)
+                    # Exact composition test, on real element symbols.
+                    if required and not all(el in els for el in required):
+                        continue
+                    # "# Elements" restricts to entries with exactly that many
+                    # distinct elements -- the difference between "contains Cs,
+                    # Sn and Cl" and "is a caesium tin chloride and nothing
+                    # else". The spinner has existed since the search was
+                    # written but was never connected to it.
+                    if n_els_wanted and len(els) != n_els_wanted:
+                        continue
                     name_key = f"{mineral} - {formula}" if mineral else formula
                     if name_key in self.search_results_memory:
                         name_key = f"{name_key} [ID {cod_id}]"
@@ -10253,6 +10347,27 @@ class XRDOriginPro(QMainWindow):
                 continue
             finally:
                 conn.close()
+        if required:
+            detail = "containing " + ", ".join(required)
+        else:
+            detail = f"matching \"{query}\""
+        if n_els_wanted:
+            detail += f" with exactly {n_els_wanted} element{'s' if n_els_wanted != 1 else ''}"
+        if added_count:
+            self.statusBar().showMessage(
+                f"{added_count} entr{'ies' if added_count != 1 else 'y'} {detail}"
+                + (" (list truncated at 100)" if added_count >= 100 else ""), 8000)
+        else:
+            QMessageBox.information(
+                self, "No Entries Found",
+                f"No database entry {detail}.\n\n"
+                + (f"{scanned} entries were examined.\n\n" if scanned else "")
+                + "To search by composition, list the elements separated by commas "
+                  "(for example \"Cs, Sn, Cl\"); every one of them must be present. "
+                  "Without commas the text is matched literally against the formula "
+                  "and mineral name, so \"TiO2\" and \"Rutile\" both work.\n"
+                  "\"# Elements\" additionally requires that many distinct elements "
+                  "in total, which is how you separate CsSnCl3 from Cs2CuSbCl6.")
 
     def plot_quick_phase(self):
         """Plot the selected quick search phase."""
