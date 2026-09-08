@@ -3946,6 +3946,8 @@ class XRDOriginPro(QMainWindow):
         # Data storage
         self.datasets = []
         self.confirmed_phases = []
+        # Cell scaling refined by the last search, per candidate name.
+        self._phase_cell_scale = {}
         self.search_results_memory = LRUDict(maxsize=500)
 
         # Plot and interaction state
@@ -4891,14 +4893,28 @@ class XRDOriginPro(QMainWindow):
         self.table_rir.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table_rir.cellChanged.connect(self.calculate_rir)
 
+        self.btn_compute_rir = QPushButton("Compute RIR from Structures")
+        self.btn_compute_rir.setStyleSheet(
+            "background-color: #00796B; color: white; font-weight: bold; height: 35px;")
+        self.btn_compute_rir.setToolTip(
+            "Calculate each phase's I/Ic from its own deposited crystal structure,\n"
+            "and read the matching integrated intensity from the pattern.\n"
+            "Removes the need to look the values up, and covers phases for which\n"
+            "no tabulated RIR exists.")
+        self.btn_compute_rir.clicked.connect(self.compute_rir_from_structures)
+
         self.btn_load_rir = QPushButton("Load Confirmed Phases for RIR Quant")
         self.btn_load_rir.setStyleSheet("background-color: #3F51B5; color: white; font-weight: bold; height: 35px;")
         self.btn_load_rir.clicked.connect(self.load_rir_phases)
 
         rir_v.addWidget(self.btn_load_rir)
+        rir_v.addWidget(self.btn_compute_rir)
         rir_v.addWidget(self.table_rir)
 
-        lbl_rir = QLabel("<i>Tip: Enter Experimental Intensity (I) and tabulated RIR. Wt% updates dynamically.</i>")
+        lbl_rir = QLabel(
+            "<i>Enter an experimental intensity and a tabulated RIR, or press "
+            "<b>Compute RIR from Structures</b> to have both taken from the "
+            "phases' own crystal structures. Wt% updates as you type.</i>")
         lbl_rir.setStyleSheet("padding: 5px; background-color: #E8EAF6; border: 1px solid #C5CAE9;")
         rir_v.addWidget(lbl_rir)
         rir_g.setLayout(rir_v)
@@ -7312,6 +7328,7 @@ class XRDOriginPro(QMainWindow):
         """Handle Search-Match completion."""
         self.table_matches.setRowCount(0)
         self.search_results_memory.clear()
+        self._phase_cell_scale = {}
 
         for name, score, cod_id, d_arr, i_arr, d_scale in results:
             row = self.table_matches.rowCount()
@@ -7330,6 +7347,9 @@ class XRDOriginPro(QMainWindow):
                             "entry before matching (d_sample / d_reference).")
             self.table_matches.setItem(row, 2, item)
             self.search_results_memory[name] = (d_arr, i_arr, cod_id)
+            # Kept separately rather than in the tuple above, which several
+            # call sites unpack as exactly three values.
+            self._phase_cell_scale[name] = d_scale
 
         # Properly clean up the worker
         if hasattr(self, 'search_match_worker') and self.search_match_worker is not None:
@@ -7376,6 +7396,29 @@ class XRDOriginPro(QMainWindow):
         self.statusBar().showMessage("Search-Match failed.", 5000)
         QMessageBox.warning(self, "Search Error", f"An error occurred:\n{err_msg}")
 
+    def phase_two_theta(self, phase, lam):
+        """The 2theta positions of a confirmed phase's reflections.
+
+        Applies the cell scaling that search-match refined when the phase was
+        matched. Without it the stored d-spacings are the reference entry's
+        own, and every use of them -- which peaks a phase explains, where its
+        tick marks go, which line the RIR reads -- is displaced by an amount
+        growing as tan(theta), exactly the displacement the refinement existed
+        to absorb. Measured on a Bruker PbSO4 scan whose anglesite matched at
+        +0.26%: the reflection at 43.700 degrees, 79% of the strongest peak in
+        the pattern, was reported as unexplained because the unscaled entry put
+        it 0.119 degrees away against a 0.10 degree tolerance.
+        """
+        d_arr = np.asarray(phase.get("d", []), dtype=float)
+        scale = float(phase.get("d_scale") or 1.0)
+        valid = np.isfinite(d_arr) & (d_arr > 0)
+        d_arr = d_arr[valid] * scale
+        d_arr = d_arr[d_arr > lam / 2.0]
+        if d_arr.size == 0:
+            return np.array([]), valid, scale
+        ratio = np.clip(lam / (2.0 * d_arr), -1.0, 1.0)
+        return np.degrees(2.0 * np.arcsin(ratio)), valid, scale
+
     def _peaks_explained_by_confirmed(self, peaks_data, ds):
         """Mark which of this dataset's extracted (2theta, d, intensity,
         rel_int) peaks are already accounted for by a phase already
@@ -7400,13 +7443,10 @@ class XRDOriginPro(QMainWindow):
         lam_half = lam / 2.0
         candidate_th2_lists = []
         for phase in relevant:
-            d_arr = np.asarray(phase.get("d", []), dtype=float)
-            valid = np.isfinite(d_arr) & (d_arr > lam_half)
-            d_arr = d_arr[valid]
-            if d_arr.size == 0:
+            th2_phase, _, _ = self.phase_two_theta(phase, lam)
+            if th2_phase.size == 0:
                 continue
-            ratio = np.clip(lam / (2.0 * d_arr), -1.0, 1.0)
-            candidate_th2_lists.append(np.degrees(2.0 * np.arcsin(ratio)))
+            candidate_th2_lists.append(th2_phase)
         explained = []
         for twotheta, _, _, _ in peaks_data:
             hit = any(np.any(np.abs(th2_arr - twotheta) <= tol) for th2_arr in candidate_th2_lists)
@@ -7750,7 +7790,9 @@ class XRDOriginPro(QMainWindow):
         dataset_id = id(self.datasets[search_idx]) if 0 <= search_idx < len(self.datasets) else None
 
         # Add to confirmed phases
-        self.confirmed_phases.append({"name": phase_name, "d": db_d, "i": db_i, "cod_id": cod_id, "dataset_id": dataset_id})
+        self.confirmed_phases.append({"name": phase_name, "d": db_d, "i": db_i, "cod_id": cod_id,
+                                      "dataset_id": dataset_id,
+                                      "d_scale": getattr(self, "_phase_cell_scale", {}).get(phase_name, 1.0)})
         self._start_hkl_lookup(cod_id)
         list_item = QListWidgetItem(phase_name)
         list_item.setData(Qt.ItemDataRole.UserRole, phase_name)
@@ -8130,6 +8172,270 @@ class XRDOriginPro(QMainWindow):
     # RIR Analysis Methods
     # ============================================================
 
+    @staticmethod
+    def _cif_debye_waller(cif_txt, structure, default_B=0.5):
+        """Per-element isotropic B from the CIF, falling back to `default_B`.
+
+        Not an optional refinement. Without any thermal damping the
+        calculated intensities of near-degenerate reflections can rank in the
+        wrong order, and the RIR is defined on whichever line is strongest:
+        for corundum the two candidates differ by 1.4% without it, and the
+        calculation picks the reflection at 57.48 degrees, while the measured
+        pattern of a real corundum-bearing mixture puts 43.34 degrees clearly
+        strongest (100 against 82). A modest B resolves it correctly.
+        """
+        found = {}
+        try:
+            lines = cif_txt.splitlines()
+            for i, line in enumerate(lines):
+                if not line.strip().lower().startswith("loop_"):
+                    continue
+                tags, j = [], i + 1
+                while j < len(lines) and lines[j].strip().startswith("_"):
+                    tags.append(lines[j].strip().lower())
+                    j += 1
+                if not any("_atom_site_label" in t or "_atom_site_type_symbol" in t for t in tags):
+                    continue
+                b_i = next((k for k, t in enumerate(tags) if "_atom_site_b_iso_or_equiv" in t), None)
+                u_i = next((k for k, t in enumerate(tags) if "_atom_site_u_iso_or_equiv" in t), None)
+                s_i = next((k for k, t in enumerate(tags) if "_atom_site_type_symbol" in t), None)
+                if s_i is None:
+                    s_i = next((k for k, t in enumerate(tags) if "_atom_site_label" in t), None)
+                if s_i is None or (b_i is None and u_i is None):
+                    continue
+                while j < len(lines) and lines[j].strip() and not lines[j].strip().startswith(("_", "loop_", "#")):
+                    parts = lines[j].split()
+                    if len(parts) >= len(tags):
+                        sym = re.match(r"[A-Z][a-z]?", parts[s_i])
+                        raw = parts[b_i if b_i is not None else u_i].split("(")[0]
+                        try:
+                            val = float(raw)
+                        except ValueError:
+                            val = None
+                        if sym and val is not None:
+                            # U is the mean-square displacement; B = 8 pi^2 U.
+                            if b_i is None:
+                                val *= 8.0 * math.pi ** 2
+                            if 0.0 <= val < 8.0:
+                                found.setdefault(sym.group(0), val)
+                    j += 1
+        except Exception:
+            found = {}
+        return {str(e.symbol): found.get(str(e.symbol), default_B)
+                for e in structure.composition.elements}
+
+    @classmethod
+    def rir_from_cif(cls, cif_txt, wavelength="CuKa1"):
+        """(I/Ic numerator, 2theta of the strongest line) for one structure.
+
+        The reference intensity ratio of a phase is the intensity of its
+        strongest line relative to corundum's in a 1:1 mixture by weight. For
+        a Rietveld scale factor S = w / (rho V^2) and rho = m_cell / (N_A V),
+        the weight-normalised intensity of a line reduces to
+
+            |F|^2 . m . LP / (V . m_cell)
+
+        so the ratio of that quantity to corundum's is the RIR, with every
+        constant cancelling. Returns the numerator; the caller divides by the
+        corundum value.
+        """
+        from pymatgen.core import Structure as _Structure
+        from pymatgen.analysis.diffraction.xrd import XRDCalculator as _XRD
+        st = _Structure.from_str(cif_txt, fmt="cif")
+        dw = cls._cif_debye_waller(cif_txt, st)
+        pattern = _XRD(wavelength=wavelength, debye_waller_factors=dw).get_pattern(
+            st, scaled=False, two_theta_range=(5, 90))
+        if len(pattern.y) == 0:
+            return None
+        mass = sum(sp.atomic_mass * amt for sp, amt in st.composition.items())
+        if mass <= 0 or st.volume <= 0:
+            return None
+        k = int(np.argmax(pattern.y))
+        return float(np.max(pattern.y)) / (st.volume * mass), float(pattern.x[k])
+
+    def _fetch_cif_for_cod(self, cod_id):
+        """The stored CIF text for a COD id, from any loaded database."""
+        for db in self.db_paths:
+            try:
+                conn = sqlite3.connect(db)
+                try:
+                    conn.execute("PRAGMA query_only = ON")
+                    cur = conn.cursor()
+                    cur.execute("PRAGMA table_info(id)")
+                    if not any(c[1].lower() == "cif" for c in cur.fetchall()):
+                        continue
+                    cur.execute("SELECT cif FROM id WHERE id=? OR rowid=? LIMIT 1",
+                                (cod_id, cod_id))
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        return row[0]
+                finally:
+                    conn.close()
+            except Exception:
+                continue
+        return None
+
+    def compute_rir_from_structures(self):
+        """Fill the RIR table from the phases' own crystal structures.
+
+        Both columns are written together on purpose. I/Ic is defined on
+        INTEGRATED intensities, and pairing a computed ratio with a peak
+        HEIGHT is not a small inconsistency: on the 1:1:1 Al2O3/TiO2/NaCl
+        mixture, heights put the composition 6.2 points away from the nominal
+        33.3% while the integrated intensities of the very same lines land
+        within 1.6. The difference is largest for a phase whose reflections
+        are broadened -- the halite there is ground by hand and carries
+        microstrain, so the same area arrives as a lower peak.
+        """
+        if not self.confirmed_phases:
+            return QMessageBox.warning(
+                self, "No Phases", "Confirm phases in the Phase ID tab first.")
+        if not self.db_paths:
+            return QMessageBox.warning(
+                self, "No Database", "Load the database the phases came from.")
+        idx = self.combo_search_ds.currentIndex()
+        ds = self.datasets[idx] if 0 <= idx < len(self.datasets) else None
+        if ds is None:
+            return QMessageBox.warning(self, "No Dataset", "Select a target dataset first.")
+        lam = self._ds_lambda(ds)
+        rad_txt = self._ds_radiation_text(ds)
+        wl = "CuKa1"
+        for el in ("Cu", "Mo", "Co", "Ag"):
+            if el in rad_txt:
+                wl = f"{el}Ka1"
+                break
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            # Corundum sets the scale, by definition. Its own structure is
+            # taken from the loaded database so the same scattering factors,
+            # wavelength and thermal treatment apply to numerator and
+            # denominator alike, and every constant cancels.
+            ref = self._corundum_rir_reference(wl)
+            if ref is None:
+                QApplication.restoreOverrideCursor()
+                return QMessageBox.warning(
+                    self, "No Corundum Reference",
+                    "RIR is defined relative to corundum, and no Al2O3 entry with a "
+                    "stored CIF was found in the loaded database(s). Sync or enrich "
+                    "the database, or enter the RIR values by hand.")
+            x_raw = ds.get("current_x_raw")
+            if x_raw is None:
+                x_raw = ds["x"][ds["x"] > 0.001]
+            if self.check_apply_bg.isChecked() and "current_bg_subtracted_y" in ds:
+                y_raw = ds["current_bg_subtracted_y"]
+            else:
+                y_raw = ds["y"][ds["x"] > 0.001]
+            y_net = np.clip(np.asarray(y_raw, dtype=float), 0.0, None)
+            x_raw = np.asarray(x_raw, dtype=float)
+
+            done, skipped = [], []
+            self.table_rir.blockSignals(True)
+            for r, phase in enumerate(self.confirmed_phases):
+                if r >= self.table_rir.rowCount():
+                    break
+                cif = self._fetch_cif_for_cod(phase.get("cod_id"))
+                if not cif:
+                    skipped.append((phase["name"], "no CIF stored for this entry"))
+                    continue
+                try:
+                    got = self.rir_from_cif(cif, wl)
+                except Exception as exc:
+                    skipped.append((phase["name"], str(exc)[:60]))
+                    continue
+                if not got:
+                    skipped.append((phase["name"], "no reflections calculated"))
+                    continue
+                numer, th2_calc = got
+                rir = numer / ref
+                # Where the line actually sits in THIS sample, cell scaling
+                # included, so the integration window is on the real peak.
+                th2_obs = th2_calc
+                scale = float(phase.get("d_scale") or 1.0)
+                if abs(scale - 1.0) > 1e-9:
+                    sin_s = np.clip(np.sin(np.radians(th2_calc / 2.0)) / scale, -1.0, 1.0)
+                    th2_obs = float(np.degrees(2.0 * np.arcsin(sin_s)))
+                half = max(3.0 * self.spin_2th_tol.value(), 0.3)
+                sel = (x_raw >= th2_obs - half) & (x_raw <= th2_obs + half)
+                if np.count_nonzero(sel) < 3:
+                    skipped.append((phase["name"], f"line at {th2_obs:.2f} deg is outside the data"))
+                    continue
+                area = float(np.trapezoid(y_net[sel], x_raw[sel]))
+                it_i = QTableWidgetItem(f"{area:.1f}")
+                it_r = QTableWidgetItem(f"{rir:.3f}")
+                it_r.setToolTip(
+                    f"Computed from the deposited structure. Strongest line at "
+                    f"{th2_obs:.3f}° 2θ; the intensity beside it is that line's "
+                    f"integrated area over ±{half:.2f}°.")
+                self.table_rir.setItem(r, 1, it_i)
+                self.table_rir.setItem(r, 2, it_r)
+                done.append((phase["name"], rir, th2_obs, area))
+            self.table_rir.blockSignals(False)
+            self.calculate_rir()
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if not done:
+            return QMessageBox.warning(
+                self, "Nothing Computed",
+                "No phase could be handled:\n\n" +
+                "\n".join(f"• {n}: {why}" for n, why in skipped))
+        msg = ("I/Ic computed from each phase's own structure, paired with that "
+               "line's integrated intensity:\n\n")
+        for n, rir, t2, area in done:
+            msg += f"    {n[:34]:<34}  I/Ic = {rir:.3f}   at {t2:.3f}°   I = {area:.1f}\n"
+        msg += ("\nCorundum is 1.000 by definition and sets the scale. These are "
+                "calculated for an ideal randomly oriented powder: preferred "
+                "orientation, microabsorption and a poor background estimate all "
+                "act on the measured intensity and not on the ratio, so treat the "
+                "result as semi-quantitative.")
+        if skipped:
+            msg += "\n\nNot computed:\n" + "\n".join(f"    {n}: {why}" for n, why in skipped)
+        QMessageBox.information(self, "RIR from Structures", msg)
+
+    def _corundum_rir_reference(self, wavelength):
+        """The corundum numerator that defines the RIR scale, or None."""
+        cached = getattr(self, "_rir_ref_cache", {}).get(wavelength)
+        if cached:
+            return cached
+        for db in self.db_paths:
+            try:
+                conn = sqlite3.connect(db)
+                try:
+                    conn.execute("PRAGMA query_only = ON")
+                    cur = conn.cursor()
+                    cur.execute("PRAGMA table_info(id)")
+                    cols = [c[1].lower() for c in cur.fetchall()]
+                    if "cif" not in cols:
+                        continue
+                    cur.execute(
+                        "SELECT cif FROM id WHERE replace(chemical_formula,' ','')='Al2O3' "
+                        "AND cif IS NOT NULL LIMIT 40")
+                    for (cif,) in cur.fetchall():
+                        try:
+                            got = self.rir_from_cif(cif, wavelength)
+                        except Exception:
+                            continue
+                        if not got:
+                            continue
+                        # Corundum, not one of the other Al2O3 polymorphs: the
+                        # rhombohedral cell is close to 255 cubic angstroms.
+                        from pymatgen.core import Structure as _S
+                        try:
+                            vol = _S.from_str(cif, fmt="cif").volume
+                        except Exception:
+                            continue
+                        if 250.0 <= vol <= 260.0:
+                            if not hasattr(self, "_rir_ref_cache"):
+                                self._rir_ref_cache = {}
+                            self._rir_ref_cache[wavelength] = got[0]
+                            return got[0]
+                finally:
+                    conn.close()
+            except Exception:
+                continue
+        return None
+
     def load_rir_phases(self):
         """Load confirmed phases into RIR table."""
         if not self.confirmed_phases:
@@ -8149,7 +8455,9 @@ class XRDOriginPro(QMainWindow):
             exp_int = 100.0
             if ds and len(phase["i"]) > 0:
                 max_i_idx = np.argmax(phase["i"])
-                d_100 = phase["d"][max_i_idx]
+                # The refined cell scaling applies here too: the strongest
+                # line has to be looked for where the match actually put it.
+                d_100 = phase["d"][max_i_idx] * float(phase.get("d_scale") or 1.0)
                 if d_100 > lam / 2.0:
                     th2_100 = np.degrees(2.0 * np.arcsin(lam / (2.0 * d_100)))
                     x_raw = ds["current_x_raw"] if "current_x_raw" in ds else ds["x"]
@@ -9693,9 +10001,8 @@ class XRDOriginPro(QMainWindow):
                             best_phase = "Unknown"
                             min_diff = 0.5
                             for ph in self.confirmed_phases:
-                                valid_d = ph["d"][ph["d"] > lam / 2.0]
-                                if len(valid_d) > 0:
-                                    th2_ph = np.degrees(2.0 * np.arcsin(lam / (2.0 * valid_d)))
+                                th2_ph, _, _ = self.phase_two_theta(ph, lam)
+                                if th2_ph.size > 0:
                                     diffs = np.abs(th2_ph - px0)
                                     if np.min(diffs) < min_diff:
                                         min_diff = np.min(diffs)
@@ -10270,7 +10577,11 @@ class XRDOriginPro(QMainWindow):
                     # threshold and always used every line. The candidate-
                     # preview overlay (_plot_phase_from_memory) never filtered
                     # by intensity either; this now matches both.
-                    for d, intensity in zip(phase["d"], phase["i"]):
+                    # Same scaling as everywhere else the phase's lines are
+                    # used, so the ticks sit where the match actually put them.
+                    ph_scale = float(phase.get("d_scale") or 1.0)
+                    for d_raw, intensity in zip(phase["d"], phase["i"]):
+                        d = d_raw * ph_scale
                         val = None
                         if "2θ" in x_mode and d > lam_phase / 2.0:
                             val = np.degrees(2.0 * np.arcsin(lam_phase / (2.0 * d)))
@@ -10961,7 +11272,11 @@ class XRDOriginPro(QMainWindow):
         if name_key in existing_keys:
             return
         self.confirmed_phases = [p for p in self.confirmed_phases if p["name"] != name_key]
-        self.confirmed_phases.append({"name": name_key, "d": db_d, "i": db_i, "cod_id": cod_id})
+        # Added straight from the database lookup, at the entry's own
+        # published cell: no search-match ran, so there is no refined
+        # scaling to carry.
+        self.confirmed_phases.append({"name": name_key, "d": db_d, "i": db_i, "cod_id": cod_id,
+                                      "d_scale": 1.0})
         self._start_hkl_lookup(cod_id)
         list_item = QListWidgetItem(name_key)
         list_item.setData(Qt.ItemDataRole.UserRole, name_key)
