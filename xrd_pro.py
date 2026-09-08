@@ -4610,7 +4610,7 @@ class XRDOriginPro(QMainWindow):
         self.btn_confirm_extracted_peaks.clicked.connect(self.confirm_extracted_peaks)
 
         # Quick DB Viewer
-        qg = QGroupBox("2. Quick DB Viewer")
+        qg = QGroupBox("2. Database Lookup — by formula, mineral name or composition")
         qf = QFormLayout()
 
         self.input_quick_search = QLineEdit()
@@ -4643,8 +4643,13 @@ class XRDOriginPro(QMainWindow):
         self.btn_quick_search.clicked.connect(self.quick_search_db)
         self.btn_quick_search.setStyleSheet("background-color: #00BCD4; color: white; font-weight: bold;")
 
-        self.table_quick_results = QTableWidget(0, 3)
-        self.table_quick_results.setHorizontalHeaderLabels(["Formula", "Name", "COD ID"])
+        self.table_quick_results = QTableWidget(0, 5)
+        self.table_quick_results.setHorizontalHeaderLabels(
+            ["Formula", "Name", "Space group", "Cell a, b, c (Å)", "COD ID"])
+        self.table_quick_results.setColumnWidth(0, 150)
+        self.table_quick_results.setColumnWidth(1, 110)
+        self.table_quick_results.setColumnWidth(2, 95)
+        self.table_quick_results.setColumnWidth(3, 195)
         self.table_quick_results.horizontalHeader().setStretchLastSection(True)
         self.table_quick_results.setAutoScroll(False)
         self.table_quick_results.itemSelectionChanged.connect(self.plot_quick_phase)
@@ -4653,9 +4658,16 @@ class XRDOriginPro(QMainWindow):
         self.btn_add_quick_phase.clicked.connect(self.add_quick_phase)
         self.btn_add_quick_phase.setStyleSheet("background-color: #9C27B0; color: white; font-weight: bold;")
 
+        self.lbl_quick_detail = QLabel("Select an entry to see its full crystallographic details.")
+        self.lbl_quick_detail.setWordWrap(True)
+        self.lbl_quick_detail.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_quick_detail.setStyleSheet(
+            "background-color: #f5f7f8; border: 1px solid #ccd2d6; padding: 6px; font-size: 12px;")
+
         qf.addRow("Search Phase:", hl_quick_search)
         qf.addRow("", self.btn_quick_search)
         qf.addRow(self.table_quick_results)
+        qf.addRow(self.lbl_quick_detail)
         qf.addRow("", self.btn_add_quick_phase)
         qg.setLayout(qf)
 
@@ -8592,6 +8604,79 @@ class XRDOriginPro(QMainWindow):
     # Microstructure Methods (WH Plot, Scherrer)
     # ============================================================
 
+    @staticmethod
+    def weighted_line_fit(x, y, sy=None):
+        """Least-squares straight line through (x, y), weighted by 1/sy^2.
+
+        Returns (slope, intercept, sigma_slope, sigma_intercept, chi2_red,
+        weighted) -- `weighted` says whether the uncertainties were usable.
+
+        Points whose uncertainty is missing, zero or non-finite make a
+        weighted fit meaningless, so the whole set falls back to an ordinary
+        unweighted fit rather than silently inventing weights for them. The
+        parameter errors are then scaled by the square root of the reduced
+        chi-squared, the same convention a Rietveld esd follows: if the
+        points scatter by more than their own error bars, the line's
+        parameters deserve correspondingly larger errors, and a chi-squared
+        near 1 leaves them untouched.
+        """
+        x = np.asarray(x, dtype=float)
+        y = np.asarray(y, dtype=float)
+        n = x.size
+        if n < 2:
+            return (np.nan,) * 5 + (False,)
+        w = None
+        if sy is not None:
+            sy = np.asarray(sy, dtype=float)
+            if sy.size == n and np.all(np.isfinite(sy)) and np.all(sy > 0):
+                w = 1.0 / sy ** 2
+        weighted = w is not None
+        if w is None:
+            w = np.ones(n)
+        S = np.sum(w)
+        Sx = np.sum(w * x)
+        Sy = np.sum(w * y)
+        Sxx = np.sum(w * x * x)
+        Sxy = np.sum(w * x * y)
+        delta = S * Sxx - Sx * Sx
+        if abs(delta) < 1e-30:
+            return (np.nan,) * 5 + (weighted,)
+        slope = (S * Sxy - Sx * Sy) / delta
+        intercept = (Sxx * Sy - Sx * Sxy) / delta
+        var_slope = S / delta
+        var_intercept = Sxx / delta
+        dof = n - 2
+        resid = y - (slope * x + intercept)
+        chi2 = float(np.sum(w * resid ** 2))
+        chi2_red = chi2 / dof if dof > 0 else np.nan
+        if dof > 0:
+            if weighted:
+                scale = max(chi2_red, 0.0)
+            else:
+                # Unweighted: the only error estimate available is the
+                # scatter of the points about the line itself.
+                scale = chi2 / dof
+            var_slope *= scale
+            var_intercept *= scale
+        else:
+            var_slope = var_intercept = np.nan
+        return (slope, intercept, float(np.sqrt(var_slope)) if np.isfinite(var_slope) else np.nan,
+                float(np.sqrt(var_intercept)) if np.isfinite(var_intercept) else np.nan,
+                chi2_red, weighted)
+
+    @staticmethod
+    def format_with_error(value, sigma, unit="", decimals=None):
+        """A value and its uncertainty, with the value rounded to match."""
+        if not np.isfinite(value):
+            return "N/A"
+        if sigma is None or not np.isfinite(sigma) or sigma <= 0:
+            return f"{value:.{decimals if decimals is not None else 3}g}{unit}"
+        # Round the value to the same decimal place as the first significant
+        # figure of the error, which is how an esd is normally quoted.
+        import math as _m
+        d = max(0, -int(_m.floor(_m.log10(sigma))))
+        return f"{value:.{d}f} ± {sigma:.{d}f}{unit}"
+
     def calculate_microstructure(self):
         """Calculate microstructure using Williamson-Hall method."""
         idx = self.combo_micro_ds.currentIndex()
@@ -8640,8 +8725,10 @@ class XRDOriginPro(QMainWindow):
                 any_anisotropic = True
             group_key = p_name if "Iso" in direction else f"{p_name} {direction.split(' ')[0]}"
             if group_key not in phase_groups:
-                phase_groups[group_key] = {"x": [], "y": [], "th2": [], "beta": []}
+                phase_groups[group_key] = {"x": [], "y": [], "th2": [], "beta": [],
+                                           "sy": [], "sx": []}
             obs_fwhm, th2 = fit["fwhm"], fit["x0"]
+            sig_fwhm, sig_th2 = fit.get("sigma_fwhm"), fit.get("sigma_x0")
             th_rad = np.radians(th2 / 2.0)
             tan_th = np.tan(th_rad)
             inst_fwhm = np.sqrt(max(U * (tan_th**2) + V * tan_th + W, 1e-9))
@@ -8656,10 +8743,34 @@ class XRDOriginPro(QMainWindow):
             beta_rad = np.radians(beta_deg)
             x_val = 4.0 * np.sin(th_rad)
             y_val = beta_rad * np.cos(th_rad)
+            # Propagate the profile fit's own standard errors through the
+            # same two steps. The instrumental width is treated as exact:
+            # it comes from a curve refined against many standard peaks, so
+            # its contribution is small beside the per-peak fit error, and
+            # carrying it would need the U, V, W covariance the Caglioti fit
+            # does not currently keep.
+            sy_val = sx_val = float('nan')
+            if sig_fwhm is not None and np.isfinite(sig_fwhm):
+                if is_gauss:
+                    # beta = sqrt(FWHM^2 - inst^2)  ->  dbeta/dFWHM = FWHM/beta
+                    dbeta = (obs_fwhm / beta_deg) * sig_fwhm if beta_deg > 1e-9 else np.nan
+                else:
+                    dbeta = sig_fwhm          # beta = FWHM - inst
+                if np.isfinite(dbeta):
+                    dbeta_rad = np.radians(dbeta)
+                    sth_rad = (np.radians(sig_th2 / 2.0)
+                               if sig_th2 is not None and np.isfinite(sig_th2) else 0.0)
+                    # y = beta cos(th):  both terms kept, though the angular
+                    # one is normally negligible against the width one.
+                    sy_val = float(np.hypot(np.cos(th_rad) * dbeta_rad,
+                                            beta_rad * np.sin(th_rad) * sth_rad))
+                    sx_val = float(4.0 * np.cos(th_rad) * sth_rad)
             phase_groups[group_key]["x"].append(x_val)
             phase_groups[group_key]["y"].append(y_val)
             phase_groups[group_key]["th2"].append(th2)
             phase_groups[group_key]["beta"].append(beta_deg)
+            phase_groups[group_key]["sy"].append(sy_val)
+            phase_groups[group_key]["sx"].append(sx_val)
             r = self.table_micro.rowCount()
             self.table_micro.insertRow(r)
             self.table_micro.setItem(r, 0, QTableWidgetItem(group_key[:20]))
@@ -8678,7 +8789,20 @@ class XRDOriginPro(QMainWindow):
             col = colors[color_idx % len(colors)]
             color_idx += 1
             X_wh, Y_wh = np.array(data["x"]), np.array(data["y"])
-            self.ax_wh.plot(X_wh, Y_wh, 'o', color=col, label=f'{g_key[:20]}', markersize=8)
+            SY_plot = np.array(data["sy"], dtype=float)
+            SX_plot = np.array(data["sx"], dtype=float)
+            if np.all(np.isfinite(SY_plot)):
+                # Horizontal bars are drawn too, and are normally invisible:
+                # that is the point. A reflection's POSITION is known far
+                # better than its width, and the plot should show it.
+                self.ax_wh.errorbar(X_wh, Y_wh,
+                                    yerr=SY_plot,
+                                    xerr=np.where(np.isfinite(SX_plot), SX_plot, 0.0),
+                                    fmt='o', color=col, label=f'{g_key[:20]}',
+                                    markersize=7, capsize=3, elinewidth=1.0,
+                                    ecolor=col, alpha=0.9)
+            else:
+                self.ax_wh.plot(X_wh, Y_wh, 'o', color=col, label=f'{g_key[:20]}', markersize=8)
             if len(X_wh) == 1:
                 th_rad = np.radians(data["th2"][0] / 2.0)
                 beta_rad = np.radians(data["beta"][0])
@@ -8687,14 +8811,39 @@ class XRDOriginPro(QMainWindow):
                 # physical backscattering limit); guarding avoids a silent
                 # inf/nan and a RuntimeWarning for a peak at that extreme.
                 D = (K * lam) / denom if abs(denom) > 1e-9 else float('inf')
-                res_text += f"<font color='{col}'><b>{g_key[:15]}:</b></font> Size: {D/10.0:.1f} nm | Strain: N/A<br>"
+                # One reflection gives a Scherrer size but no line, so the
+                # only uncertainty available is the one on that peak's own
+                # width.
+                sD = ""
+                sy0 = data["sy"][0] if data["sy"] else float('nan')
+                y0 = data["y"][0]
+                if np.isfinite(sy0) and y0 > 0 and np.isfinite(D):
+                    sD = f" ± {D / 10.0 * (sy0 / y0):.1f}"
+                res_text += (f"<font color='{col}'><b>{g_key[:15]}:</b></font> "
+                             f"Size: {D/10.0:.1f}{sD} nm | Strain: N/A "
+                             f"<i>(one reflection: no strain separable)</i><br>")
             else:
-                coefs = np.polyfit(X_wh, Y_wh, 1)
-                strain, intercept = coefs[0], coefs[1]
+                SY = np.array(data["sy"], dtype=float)
+                strain, intercept, s_strain, s_int, chi2_red, weighted = \
+                    self.weighted_line_fit(X_wh, Y_wh, SY)
                 D_nm = (K * lam / intercept) / 10.0 if intercept > 0 else float('inf')
-                res_text += f"<font color='{col}'><b>{g_key[:15]}:</b></font> Size: {D_nm:.1f} nm | Strain: {strain*100.0:.3f}%<br>"
-                xf = np.linspace(0, max(X_wh)*1.1, 100)
-                self.ax_wh.plot(xf, np.polyval(coefs, xf), '--', color=col, alpha=0.7)
+                # D = K*lam/intercept, so the relative error carries straight
+                # across: sigma_D/D = sigma_intercept/intercept.
+                s_D = (D_nm * s_int / intercept
+                       if np.isfinite(s_int) and intercept > 0 else float('nan'))
+                size_txt = self.format_with_error(D_nm, s_D, " nm")
+                strain_txt = self.format_with_error(strain * 100.0,
+                                                    s_strain * 100.0 if np.isfinite(s_strain) else None,
+                                                    " %")
+                note = ""
+                if not weighted:
+                    note = " <i>(unweighted: peak uncertainties unavailable)</i>"
+                elif np.isfinite(chi2_red):
+                    note = f" <i>(&chi;&sup2;<sub>red</sub> = {chi2_red:.1f})</i>"
+                res_text += (f"<font color='{col}'><b>{g_key[:15]}:</b></font> "
+                             f"Size: {size_txt} | Strain: {strain_txt}{note}<br>")
+                xf = np.linspace(0, max(X_wh) * 1.1, 100)
+                self.ax_wh.plot(xf, strain * xf + intercept, '--', color=col, alpha=0.7)
         self.lbl_micro_res.setText(res_text)
         self.ax_wh.set_xlabel(r'$4 \sin(\theta)$')
         self.ax_wh.set_ylabel(r'$\beta \cos(\theta)$')
@@ -9321,7 +9470,16 @@ class XRDOriginPro(QMainWindow):
                         b_lower.extend([-np.inf, -np.inf])
                         b_upper.extend([np.inf, np.inf])
                         try:
-                            popt, _ = curve_fit(multi_pseudo_voigt, x_slice, y_slice, p0=p0, bounds=(b_lower, b_upper), maxfev=2500)
+                            popt, pcov = curve_fit(multi_pseudo_voigt, x_slice, y_slice, p0=p0, bounds=(b_lower, b_upper), maxfev=2500)
+                            # Standard errors on the fitted parameters. A
+                            # poorly conditioned fit returns inf or nan here,
+                            # which must not propagate silently into an
+                            # error bar -- those peaks are marked as having
+                            # no usable uncertainty instead.
+                            try:
+                                perr = np.sqrt(np.diag(pcov))
+                            except (ValueError, np.linalg.LinAlgError):
+                                perr = np.full(len(popt), np.nan)
                             n_fitted_peaks = (len(popt) - 2) // 5
                             best_peak_idx = -1
                             min_dist = float('inf')
@@ -9332,6 +9490,9 @@ class XRDOriginPro(QMainWindow):
                                     min_dist = dist
                                     best_peak_idx = k
                             px0, pI0, pfwhm, peta, pA = popt[best_peak_idx * 5:(best_peak_idx + 1) * 5]
+                            sx0, sfwhm = perr[best_peak_idx * 5], perr[best_peak_idx * 5 + 2]
+                            if not (np.isfinite(sx0) and np.isfinite(sfwhm)):
+                                sx0 = sfwhm = float('nan')
                             area = pI0 * (peta * (pfwhm / 2) * np.pi + (1 - peta) * (pfwhm / 2) * np.sqrt(np.pi / np.log(2)))
                             lam = self._ds_lambda(ds)
                             K_sch = self.spin_k_factor.value()
@@ -9365,6 +9526,7 @@ class XRDOriginPro(QMainWindow):
                                 ds["fits"] = []
                             y_indiv_fit = pseudo_voigt(x_slice, px0, pI0, pfwhm, peta, pA)
                             ds["fits"].append({"x0": px0, "I0": pI0, "fwhm": pfwhm, "eta": peta, "A": pA, "area": area,
+                                               "sigma_x0": sx0, "sigma_fwhm": sfwhm,
                                                "x_slice": x_slice, "y_fit": y_indiv_fit, "combo": cmb_phase,
                                                "combo_dir": cmb_dir})
                             r = self.table_fits.rowCount()
@@ -10214,6 +10376,66 @@ class XRDOriginPro(QMainWindow):
         Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og
     """.split())
 
+    # Matches both the old and the current CIF spellings of each item.
+    _CIF_SG_RE = re.compile(
+        r"_(?:symmetry_space_group_name_H-M|space_group_name_H-M_alt)[^\S\n]*"
+        r"[ \t]*['\"]?([^\n\r'\"]+)", re.I)
+
+    @staticmethod
+    def _cif_number(cif_txt, tag):
+        """One numeric CIF value, with any standard uncertainty stripped."""
+        m = re.search(rf"^{re.escape(tag)}[ \t]+([-\d.eE+]+)", cif_txt, re.M)
+        if not m:
+            return None
+        try:
+            return float(m.group(1))
+        except ValueError:
+            return None
+
+    @classmethod
+    def cif_summary(cls, cif_txt):
+        """Space group and cell of a CIF, read straight out of the text.
+
+        Deliberately a regex pass and not a full structure parse: this runs
+        once per row of a result list that can hold a hundred entries, where
+        building a pymatgen Structure for each would make the lookup
+        noticeably slow for information that is sitting in plain text. The
+        full parse still happens, once, for whichever row is selected.
+        """
+        if not cif_txt:
+            return None
+        m = cls._CIF_SG_RE.search(cif_txt)
+        sg = m.group(1).strip() if m else ""
+        cell = {k: cls._cif_number(cif_txt, f"_cell_length_{k}") for k in ("a", "b", "c")}
+        ang = {k: cls._cif_number(cif_txt, f"_cell_angle_{k}") for k in ("alpha", "beta", "gamma")}
+        vol = cls._cif_number(cif_txt, "_cell_volume")
+        if vol is None and all(v is not None for v in cell.values()) and all(
+                v is not None for v in ang.values()):
+            ca, cb, cg = (math.cos(math.radians(ang[k])) for k in ("alpha", "beta", "gamma"))
+            fac = 1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg
+            if fac > 0:
+                vol = cell["a"] * cell["b"] * cell["c"] * math.sqrt(fac)
+        return {"space_group": sg, "a": cell["a"], "b": cell["b"], "c": cell["c"],
+                "alpha": ang["alpha"], "beta": ang["beta"], "gamma": ang["gamma"],
+                "volume": vol}
+
+    @staticmethod
+    def format_cell(info):
+        """A compact one-line cell description for a table cell."""
+        if not info:
+            return ""
+        a, b, c = info.get("a"), info.get("b"), info.get("c")
+        if a is None or b is None or c is None:
+            return ""
+        al, be, ga = info.get("alpha"), info.get("beta"), info.get("gamma")
+        txt = f"{a:.4f}  {b:.4f}  {c:.4f}"
+        # Only show angles that are not the right angles a reader assumes.
+        odd = [(n, v) for n, v in (("α", al), ("β", be), ("γ", ga))
+               if v is not None and abs(v - 90.0) > 0.01]
+        if odd:
+            txt += "   " + " ".join(f"{n}={v:.2f}°" for n, v in odd)
+        return txt
+
     @classmethod
     def formula_elements(cls, formula):
         """The distinct element symbols appearing in a chemical formula.
@@ -10310,6 +10532,8 @@ class XRDOriginPro(QMainWindow):
         excluded = parsed[1] if parsed else []
         self.table_quick_results.setRowCount(0)
         self.search_results_memory.clear()
+        self._quick_detail_cache = {}
+        self.lbl_quick_detail.setText("Select an entry to see its full crystallographic details.")
         added_count = 0
         scanned = 0
         for db in self.db_paths:
@@ -10371,9 +10595,13 @@ class XRDOriginPro(QMainWindow):
                 # keeps; the literal search keeps almost everything it reads.
                 remaining = (100 - added_count) * (40 if parsed else 1)
                 blob_expr = "peaks_blob" if has_blob else "NULL"
+                has_cif = False
+                c.execute("PRAGMA table_info(id)")
+                has_cif = any(col[1].lower() == "cif" for col in c.fetchall())
+                cif_expr = "cif" if has_cif else "NULL"
                 pattern_clause = "((dvalue IS NOT NULL AND TRIM(dvalue) != '') OR peaks_blob IS NOT NULL)" if has_blob else "(dvalue IS NOT NULL AND TRIM(dvalue) != '')"
                 c.execute(
-                    f"SELECT rowid, {formula_col or 'NULL'}, {name_col or 'NULL'}, dvalue, intensita, {blob_expr} "
+                    f"SELECT rowid, {formula_col or 'NULL'}, {name_col or 'NULL'}, dvalue, intensita, {blob_expr}, {cif_expr} "
                     f"FROM id WHERE ({' OR '.join(sql_parts)}) "
                     f"AND {pattern_clause} "
                     "LIMIT ?",
@@ -10402,11 +10630,16 @@ class XRDOriginPro(QMainWindow):
                     name_key = f"{mineral} - {formula}" if mineral else formula
                     if name_key in self.search_results_memory:
                         name_key = f"{name_key} [ID {cod_id}]"
+                    info = self.cif_summary(row[6]) if len(row) > 6 else None
                     r = self.table_quick_results.rowCount()
                     self.table_quick_results.insertRow(r)
                     self.table_quick_results.setItem(r, 0, QTableWidgetItem(formula))
                     self.table_quick_results.setItem(r, 1, QTableWidgetItem(mineral))
-                    self.table_quick_results.setItem(r, 2, QTableWidgetItem(f"{db_prefix}-{cod_id}"))
+                    self.table_quick_results.setItem(r, 2, QTableWidgetItem(
+                        (info or {}).get("space_group") or ""))
+                    self.table_quick_results.setItem(r, 3, QTableWidgetItem(self.format_cell(info)))
+                    self.table_quick_results.setItem(r, 4, QTableWidgetItem(f"{db_prefix}-{cod_id}"))
+                    self._quick_detail_cache[name_key] = (info, formula, mineral, cod_id, db_prefix)
                     parsed_blob = _blob_to_peak_arrays(row[5])
                     if parsed_blob is None:
                         d_arr = _parse_peak_string(row[3])
@@ -10454,7 +10687,7 @@ class XRDOriginPro(QMainWindow):
                   "in total, which is how you separate CsSnCl3 from Cs2CuSbCl6.")
 
     def plot_quick_phase(self):
-        """Plot the selected quick search phase."""
+        """Plot the selected entry, and show its crystallographic details."""
         selected = self.table_quick_results.selectedItems()
         if not selected:
             return
@@ -10462,7 +10695,45 @@ class XRDOriginPro(QMainWindow):
         formula = self.table_quick_results.item(r, 0).text()
         mineral = self.table_quick_results.item(r, 1).text()
         name_key = f"{mineral} - {formula}" if mineral else formula
+        self._render_quick_detail(name_key)
         self._plot_phase_from_memory(name_key)
+
+    def _render_quick_detail(self, name_key):
+        """Fill the details panel for the selected database entry."""
+        if not hasattr(self, "lbl_quick_detail"):
+            return
+        entry = getattr(self, "_quick_detail_cache", {}).get(name_key)
+        if not entry:
+            self.lbl_quick_detail.setText("No stored details for this entry.")
+            return
+        info, formula, mineral, cod_id, db_prefix = entry
+        head = f"<b>{formula}</b>"
+        if mineral:
+            head += f" &nbsp;·&nbsp; {mineral}"
+        head += f" &nbsp;·&nbsp; <span style='color:#555;'>COD {cod_id}</span>"
+        if not info:
+            self.lbl_quick_detail.setText(
+                head + "<br><i>This entry has no CIF stored, so no cell or space "
+                       "group can be shown. Its calculated pattern is still "
+                       "plotted and can be confirmed as a phase.</i>")
+            return
+        rows = [head]
+        sg = info.get("space_group")
+        rows.append(f"<b>Space group:</b> {sg if sg else '—'}")
+        a, b, c = info.get("a"), info.get("b"), info.get("c")
+        if a is not None and b is not None and c is not None:
+            rows.append(
+                f"<b>Cell:</b> a = {a:.4f} Å, b = {b:.4f} Å, c = {c:.4f} Å")
+            al, be, ga = info.get("alpha"), info.get("beta"), info.get("gamma")
+            if None not in (al, be, ga):
+                rows.append(f"<b>Angles:</b> α = {al:.3f}°, β = {be:.3f}°, γ = {ga:.3f}°")
+        if info.get("volume"):
+            rows.append(f"<b>Cell volume:</b> {info['volume']:.2f} Å³")
+        d_arr = (self.search_results_memory.get(name_key) or (None,))[0]
+        if d_arr is not None and len(d_arr):
+            rows.append(f"<b>Calculated pattern:</b> {len(d_arr)} reflections, "
+                        f"d from {min(d_arr):.4f} to {max(d_arr):.4f} Å")
+        self.lbl_quick_detail.setText("<br>".join(rows))
 
     def add_quick_phase(self):
         """Add selected quick search phase to confirmed phases."""
@@ -10472,10 +10743,19 @@ class XRDOriginPro(QMainWindow):
         r = selected[0].row()
         formula = self.table_quick_results.item(r, 0).text()
         mineral = self.table_quick_results.item(r, 1).text()
-        full_id_str = self.table_quick_results.item(r, 2).text()
+        full_id_str = self.table_quick_results.item(r, 4).text()
         cod_id = full_id_str.split('-')[1]
-        name_key = f"{mineral} - {formula}" if mineral != "Unknown" else formula
+        # Built exactly as quick_search_db stored it. It used to test
+        # `mineral != "Unknown"`, but the search writes the plain formula
+        # whenever the mineral name is EMPTY -- which is most COD entries --
+        # so the key was " - Formula" against a stored "Formula", missed the
+        # lookup, and the button silently did nothing.
+        name_key = f"{mineral} - {formula}" if mineral else formula
         if name_key not in self.search_results_memory:
+            QMessageBox.warning(
+                self, "Entry Not Available",
+                "That entry's calculated pattern is no longer in memory. "
+                "Run the search again and select the row before adding it.")
             return
         db_d, db_i, _ = self.search_results_memory[name_key]
         existing_keys = [self.list_confirmed.item(i).data(Qt.ItemDataRole.UserRole) or self.list_confirmed.item(i).text()
