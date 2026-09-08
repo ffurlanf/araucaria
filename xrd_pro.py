@@ -5920,6 +5920,8 @@ class XRDOriginPro(QMainWindow):
                     if r != row:
                         self.table.item(r, 0).setCheckState(state)
                 self.table.blockSignals(False)
+        if col == 0:
+            self._sync_target_to_single_visible()
         self.update_plot_keep_zoom()
         self.update_peak_confirmation_banner()
         if col == 0:
@@ -7285,6 +7287,24 @@ class XRDOriginPro(QMainWindow):
             enriched.append((float(twotheta), float(d_space), float(intensity), float(rel_int)))
         return enriched
 
+    def _sync_target_to_single_visible(self):
+        """Point Target Dataset at the only visible dataset, when there is one.
+
+        Isolating one scan of a series by unchecking the rest is how a series
+        is normally worked through, and it is a clear statement of which one
+        is being analysed; leaving the phase-identification tab pointed at a
+        different file only produces confusing failures later.
+        """
+        if not self.datasets or self.combo_search_ds.count() != len(self.datasets):
+            return
+        visible = [i for i in range(len(self.datasets)) if self.is_visible(i)]
+        if len(visible) == 1 and self.combo_search_ds.currentIndex() != visible[0]:
+            self.combo_search_ds.setCurrentIndex(visible[0])
+
+    def _datasets_with_peaks(self):
+        """Indices of the loaded datasets that currently hold detected peaks."""
+        return [i for i, d in enumerate(self.datasets) if d.get("peak_x_vals")]
+
     def populate_peak_table(self):
         """Populate the peak table with extracted peaks."""
         idx = self.combo_search_ds.currentIndex()
@@ -7292,7 +7312,39 @@ class XRDOriginPro(QMainWindow):
             return
         ds = self.datasets[idx]
         if not ds["peak_x_vals"]:
-            return QMessageBox.information(self, "No Peaks", "Please detect or add peaks in the Analysis tab first.")
+            # The peaks are very often there, just on a different scan. Peak
+            # detection runs on whichever datasets are VISIBLE, while this
+            # tab reads whichever one Target Dataset names, and loading a
+            # numbered series leaves that pointing at the first file. Someone
+            # working on the sixth scan of a series then gets told to go and
+            # detect peaks they have already detected. So say what is
+            # actually wrong, and where possible simply do the right thing.
+            with_peaks = self._datasets_with_peaks()
+            if len(with_peaks) == 1:
+                other = with_peaks[0]
+                self.combo_search_ds.setCurrentIndex(other)
+                idx = other
+                ds = self.datasets[idx]
+                self._show_status(
+                    f"Target Dataset switched to "
+                    f"{self.combo_search_ds.itemText(other)}, the only one with detected peaks.",
+                    8000)
+            elif with_peaks:
+                names = "\n".join(f"    • {self.combo_search_ds.itemText(i)}"
+                                   for i in with_peaks)
+                return QMessageBox.information(
+                    self, "No Peaks on This Dataset",
+                    f"\"{self.combo_search_ds.itemText(idx)}\" has no detected peaks.\n\n"
+                    f"These datasets do have them:\n{names}\n\n"
+                    f"Set Target Dataset (just above) to the one you want to identify. "
+                    f"Peak detection in the Analysis tab works on the datasets that are "
+                    f"visible, which need not be the one selected here.")
+            else:
+                return QMessageBox.information(
+                    self, "No Peaks",
+                    "No loaded dataset has any detected peaks yet.\n\n"
+                    "Use Find Peaks Automatically, or Manual Peak Edit, in the "
+                    "Analysis tab first.")
         peaks_data = self._get_search_match_peaks(ds)
         if not peaks_data:
             return QMessageBox.information(self, "No Peaks", "Peak extraction did not produce valid search peaks.")
