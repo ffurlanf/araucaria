@@ -84,7 +84,11 @@ The core of XRD Pro: turning peaks into identified phases, managing your referen
 - The banner underneath shows whether peaks are ready for search-match.
 - **Confirm extracted peaks for Search-Match** — an informational confirmation only; it does not change any data.
 
-### 2. Quick DB Viewer
+### 2. Database Lookup — by formula, mineral name or composition
+
+![Database Lookup: a composition query, with each entry's space group and cell, and the details panel for the selected row.](img/fig04_dblookup.png)
+
+*Searching `Cs, Sn, Cl` with **# Elements** 3 returns the seven true ternaries, and the two CsSnCl₃ polymorphs — monoclinic P2₁/n and cubic Pm-3m — are told apart in the list itself.*
 
 A fast, simple lookup separate from full search-match — useful when you already know roughly what you're looking for.
 
@@ -200,6 +204,10 @@ Note that the tick marks themselves are drawn only across the 2θ range your dat
 ---
 
 ## Tab 5 — Microstructure
+
+![Tab 5, warning that the instrumental resolution function cannot be used over most of the scan.](img/fig08_tab5_micro.png)
+
+*The status line reports that U tan²θ + V tanθ + W is negative between 36.0° and 125.2° 2θ for the values entered, so peaks in that range would receive no instrumental correction at all.*
 
 Peak profile fitting and Williamson-Hall crystallite size/strain analysis.
 
