@@ -115,7 +115,7 @@ from scipy.interpolate import CubicSpline, interp1d
 from scipy.optimize import curve_fit
 from scipy.signal import find_peaks, savgol_filter
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 # Where the in-app update check looks for new releases. The build workflow
 # attaches one zip per platform to every tagged release, named exactly as
@@ -5184,23 +5184,40 @@ class XRDOriginPro(QMainWindow):
         self.spin_k_factor.setValue(0.9)
         self.spin_k_factor.setSingleStep(0.05)
 
+        # Default instrumental resolution function, refined here against a
+        # NIST Si standard measured in the laboratory's usual transmission
+        # geometry (Si_trans_FE_FL): nine reflections from 28.4 to 114.1
+        # degrees, observed widths 0.049 to 0.092 degrees, reproduced with an
+        # rms of 0.0017 degrees, and positive at every angle.
+        #
+        # The previous defaults (0.0059, -0.0133, 0.0037) came from elsewhere
+        # and did not describe this or any other instrument: the expression
+        # went negative from 36.0 to 125.2 degrees, so eight of the nine
+        # reflections of the standard itself would have received no
+        # instrumental correction at all, and the ninth only half of one.
+        #
+        # Six decimals, not four. The coefficients are of order 1e-3, so four
+        # decimals leave one or two significant figures -- enough to shift the
+        # width by 0.8%, but more importantly enough that the value stored
+        # would not be the value "Fit U,V,W from a Standard..." computed,
+        # making a refinement impossible to reproduce from the display.
         self.spin_u = QDoubleSpinBox()
         self.spin_u.setRange(-10.0, 10.0)
-        self.spin_u.setDecimals(4)
-        self.spin_u.setValue(0.0059)
-        self.spin_u.setSingleStep(0.001)
+        self.spin_u.setDecimals(6)
+        self.spin_u.setValue(0.003985)
+        self.spin_u.setSingleStep(0.0001)
 
         self.spin_v = QDoubleSpinBox()
         self.spin_v.setRange(-10.0, 10.0)
-        self.spin_v.setDecimals(4)
-        self.spin_v.setValue(-0.0133)
-        self.spin_v.setSingleStep(0.001)
+        self.spin_v.setDecimals(6)
+        self.spin_v.setValue(-0.002134)
+        self.spin_v.setSingleStep(0.0001)
 
         self.spin_w = QDoubleSpinBox()
         self.spin_w.setRange(-10.0, 10.0)
-        self.spin_w.setDecimals(4)
-        self.spin_w.setValue(0.0037)
-        self.spin_w.setSingleStep(0.001)
+        self.spin_w.setDecimals(6)
+        self.spin_w.setValue(0.002643)
+        self.spin_w.setSingleStep(0.0001)
 
         hl_uvw = QHBoxLayout()
         hl_uvw.addWidget(QLabel("U:"))
@@ -5221,6 +5238,9 @@ class XRDOriginPro(QMainWindow):
         self.btn_fit_uvw.setToolTip(
             "Refine the instrumental U, V, W against a standard (Si, LaB6, CeO2) "
             "measured in the same geometry.\n"
+            "The values shown by default were refined against a NIST Si standard in "
+            "transmission geometry; they are a reasonable starting point, not a "
+            "property of YOUR diffractometer, and should be re-fitted for it.\n"
             "Load the standard as a dataset first; its peaks are fitted "
             "automatically and the Caglioti equation is least-squared to their "
             "widths.")
