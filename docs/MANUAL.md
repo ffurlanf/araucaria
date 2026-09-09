@@ -239,6 +239,10 @@ Peak profile fitting and Williamson-Hall crystallite size/strain analysis.
 
 ## Tab 6 — In-Situ
 
+![Tab 6, a 16-pattern temperature series with the NaCl (200) reflection tracked across it.](img/fig09c_kinetics.png)
+
+*An Al₂O₃/NaCl mixture measured from 200 to 500 °C. The temperature of each scan is read from its own file name, and the reflection's position (dashed) and integrated area (solid) are followed across the series — here the NaCl (200) moves from 31.431° to 30.988° 2θ, which is thermal expansion rather than any transformation.*
+
 For series of scans collected over time or temperature (e.g. in-situ heating experiments).
 
 **Map Controls**
@@ -289,6 +293,12 @@ For a **temperature ramp**, no Avrami fit is reported: JMAK describes isothermal
 ---
 
 ## Tab 7 — Rigid Body Importer
+
+![Tab 7, the TOPAS rigid body generated for acetylsalicylic acid.](img/fig10_tab7_rigid.png)
+
+*Aspirin, C₉H₈O₄, taken from a deposited crystal structure. The Z-matrix references each atom to the one it is bonded to, so the internal coordinates are chemical: the acetyl methyl appears first with its three C–H at 0.980 Å and tetrahedral angles of 109.4–109.5°, followed by C–C at 1.485 Å and C=O at 1.199 Å.*
+
+  A molecule drawn in a 2D sketcher is **not** usable here: every atom lies in one plane and the bond lengths are the drawing program's screen units, so the rigid body would have the wrong shape and the wrong distances. XRD Pro checks for both and says so before building anything. Export with 3D coordinates in ångströms, or take the molecule from a crystal structure.
 
 Converts a 3D molecule file into TOPAS rigid-body syntax, for refining molecular/organic structures.
 

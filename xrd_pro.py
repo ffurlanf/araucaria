@@ -115,7 +115,7 @@ from scipy.interpolate import CubicSpline, interp1d
 from scipy.optimize import curve_fit
 from scipy.signal import find_peaks, savgol_filter
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"
 
 # Where the in-app update check looks for new releases. The build workflow
 # attaches one zip per platform to every tagged release, named exactly as
@@ -1019,6 +1019,18 @@ _SERIES_TOKEN_RE = re.compile(
     r'^(?P<value>\d+(?:[.,]\d+)?)\s*(?P<unit>°?[CK]|K|MIN|MINS|MINUTES|H|HR|HRS|HOURS|S|SEC|SECS)$',
     re.IGNORECASE,
 )
+# A marker before the number -- "CS_t200", "CS_t200C", "run_T450" -- is a very
+# common way to label a series, and the token above rejects it because it
+# starts with a letter. Matched as a WHOLE token and anchored, so it cannot
+# reach inside a chemical formula: "K2CO3" and "Al4C3" do not begin with a
+# marker followed by digits, which is what made the naive digit search read
+# stoichiometry as temperature in the first place.
+_SERIES_MARKED_RE = re.compile(
+    r'^(?:t|temp|temperature|time)'
+    r'(?P<value>\d+(?:[.,]\d+)?)\s*'
+    r'(?P<unit>°?[CK]|K|MIN|MINS|MINUTES|H|HR|HRS|HOURS|S|SEC|SECS)?$',
+    re.IGNORECASE,
+)
 _TIME_UNITS = {"MIN", "MINS", "MINUTES", "H", "HR", "HRS", "HOURS", "S", "SEC", "SECS"}
 
 
@@ -1052,6 +1064,16 @@ def parse_series_variable(label, fallback=None):
             value = float(m.group('value').replace(',', '.'))
             unit = m.group('unit').upper().lstrip('°')
             return value, unit
+        m = _SERIES_MARKED_RE.match(tok)
+        if m:
+            value = float(m.group('value').replace(',', '.'))
+            # "t200" alone is genuinely ambiguous -- it reads as 200 degrees
+            # or 200 minutes with equal force -- so the value is used for the
+            # axis and the unit left unknown. That is what stops an ambiguous
+            # label from being taken for an isothermal run and fitted with
+            # Avrami kinetics it cannot support.
+            unit = m.group('unit')
+            return value, (unit.upper().lstrip('°') if unit else None)
         # "600 C" and "600 min" arrive as two separate tokens
         if re.fullmatch(r'\d+(?:[.,]\d+)?', tok) and i + 1 < len(tokens):
             nxt = tokens[i + 1].upper().lstrip('°')
@@ -11611,6 +11633,127 @@ class XRDOriginPro(QMainWindow):
         if f:
             self.process_molecule_file(f)
 
+    @staticmethod
+    def _connectivity_order(mol):
+        """Indices of `mol`'s atoms ordered so each follows a neighbour it is
+        bonded to, breadth-first from the most connected atom.
+
+        A Z-matrix line places an atom relative to earlier ones, so this is
+        what makes those references bonds rather than arbitrary distances.
+        Bonding is decided from covalent radii with a 30% tolerance, which is
+        the usual criterion and copes with the shortened X-ray C-H distance.
+        Any fragment not reachable from the first atom -- a second molecule,
+        a counter-ion, a solvent -- is appended afterwards, so nothing is
+        silently dropped. Returns (order, parent), the second being the
+        bonding tree the Z-matrix references.
+        """
+        try:
+            from pymatgen.core.periodic_table import Element
+            coords = np.array([site.coords for site in mol], dtype=float)
+            n = coords.shape[0]
+            radii = []
+            for site in mol:
+                try:
+                    r = Element(site.species_string.strip()).atomic_radius_calculated
+                    if r is None:
+                        r = Element(site.species_string.strip()).atomic_radius
+                except Exception:
+                    r = None
+                radii.append(float(r) if r else 0.77)
+            radii = np.array(radii)
+            d = np.linalg.norm(coords[:, None, :] - coords[None, :, :], axis=-1)
+            cutoff = 1.3 * (radii[:, None] + radii[None, :])
+            bonded = (d > 1e-6) & (d <= cutoff)
+        except Exception:
+            return list(range(len(mol))), {}
+
+        neighbours = int(np.max(np.count_nonzero(bonded, axis=1))) if n else 0
+        if neighbours == 0:
+            return list(range(n)), {}
+        start = int(np.argmax(np.count_nonzero(bonded, axis=1)))
+        order, seen, parent = [], set(), {}
+        from collections import deque
+        queue = deque([start])
+        seen.add(start)
+        while queue or len(order) < n:
+            if not queue:
+                remaining = [i for i in range(n) if i not in seen]
+                if not remaining:
+                    break
+                nxt = remaining[0]
+                seen.add(nxt)
+                queue.append(nxt)
+            i = queue.popleft()
+            order.append(i)
+            for j in np.nonzero(bonded[i])[0]:
+                j = int(j)
+                if j not in seen:
+                    seen.add(j)
+                    parent[j] = i
+                    queue.append(j)
+        return order, parent
+
+    @staticmethod
+    def _molecule_geometry_problems(mol):
+        """Reasons to doubt that `mol` carries a real 3D structure in angstroms.
+
+        Returns a list of human-readable problems, empty when the geometry
+        looks usable. Two independent tests, because either can occur alone:
+        a flat molecule may be genuine, and a properly three-dimensional file
+        can still be in a sketcher's screen units.
+        """
+        problems = []
+        try:
+            coords = np.array([site.coords for site in mol], dtype=float)
+        except Exception:
+            return problems
+        if coords.shape[0] < 3:
+            return problems
+
+        # 1. Planarity. Judged on the smallest principal extent rather than on
+        # z alone, so a sketch saved in any orientation is caught.
+        centred = coords - coords.mean(axis=0)
+        try:
+            extent = float(np.linalg.svd(centred, compute_uv=False)[-1])
+        except np.linalg.LinAlgError:
+            extent = float('nan')
+        span = float(np.max(np.linalg.norm(centred, axis=1))) or 1.0
+        if np.isfinite(extent) and extent / span < 0.01:
+            problems.append(
+                "Every atom lies in one plane. A molecule drawn in a 2D sketcher "
+                "looks like this; a real structure almost never does.")
+
+        # 2. Scale, judged between HEAVY atoms only. Hydrogen is the wrong
+        # ruler here: an X-ray refinement places C-H at about 0.95-0.98 A,
+        # because it sees electron density rather than nuclei, which is
+        # indistinguishable from a sketcher's 1.000 unit. Between heavy atoms
+        # the two separate cleanly -- a real molecule gives 1.2-1.6 A, a
+        # sketch still gives 1.000.
+        try:
+            heavy = np.array([i for i, site in enumerate(mol)
+                              if site.species_string.strip().upper() not in ("H", "D")])
+        except Exception:
+            heavy = np.arange(coords.shape[0])
+        pts = coords[heavy] if heavy.size >= 3 else coords
+        d = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=-1)
+        np.fill_diagonal(d, np.inf)
+        nn = np.min(d, axis=1)
+        nn = nn[np.isfinite(nn)]
+        if nn.size:
+            median_nn = float(np.median(nn))
+            if not (1.15 <= median_nn <= 2.6):
+                problems.append(
+                    f"The distance between neighbouring non-hydrogen atoms is "
+                    f"{median_nn:.3f} on average, where a bond between heavy atoms is "
+                    f"between about 1.2 and 2.6 angstroms. The coordinates are "
+                    f"probably in a drawing program's own units.")
+            elif float(np.std(nn)) < 0.02 and nn.size > 3:
+                problems.append(
+                    f"Every neighbouring distance is {median_nn:.3f}, identical to "
+                    f"within {float(np.std(nn)):.3f}. Real bond lengths vary with the "
+                    f"atoms and the bond order, so these look schematic.")
+        return problems
+
     def process_molecule_file(self, filepath):
         """Process molecule file and generate TOPAS rigid body code."""
         try:
@@ -11634,25 +11777,98 @@ class XRDOriginPro(QMainWindow):
                 mol = Molecule(species, coords_list)
             else:
                 mol = Molecule.from_file(filepath)
+            # A .mol file drawn in a sketcher carries no structure: every z is
+            # zero and the "bond lengths" are the drawing program's own screen
+            # units. Converting one into a Z-matrix produces a flat molecule
+            # with invented distances that TOPAS will happily refine and that
+            # cannot be right -- and the only sign of it was the output
+            # itself, since the import reported success either way. Both
+            # symptoms are checked, because either alone can occur: a genuine
+            # planar molecule is possible, and a 3D file can still be in the
+            # wrong units.
+            problems = self._molecule_geometry_problems(mol)
+            if problems:
+                detail = "\n\n".join(problems)
+                if QMessageBox.warning(
+                        self, "This File May Not Hold a 3D Structure",
+                        f"{os.path.basename(filepath)}\n\n{detail}\n\n"
+                        f"A rigid body built from it would have the wrong shape, the "
+                        f"wrong bond lengths, or both. Export the molecule with 3D "
+                        f"coordinates in ångströms — from a modelling program, or from "
+                        f"a crystal structure — rather than from a 2D sketch.\n\n"
+                        f"Build the rigid body anyway?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                    return
+
+            # Order the atoms by connectivity before building the Z-matrix.
+            # Each line references the previous atoms in the list, so the
+            # order decides whether the internal coordinates are chemical
+            # bonds or arbitrary distances. A molecule sketched atom by atom
+            # usually comes out in a sensible order already, but one taken
+            # from a crystal structure comes in crystallographic order:
+            # building on that gave a Z-matrix whose "bond lengths" ran from
+            # 3.3 to 12.6 angstroms for acetylsalicylic acid -- valid
+            # geometry, but useless as a rigid body, since the whole point is
+            # to refine and restrain chemically meaningful parameters.
+            order, parent = self._connectivity_order(mol)
+            sites = [mol[i] for i in order]
+            # Position of each original atom in the emitted list, so a parent
+            # can be named by the line that already defined it.
+            pos = {orig: k for k, orig in enumerate(order)}
+            # Chain of already-defined atoms each line refers to: its parent
+            # in the bonding tree, then that parent's parent, and so on. Falls
+            # back to the nearest preceding atom only where the tree cannot
+            # supply one -- at the first atom of a fragment that is not bonded
+            # to anything before it, which has no parent by definition.
+            def _chain(k, want):
+                got = []
+                cur = order[k]
+                while len(got) < want:
+                    par = parent.get(cur)
+                    q = pos.get(par) if par is not None else None
+                    if q is None or q >= k or q in got:
+                        break
+                    got.append(q)
+                    cur = order[q]
+                for q in range(k - 1, -1, -1):
+                    if len(got) >= want:
+                        break
+                    if q not in got:
+                        got.append(q)
+                return got
+
+            refs = {}
+            for k in range(1, len(order)):
+                refs[k] = _chain(k, min(3, k))
             out = [f"' === Rigid Body Z-Matrix for {os.path.basename(filepath)} ===", ""]
             out.append("rigid")
-            coords = [site.coords for site in mol]
-            labels = [f"{site.species_string}{i+1}" for i, site in enumerate(mol)]
-            for i in range(len(mol)):
+            coords = [site.coords for site in sites]
+            labels = [f"{site.species_string}{order[i]+1}" for i, site in enumerate(sites)]
+            for i in range(len(sites)):
                 if i == 0:
                     out.append(f"    z_matrix {labels[i]}")
                 elif i == 1:
-                    d = np.linalg.norm(coords[1] - coords[0])
-                    out.append(f"    z_matrix {labels[1]:<6} {labels[0]:<6} {d:.5f}")
+                    (r1,) = refs[1][:1]
+                    d = np.linalg.norm(coords[1] - coords[r1])
+                    out.append(f"    z_matrix {labels[1]:<6} {labels[r1]:<6} {d:.5f}")
                 elif i == 2:
-                    d = np.linalg.norm(coords[2] - coords[1])
-                    v1 = coords[2] - coords[1]
-                    v2 = coords[0] - coords[1]
-                    cos_a = np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2))
+                    r1, r2 = refs[2][:2]
+                    d = np.linalg.norm(coords[2] - coords[r1])
+                    v1 = coords[2] - coords[r1]
+                    v2 = coords[r2] - coords[r1]
+                    denom = np.linalg.norm(v1) * np.linalg.norm(v2)
+                    cos_a = np.dot(v1, v2) / denom if denom > 1e-8 else 1.0
                     ang = np.degrees(np.arccos(np.clip(cos_a, -1.0, 1.0)))
-                    out.append(f"    z_matrix {labels[2]:<6} {labels[1]:<6} {d:.5f}  {labels[0]:<6} {ang:.5f}")
+                    out.append(f"    z_matrix {labels[2]:<6} {labels[r1]:<6} {d:.5f}  {labels[r2]:<6} {ang:.5f}")
                 else:
-                    r1, r2, r3 = i-1, i-2, i-3
+                    # Reference each atom to its own parent in the bonding
+                    # tree, not to whatever happens to sit at i-1. Breadth-
+                    # first order puts siblings next to one another -- two
+                    # hydrogens on the same carbon, say -- so the positional
+                    # reference produced "bonds" of 1.6 angstroms between
+                    # atoms that are not bonded at all, and worse further out.
+                    r1, r2, r3 = refs[i]
                     d = np.linalg.norm(coords[i] - coords[r1])
                     v1 = coords[i] - coords[r1]
                     v2 = coords[r2] - coords[r1]
