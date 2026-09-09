@@ -115,7 +115,7 @@ from scipy.interpolate import CubicSpline, interp1d
 from scipy.optimize import curve_fit
 from scipy.signal import find_peaks, savgol_filter
 
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 
 # Where the in-app update check looks for new releases. The build workflow
 # attaches one zip per platform to every tagged release, named exactly as
@@ -9986,7 +9986,7 @@ class XRDOriginPro(QMainWindow):
             self._pan_start_xlim = self.ax.get_xlim()
             self._pan_start_ylim = self.ax.get_ylim()
             # Set cursor to hand for pan indication
-            self.canvas.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._set_canvas_cursor(Qt.CursorShape.ClosedHandCursor)
             return
 
         if not (is_bg_mode or is_peak_mode or is_fit_mode) or not self.datasets:
@@ -10214,12 +10214,35 @@ class XRDOriginPro(QMainWindow):
                                 break
                     self.update_plot_keep_zoom()
 
+    def _set_canvas_cursor(self, shape):
+        """Set the plot cursor, but only when the shape actually changes.
+
+        on_mouse_move fires for every pixel the pointer travels, and it used
+        to call setCursor on each one -- thousands of times a second of
+        movement, almost always to the shape already in force. That is waste
+        on any platform, and on this one it is worse than waste: Qt 6.11 on
+        macOS 26 crashes inside QImage::toCGImage() while building the
+        cursor bitmap (CoreGraphics rejects the colour space), taking the
+        whole application down mid-session. The crash cannot be caught from
+        Python -- it arrives as SIGTRAP from CoreGraphics, not as an
+        exception -- so the only defence is to stop asking Qt to do the work
+        when nothing has changed, which takes the number of calls from
+        thousands to a handful.
+        """
+        if getattr(self, "_canvas_cursor_shape", None) == shape:
+            return
+        self._canvas_cursor_shape = shape
+        try:
+            self.canvas.setCursor(shape)
+        except Exception:
+            pass
+
     def on_mouse_move(self, event):
         """Handle mouse move events for dragging and cursor updates."""
         # Update cursor for pan mode
         if hasattr(self, '_pan_start') and self._pan_start is not None:
             if event.inaxes == self.ax:
-                self.canvas.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self._set_canvas_cursor(Qt.CursorShape.ClosedHandCursor)
             return
 
         # Handle background point dragging - FIX: check if _drag_bg_pt is not None
@@ -10291,9 +10314,9 @@ class XRDOriginPro(QMainWindow):
             is_fit_mode = self.btn_fit_mode.isChecked()
 
             if is_bg_mode or is_peak_mode or is_fit_mode:
-                self.canvas.setCursor(Qt.CursorShape.CrossCursor)
+                self._set_canvas_cursor(Qt.CursorShape.CrossCursor)
             else:
-                self.canvas.setCursor(Qt.CursorShape.ArrowCursor)
+                self._set_canvas_cursor(Qt.CursorShape.ArrowCursor)
                 self._update_phase_tick_tooltip(event)
 
             if is_peak_mode and event.xdata is not None and event.ydata is not None:
@@ -10381,7 +10404,7 @@ class XRDOriginPro(QMainWindow):
         # Reset pan cursor
         if hasattr(self, '_pan_start'):
             self._pan_start = None
-            self.canvas.setCursor(Qt.CursorShape.ArrowCursor)
+            self._set_canvas_cursor(Qt.CursorShape.ArrowCursor)
 
         # If we were panning, redraw with zoom preserved
         if hasattr(self, '_pan_start_xlim') and hasattr(self, '_pan_start_ylim'):
