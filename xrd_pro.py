@@ -4997,7 +4997,15 @@ class XRDOriginPro(QMainWindow):
 
         self.spin_peak_max = QDoubleSpinBox()
         self.spin_peak_max.setRange(0.0, 180.0)
-        self.spin_peak_max.setValue(100.0)
+        # The whole range, not the 100 degrees this used to default to. Real
+        # scans routinely go further -- the dataset used throughout this
+        # program's own manual reaches 131.5 degrees -- and every reflection
+        # past the bound was silently excluded from peak detection, and with it
+        # from search-match, the Williamson-Hall fit and the RIR intensities,
+        # with nothing on screen to say so. Loading files narrows this to the
+        # measured span (see _fit_peak_range_to_data), so the displayed bounds
+        # describe the data rather than an arbitrary ceiling.
+        self.spin_peak_max.setValue(180.0)
 
         self.btn_auto_peaks = QPushButton("Find Peaks Automatically")
         self.btn_auto_peaks.clicked.connect(self.auto_find_peaks)
@@ -6683,6 +6691,10 @@ class XRDOriginPro(QMainWindow):
                  for m in magics):
             self.spin_ka2_ratio.setValue(0.5)
 
+        # Whether anything was already loaded decides whether the
+        # peak-detection range may be narrowed afterwards or only widened.
+        had_datasets = len(self.datasets) > 0
+
         # Load each file
         standard_colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b']
         for f in sorted_files:
@@ -6730,9 +6742,50 @@ class XRDOriginPro(QMainWindow):
         except Exception:
             pass
         self.table.cellChanged.connect(self.on_cell_changed)
+        self._fit_peak_range_to_data(extend_only=had_datasets)
         self.update_combo_search()
         self._keep_zoom = False
         self.update_plot()
+
+    def _fit_peak_range_to_data(self, extend_only=False):
+        """Sets the peak-detection 2theta bounds from the loaded data.
+
+        Peak detection is restricted to these bounds, so anything outside them
+        never becomes a peak and therefore never reaches search-match, the
+        Williamson-Hall fit or the RIR intensities. The upper bound used to be a
+        fixed 100 degrees, which silently discarded the high-angle half of an
+        ordinary scan: on the Al2O3/TiO2/NaCl dataset, measured to 131.5
+        degrees, a search ran on the 44 peaks below 100 and ignored everything
+        above, with nothing on screen indicating a limit had been applied.
+
+        Fitting the bounds to the measured span instead makes them describe the
+        data, and keeps them meaningful across wavelengths -- a silver or
+        molybdenum scan covers a quite different angular range from a copper
+        one, so no single default could suit both.
+
+        With `extend_only` the bounds are widened but never pulled in, which is
+        what appending files to an existing workspace should do: a range the
+        user narrowed deliberately is left alone, while data outside it still
+        cannot go unnoticed.
+        """
+        spans = [(float(np.min(ds["x"])), float(np.max(ds["x"])))
+                 for ds in self.datasets
+                 if ds.get("x") is not None and len(ds["x"])]
+        if not spans:
+            return
+        lo = min(s[0] for s in spans)
+        hi = max(s[1] for s in spans)
+        # Rounded outward, so the bound can never fall just inside the first or
+        # last measured point and clip a reflection sitting on it.
+        lo = max(0.0, math.floor(lo * 10.0) / 10.0)
+        hi = min(180.0, math.ceil(hi * 10.0) / 10.0)
+        if extend_only:
+            lo = min(lo, self.spin_peak_min.value())
+            hi = max(hi, self.spin_peak_max.value())
+        if hi <= lo:
+            return
+        self.spin_peak_min.setValue(lo)
+        self.spin_peak_max.setValue(hi)
 
     def refresh_derived_plots(self):
         """Redraw the in-situ map and the kinetic evolution from the datasets
