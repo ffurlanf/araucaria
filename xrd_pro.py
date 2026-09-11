@@ -8140,19 +8140,41 @@ class XRDOriginPro(QMainWindow):
         Falls back to the stored pattern when the lookup has not produced
         anything -- an entry with no CIF, or no network to fetch one.
         """
+        d_arr = self.phase_all_d_spacings(phase) * float(phase.get("d_scale") or 1.0)
+        d_arr = d_arr[d_arr > lam / 2.0]
+        if d_arr.size == 0:
+            return np.array([])
+        ratio = np.clip(lam / (2.0 * d_arr), -1.0, 1.0)
+        return np.degrees(2.0 * np.arcsin(ratio))
+
+    def phase_all_d_spacings(self, phase):
+        """Every reflection's d-spacing for a confirmed phase, expressed on the
+        same cell as the entry's stored pattern so the refined sample scaling
+        applies to these exactly as it does to the stored lines.
+
+        Beyond recovering the weak reflections the stored pattern drops, this is
+        what makes short-wavelength radiation work at all. A stored pattern is
+        compiled over a fixed 2theta range at a copper wavelength, which fixes
+        its smallest d-spacing near 0.8 A. That suits copper, where 0.8 A is
+        about 155 degrees, and fails silver: the same 0.8 A is only 39 degrees
+        there, so a silver measurement running to 111 degrees had reference
+        lines for the first third of its range and nothing beyond. Measured on
+        a Si NIST standard collected with silver: the stored entry carries 11
+        lines reaching 39.4 degrees, the structure itself gives 86 reaching the
+        whole range, and 18 of the 29 measured peaks sat past the stored
+        pattern's reach.
+
+        Falls back to the stored pattern when no complete list is available.
+        """
         hkl_data = phase.get("hkl_data")
         if hkl_data:
             d_arr = np.asarray([row[0] for row in hkl_data], dtype=float)
             d_arr = d_arr[np.isfinite(d_arr) & (d_arr > 0)]
             align = self._cif_to_stored_alignment(phase, d_arr)
             if align is not None:
-                scale = float(phase.get("d_scale") or 1.0) * align
-                d_arr = d_arr * scale
-                d_arr = d_arr[d_arr > lam / 2.0]
-                if d_arr.size:
-                    ratio = np.clip(lam / (2.0 * d_arr), -1.0, 1.0)
-                    return np.degrees(2.0 * np.arcsin(ratio))
-        return self.phase_two_theta(phase, lam)[0]
+                return d_arr * align
+        stored = np.asarray(phase.get("d", []), dtype=float)
+        return stored[np.isfinite(stored) & (stored > 0)]
 
     @staticmethod
     def _cif_to_stored_alignment(phase, d_cif, max_shift=0.02):
@@ -11451,8 +11473,15 @@ class XRDOriginPro(QMainWindow):
                     # by intensity either; this now matches both.
                     # Same scaling as everywhere else the phase's lines are
                     # used, so the ticks sit where the match actually put them.
+                    # Every reflection the structure has, not only the strong
+                    # ones the reference database stores. With short-wavelength
+                    # radiation the difference is the whole high-angle half of
+                    # the plot: a silver-measured Si standard running to 111
+                    # degrees drew ticks only to 39, because that is as far as
+                    # the stored pattern's smallest d-spacing reaches at that
+                    # wavelength. See phase_all_d_spacings.
                     ph_scale = float(phase.get("d_scale") or 1.0)
-                    for d_raw, intensity in zip(phase["d"], phase["i"]):
+                    for d_raw in self.phase_all_d_spacings(phase):
                         d = d_raw * ph_scale
                         val = None
                         if "2θ" in x_mode and d > lam_phase / 2.0:
