@@ -115,7 +115,7 @@ from scipy.interpolate import CubicSpline, interp1d
 from scipy.optimize import curve_fit
 from scipy.signal import find_peaks, savgol_filter
 
-__version__ = "1.3.3"
+__version__ = "1.0.0"
 
 # Where the in-app update check looks for new releases. The build workflow
 # attaches one zip per platform to every tagged release, named exactly as
@@ -738,6 +738,32 @@ def _parse_peak_string(s, dtype=np.float64):
 # degrees for the two datasets used to diagnose this) at negligible extra
 # compute cost over the old 90-degree default.
 PATTERN_TWO_THETA_RANGE = (0, 150)
+
+# How many times a COD entry may fail to download/compile before the
+# incremental updater stops retrying it. Entries at or above this count are
+# "quarantined": they are excluded from every future run's pending list, which
+# is why the local entry count can legitimately sit several thousand below
+# COD's own total forever. Most of them are not recoverable -- a large share of
+# COD holds bibliographic or cell-only records whose _atom_site loop is
+# literally "? ? ? ?" (no atomic coordinates at all, e.g. COD 1010768,
+# ullmannite from 1940), and without coordinates there are no structure factors
+# and so no diffraction pattern to compute. Defined here rather than only on
+# the worker so the database panel can report the same quarantine count the
+# updater acts on.
+SYNC_MAX_RETRY_ATTEMPTS = 5
+
+
+def _quarantined_id_count(conn, max_attempts=SYNC_MAX_RETRY_ATTEMPTS):
+    """Number of COD IDs that have exhausted their retry budget in this
+    database's sync_failed table, i.e. the ones the incremental updater will
+    never offer to download again. Returns 0 for databases predating the
+    sync_failed table."""
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM sync_failed WHERE attempts >= ?", (max_attempts,))
+        return int(cur.fetchone()[0])
+    except Exception:
+        return 0
 
 
 def _peaks_to_blob(d_str, i_str, lam):
@@ -3021,8 +3047,11 @@ class CODIncrementalUpdaterWorker(QThread):
         self.lam = 1.54056
         self.download_timeout = 15
         self.compile_timeout = 120
-        self.max_retry_attempts = 5
+        self.max_retry_attempts = SYNC_MAX_RETRY_ATTEMPTS
         self._is_running = True
+        # Filled in by run() so the completion message can state the full
+        # balance (local / quarantined / live) instead of only what was added.
+        self._live_total = 0
 
     def stop(self):
         self._is_running = False
@@ -3366,13 +3395,47 @@ class CODIncrementalUpdaterWorker(QThread):
         except Exception:
             pass
 
-    def _load_retryable_failed_ids(self, conn, max_attempts=5):
+    def _load_retryable_failed_ids(self, conn, max_attempts=SYNC_MAX_RETRY_ATTEMPTS):
         try:
             cur = conn.cursor()
             cur.execute("SELECT id FROM sync_failed WHERE attempts < ?", (max_attempts,))
             return [row[0] for row in cur.fetchall()]
         except Exception:
             return []
+
+    def _sync_balance_text(self, conn):
+        """Builds the accounting that reconciles the local entry count with
+        COD's own total, for the completion message.
+
+        Without this the updater was actively misleading: it reported a pending
+        count from which quarantined IDs had already been subtracted, then
+        declared the database "100% synchronized with COD" while thousands of
+        COD IDs were absent from it. Observed directly on a real database --
+        529,265 local entries against COD's 535,064, reported as "6 entries to
+        process" and then as fully synchronized, with the entire 5,799-entry
+        difference being the silent quarantine (see SYNC_MAX_RETRY_ATTEMPTS).
+        Stating all three numbers makes the arithmetic close, so a gap against
+        COD's published total is explained rather than looking like a bug."""
+        lines = []
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM id WHERE id IS NOT NULL")
+            local_total = int(cur.fetchone()[0])
+        except Exception:
+            local_total = 0
+        quarantined = _quarantined_id_count(conn, self.max_retry_attempts)
+        lines.append(f"Entries in the local database: {local_total:,}")
+        if quarantined:
+            lines.append(
+                f"COD IDs skipped permanently: {quarantined:,} "
+                f"(failed {self.max_retry_attempts} times; most are COD records "
+                f"with no atomic coordinates, so no pattern can be computed)")
+        if self._live_total:
+            lines.append(f"IDs currently published by COD: {self._live_total:,}")
+            unaccounted = self._live_total - local_total - quarantined
+            if unaccounted > 0:
+                lines.append(f"Still pending: {unaccounted:,}")
+        return "\n".join(lines)
 
     def _repair_missing_blobs(self, conn):
         """Fixes entries that have peak values but missing binary BLOBs from aborted updates.
@@ -3574,6 +3637,7 @@ class CODIncrementalUpdaterWorker(QThread):
                 # "old" ID block.
                 self.progress.emit(0, 1, "Fetching COD master ID list...")
                 all_cloud_ids = self._fetch_all_cod_ids()
+                self._live_total = len(all_cloud_ids)
 
                 # 4. Filter out IDs that already exist locally, and merge in the retry
                 # candidates.
@@ -3591,11 +3655,23 @@ class CODIncrementalUpdaterWorker(QThread):
                 total_pending = len(new_ids)
                 print(f"DEBUG: Total new/retry entries pending for download: {total_pending:,}")
 
+                # Surfaced, not just logged: the pending count alone reads as
+                # "COD has only this many entries you lack", which is wrong
+                # whenever anything sits in quarantine. Kept short because
+                # on_incremental_progress truncates to 40 characters for the
+                # button label.
+                if exhausted_ids:
+                    self.progress.emit(
+                        0, max(1, total_pending),
+                        f"{total_pending:,} pending, {len(exhausted_ids):,} skipped")
+
                 if not new_ids:
+                    balance = self._sync_balance_text(conn)
                     conn.close()
                     self.reload_request.emit()
-                    self.finished_update.emit(0, 0,
-                                              f"Database is 100% synchronized with COD Cloud! Total: {len(existing_ids):,} entries.")
+                    self.finished_update.emit(
+                        0, 0,
+                        "Nothing left to download from COD.\n\n" + balance)
                     return
 
                 if self.limit > 0:
@@ -3850,12 +3926,21 @@ class CODIncrementalUpdaterWorker(QThread):
                     ('last_sync_date', dt.now().strftime('%Y-%m-%d %H:%M:%S'))
                 )
                 conn.commit()
+
+                # Recomputed here, not reused from the start of the run: this
+                # run has just added entries and may have pushed more IDs over
+                # the retry limit, so the pre-run numbers would no longer add up.
+                balance = self._sync_balance_text(conn)
             finally:
                 conn.close()
 
             self.reload_request.emit()
 
             msg = f"Synchronization Completed!\n\nSuccessfully added {added:,} new structures."
+            if failed:
+                msg += f"\n{failed:,} entries failed this run and will be retried."
+            if balance:
+                msg += "\n\n" + balance
             self.finished_update.emit(added, failed, msg)
 
         except Exception as e:
@@ -5584,10 +5669,19 @@ class XRDOriginPro(QMainWindow):
                     c.execute("SELECT COUNT(*) FROM id WHERE dvalue IS NOT NULL AND TRIM(dvalue) != ''")
                     pats = int(c.fetchone()[0])
 
+                # Reported alongside the row count because otherwise a database
+                # that is as complete as it can get looks permanently short of
+                # COD's published total, with nothing on screen to explain the
+                # difference -- see SYNC_MAX_RETRY_ATTEMPTS.
+                skipped = _quarantined_id_count(conn)
+
                 conn.close()
                 total_rows += rows
                 total_patterns += pats
-                valid_dbs.append(f"{os.path.basename(db)}: {pats}/{rows} phases with XRPD")
+                label = f"{os.path.basename(db)}: {pats}/{rows} phases with XRPD"
+                if skipped:
+                    label += f" (+{skipped} COD IDs skipped, no computable pattern)"
+                valid_dbs.append(label)
             except Exception as e:
                 print(f"Error updating DB labels for {db}: {e}")
                 continue

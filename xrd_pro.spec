@@ -19,11 +19,33 @@ database, not application code. Copy it next to the built executable
 the app auto-detects it there on first launch.
 """
 import os
+import re
 import sys
 from PyInstaller.utils.hooks import collect_all
 
 block_cipher = None
 MAIN_SCRIPT = 'xrd_pro.py'
+
+
+def _read_version(path=MAIN_SCRIPT, default='0.0.0'):
+    """Reads __version__ straight out of the source rather than importing it
+    (importing the module here would pull in PyQt6 and run its startup code
+    inside the build). Kept in sync this way because the bundle version was
+    previously hardcoded, so every macOS build shipped as 1.0.0 no matter
+    which release it actually was -- making the installed app's version
+    useless for telling builds apart."""
+    try:
+        with open(path, encoding='utf-8') as fh:
+            for line in fh:
+                m = re.match(r'''^__version__\s*=\s*["']([^"']+)["']''', line)
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return default
+
+
+APP_VERSION = _read_version()
 
 datas = []
 binaries = []
@@ -160,8 +182,8 @@ if sys.platform == 'darwin':
             'NSHighResolutionCapable': 'True',
             'CFBundleName': 'XRD Pro',
             'CFBundleDisplayName': 'XRD Pro - Advanced Phase & Microstructure Analysis',
-            'CFBundleVersion': '1.0.0',
-            'CFBundleShortVersionString': '1.0.0',
+            'CFBundleVersion': APP_VERSION,
+            'CFBundleShortVersionString': APP_VERSION,
             'NSHumanReadableCopyright': 'LCCEM',
             'LSMinimumSystemVersion': '11.0.0',
             # Deliberately NOT registering CFBundleDocumentTypes for extensions like
