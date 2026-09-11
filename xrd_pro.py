@@ -2506,10 +2506,26 @@ class SearchMatchWorker(QThread):
                         self.progress.emit(f"Using fast search (BLOB) on {db_pfx}")
                         results = self._fast_search_blob(conn, db_pfx, exp_peaks)
                         all_results.extend(results)
-                        legacy_results = self._legacy_search(conn, db_pfx, exclude_blob=True)
-                        if legacy_results:
-                            self.progress.emit(f"Also scanning {db_pfx} entries without a BLOB pattern")
-                            all_results.extend(legacy_results)
+                        # Only worth scanning at all if such rows exist. On a
+                        # fully-migrated database none do, and the scan then
+                        # walked the whole table to return nothing: measured at
+                        # 7.5 to 11.5 s of every single search over the 529k-entry
+                        # COD database, several times the cost of the search
+                        # itself. This EXISTS test is answered from the partial
+                        # index on peaks_blob IS NULL, so it costs nothing when
+                        # the answer is no.
+                        has_unmigrated = True
+                        try:
+                            cur.execute(
+                                "SELECT 1 FROM id WHERE peaks_blob IS NULL LIMIT 1")
+                            has_unmigrated = cur.fetchone() is not None
+                        except Exception:
+                            pass
+                        if has_unmigrated:
+                            legacy_results = self._legacy_search(conn, db_pfx, exclude_blob=True)
+                            if legacy_results:
+                                self.progress.emit(f"Also scanning {db_pfx} entries without a BLOB pattern")
+                                all_results.extend(legacy_results)
                     else:
                         self.progress.emit(f"Falling back to legacy method on {db_pfx}")
                         results = self._legacy_search(conn, db_pfx)
