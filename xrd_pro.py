@@ -5036,9 +5036,22 @@ class XRDOriginPro(QMainWindow):
         hl_toggles.addWidget(self.check_show_peak_marks)
         hl_toggles.addWidget(self.check_show_peak_labels)
 
+        self.check_filter_kbeta = QCheckBox("Skip Kβ satellites")
+        self.check_filter_kbeta.setChecked(True)
+        self.check_filter_kbeta.setToolTip(
+            "A Kβ filter or monochromator suppresses the Kβ line rather than\n"
+            "removing it, so a residue diffracts and puts a satellite of every\n"
+            "strong reflection at lower angle. Those satellites belong to no\n"
+            "phase, so they are reported as unexplained and can never be\n"
+            "identified. Only peaks close to a predicted Kβ position AND much\n"
+            "weaker than their parent are skipped; you can still add one by hand."
+        )
+        self.check_filter_kbeta.stateChanged.connect(self.auto_find_peaks)
+
         pf.addRow("Sensitivity:", hl_prom)
         pf.addRow("Range (2θ):", hl2)
         pf.addRow("Show on Plot:", hl_toggles)
+        pf.addRow("", self.check_filter_kbeta)
         pf.addRow(self.btn_auto_peaks)
         pf.addRow(self.btn_clear_peaks)
         pf.addRow(self.btn_edit_peaks)
@@ -7682,6 +7695,17 @@ class XRDOriginPro(QMainWindow):
     # uses the same physical constants as actual Kalpha2 stripping.
     KALPHA_PAIRS = {"Cu": (1.54056, 1.54439), "Mo": (0.70930, 0.71359), "Co": (1.78896, 1.79285), "Ag": (0.55941, 0.56381)}
 
+    # Kbeta1 wavelengths of the same four anodes. A Kbeta filter or
+    # monochromator suppresses this line rather than removing it, so a residue
+    # of a few tenths of a percent of Kalpha routinely survives and diffracts,
+    # putting a satellite of every strong reflection at LOWER angle (Kbeta is
+    # the shorter wavelength). Confirmed on the CPD Y2O3 round-robin pattern:
+    # the Kbeta satellite of the strongest reflection was detected at 26.340
+    # degrees against 26.307 predicted, 0.20% of that reflection's height, and
+    # three of the four strongest reflections had one. It was the only peak in
+    # that single-phase pattern the confirmed phase could not account for.
+    KBETA_WAVELENGTHS = {"Cu": 1.392218, "Mo": 0.632288, "Co": 1.620790, "Ag": 0.497069}
+
     def _kalpha2_echo_positions(self, peak_positions, lam1, lam2, tol_deg=0.10):
         """Given detected 2theta positions from data measured with an
         unresolved-doublet source (i.e. NOT Kalpha2-stripped), predicts where
@@ -7706,6 +7730,53 @@ class XRDOriginPro(QMainWindow):
                     continue
                 if abs(p2 - predicted_p2) <= tol_deg:
                     echoes.add(p2)
+        return echoes
+
+    def _kbeta_echo_positions(self, peak_positions, peak_heights, lam_alpha, lam_beta,
+                              tol_deg=0.10, max_relative_height=0.20):
+        """Detected 2theta positions that are the Kbeta satellite of a stronger
+        reflection rather than a reflection of their own.
+
+        Same Bragg relation as the Kalpha2 filter, sin(theta_beta) =
+        (lam_beta/lam_alpha) * sin(theta_alpha), but Kbeta is the shorter
+        wavelength so its satellite sits at LOWER angle than its parent, not
+        higher.
+
+        Two conditions, because position alone is not enough to tell a satellite
+        from a genuine reflection that happens to fall there. The candidate must
+        be within tol_deg of the predicted position AND be no more than
+        max_relative_height of its parent's height: surviving Kbeta is a small
+        fraction of Kalpha, so a peak comparable to its supposed parent is a
+        reflection in its own right. 20% is deliberately generous against the
+        few tenths of a percent seen after a working filter, so an instrument
+        with poor Kbeta suppression is still handled, while a real reflection of
+        similar strength is never taken for a satellite.
+
+        Like the Kalpha2 filter, this only skips peaks during automatic
+        detection; ds["peak_x_vals"] remains a plain set the user can add to by
+        hand, so nothing is permanently blocked.
+        """
+        pos = np.asarray(list(peak_positions), dtype=float)
+        hts = np.asarray(list(peak_heights), dtype=float)
+        if pos.size < 2 or hts.size != pos.size:
+            return set()
+        order = np.argsort(pos)
+        pos, hts = pos[order], hts[order]
+        ratio = float(lam_beta) / float(lam_alpha)
+        echoes = set()
+        for k in range(pos.size):
+            sin_b = ratio * math.sin(math.radians(pos[k] / 2.0))
+            if not (0.0 < sin_b <= 1.0):
+                continue
+            predicted = math.degrees(2.0 * math.asin(sin_b))
+            for j in range(k):
+                # Sorted ascending, so everything past k is at higher angle and
+                # cannot be this peak's Kbeta satellite.
+                if pos[j] in echoes:
+                    continue
+                if (abs(pos[j] - predicted) <= tol_deg
+                        and hts[j] <= max_relative_height * hts[k]):
+                    echoes.add(float(pos[j]))
         return echoes
 
     _PROM_LOG_MIN = -1.0  # log10(0.1), matches spin_peak_prom's minimum
@@ -7743,6 +7814,10 @@ class XRDOriginPro(QMainWindow):
         prom, search_min, search_max = self.spin_peak_prom.value(), self.spin_peak_min.value(), self.spin_peak_max.value()
         rad_txt = self.combo_rad.currentText()
         kalpha_element = next((el for el in self.KALPHA_PAIRS if el in rad_txt), None) if "weighted avg" in rad_txt else None
+        # Kbeta is filtered whatever the Kalpha setting: a monochromated Kalpha1
+        # beam suppresses Kbeta too, but suppression is never complete, so the
+        # satellite can appear either way. Needs only the anode to be known.
+        kbeta_element = next((el for el in self.KBETA_WAVELENGTHS if el in rad_txt), None)
         for i, ds in enumerate(self.datasets):
             if not self.is_visible(i):
                 continue
@@ -7764,6 +7839,20 @@ class XRDOriginPro(QMainWindow):
                 echoes = self._kalpha2_echo_positions(peak_positions, lam1, lam2)
                 if echoes:
                     peak_positions = [p for p in peak_positions if p not in echoes]
+            if kbeta_element is not None and self.check_filter_kbeta.isChecked():
+                # Heights are read at the same positions the finder reported, off
+                # the same (optionally background-subtracted) profile it searched,
+                # so the parent/satellite ratio is measured on comparable values.
+                pos_list = list(peak_positions)
+                if len(pos_list) > 1:
+                    height_idx = [int(np.argmin(np.abs(x_search - p))) for p in pos_list]
+                    heights = [float(y_search[i2]) for i2 in height_idx]
+                    lam_alpha = self._ds_lambda(ds)
+                    kb_echoes = self._kbeta_echo_positions(
+                        pos_list, heights, lam_alpha,
+                        self.KBETA_WAVELENGTHS[kbeta_element])
+                    if kb_echoes:
+                        peak_positions = [p for p in pos_list if p not in kb_echoes]
             ds["peak_x_vals"] = set(peak_positions)
         self.update_plot_keep_zoom()
 
@@ -8023,6 +8112,96 @@ class XRDOriginPro(QMainWindow):
         ratio = np.clip(lam / (2.0 * d_arr), -1.0, 1.0)
         return np.degrees(2.0 * np.arcsin(ratio)), valid, scale
 
+    def phase_all_two_theta(self, phase, lam):
+        """Every reflection position of a confirmed phase, including the weak
+        ones the stored reference pattern does not carry.
+
+        Patterns are compiled into the reference database with reflections below
+        1.5% of the strongest discarded, and at most 200 kept. That keeps a
+        half-million-entry database to a workable size and costs search-match
+        nothing, since scoring rests on the strong lines -- but it makes "which
+        peaks does this phase explain" systematically wrong, because a real
+        measurement resolves reflections far weaker than 1.5%.
+
+        Measured on the CPD Y2O3 round-robin pattern, a single-phase specimen:
+        77 peaks detected, 58 explained by the confirmed Y2O3 and 19 left over,
+        so the program never reported the pattern as fully accounted for.
+        Recomputing that entry's pattern from its CIF shows 17 of those 19
+        sitting within 0.1 degrees of a genuine Y2O3 reflection, with calculated
+        intensities of 0.19% to 1.70% -- below the storage cutoff, which is why
+        they were missing. The one unexplained peak that did appear in the
+        stored pattern is the only one whose calculated intensity exceeds 1.5%.
+
+        The full list costs nothing extra to obtain: HklLookupWorker already
+        recomputes each confirmed phase's pattern from its CIF, over the whole
+        angular range and with no intensity cutoff, to label reflections with
+        their hkl indices. This reads the positions out of that same result,
+        applying the refined cell scaling exactly as phase_two_theta does.
+        Falls back to the stored pattern when the lookup has not produced
+        anything -- an entry with no CIF, or no network to fetch one.
+        """
+        hkl_data = phase.get("hkl_data")
+        if hkl_data:
+            d_arr = np.asarray([row[0] for row in hkl_data], dtype=float)
+            d_arr = d_arr[np.isfinite(d_arr) & (d_arr > 0)]
+            align = self._cif_to_stored_alignment(phase, d_arr)
+            if align is not None:
+                scale = float(phase.get("d_scale") or 1.0) * align
+                d_arr = d_arr * scale
+                d_arr = d_arr[d_arr > lam / 2.0]
+                if d_arr.size:
+                    ratio = np.clip(lam / (2.0 * d_arr), -1.0, 1.0)
+                    return np.degrees(2.0 * np.arcsin(ratio))
+        return self.phase_two_theta(phase, lam)[0]
+
+    @staticmethod
+    def _cif_to_stored_alignment(phase, d_cif, max_shift=0.02):
+        """Factor bringing a freshly computed line list onto the same cell as the
+        entry's stored pattern, or None when they cannot be reconciled.
+
+        These two are not interchangeable, which was not obvious and had to be
+        measured. For COD 1009013 (Y2O3) every stored d-spacing is 0.0829%
+        smaller than the one computed from the CIF held in that same row --
+        a constant ratio from d = 4.33 A down to 0.78 A, so a uniform cell
+        difference rather than noise: the stored pattern implies a = 10.5968 A
+        where the CIF says 10.6056 A. COD revises depositions, and an entry's
+        pattern was compiled from whatever its CIF was at sync time, so the two
+        can date from different revisions.
+
+        Small as it is, 0.083% puts a 130-degree reflection 0.17 degrees out,
+        beyond any sensible matching tolerance, and substituting the CIF's lines
+        for the stored ones without this correction made the Y2O3 case worse
+        rather than better (33 peaks left unexplained against 19 before).
+
+        The factor is the median ratio over the stored pattern's strongest lines
+        and their nearest computed counterparts, so it is insensitive to the
+        weak lines present in one list and not the other. Refusing anything
+        beyond max_shift keeps a genuinely mismatched CIF -- a different
+        polymorph, say -- from dragging the whole list somewhere wrong.
+        """
+        d_stored = np.asarray(phase.get("d", []), dtype=float)
+        i_stored = np.asarray(phase.get("i", []), dtype=float)
+        d_cif = np.asarray(d_cif, dtype=float)
+        if d_stored.size < 3 or d_cif.size < 3:
+            return None
+        if i_stored.size == d_stored.size:
+            keep = np.argsort(i_stored)[::-1][:12]
+        else:
+            keep = np.arange(min(12, d_stored.size))
+        ratios = []
+        for d0 in d_stored[keep]:
+            if not np.isfinite(d0) or d0 <= 0:
+                continue
+            j = int(np.abs(d_cif - d0).argmin())
+            if d_cif[j] > 0:
+                ratios.append(d0 / d_cif[j])
+        if len(ratios) < 3:
+            return None
+        align = float(np.median(ratios))
+        if not np.isfinite(align) or abs(align - 1.0) > max_shift:
+            return None
+        return align
+
     def _peaks_explained_by_confirmed(self, peaks_data, ds):
         """Mark which of this dataset's extracted (2theta, d, intensity,
         rel_int) peaks are already accounted for by a phase already
@@ -8047,7 +8226,9 @@ class XRDOriginPro(QMainWindow):
         lam_half = lam / 2.0
         candidate_th2_lists = []
         for phase in relevant:
-            th2_phase, _, _ = self.phase_two_theta(phase, lam)
+            # The complete reflection list, not the stored pattern's strong
+            # lines only -- see phase_all_two_theta.
+            th2_phase = self.phase_all_two_theta(phase, lam)
             if th2_phase.size == 0:
                 continue
             candidate_th2_lists.append(th2_phase)
@@ -8397,7 +8578,14 @@ class XRDOriginPro(QMainWindow):
         self.confirmed_phases.append({"name": phase_name, "d": db_d, "i": db_i, "cod_id": cod_id,
                                       "dataset_id": dataset_id,
                                       "d_scale": getattr(self, "_phase_cell_scale", {}).get(phase_name, 1.0)})
-        self._start_hkl_lookup(cod_id)
+        # Whether the complete reflection list is on its way decides whether the
+        # explained check runs now or waits for it (see
+        # _settle_pending_explained_check).
+        hkl_pending = self._start_hkl_lookup(cod_id)
+        if hkl_pending:
+            if not hasattr(self, '_pending_explained_cod_ids'):
+                self._pending_explained_cod_ids = set()
+            self._pending_explained_cod_ids.add(str(cod_id))
         list_item = QListWidgetItem(phase_name)
         list_item.setData(Qt.ItemDataRole.UserRole, phase_name)
         list_item.setFlags(list_item.flags() | Qt.ItemFlag.ItemIsEditable)
@@ -8436,8 +8624,15 @@ class XRDOriginPro(QMainWindow):
         if self.table_extracted_peaks.rowCount() > 0:
             self.populate_peak_table()
 
-        # Check if all peaks are explained
-        self._check_all_peaks_explained()
+        # Check if all peaks are explained. Skipped here when the complete
+        # reflection list is still being computed; it runs as soon as that
+        # arrives, so the verdict is reached once, on the full list.
+        if not hkl_pending:
+            self._check_all_peaks_explained()
+        else:
+            self._show_status(
+                "Confirmed. Checking which peaks it accounts for, including its "
+                "weak reflections...", 4000)
 
     def rename_confirmed_phase_label(self, item):
         """User double-clicked a confirmed-phase entry to edit its on-plot label.
@@ -8469,7 +8664,7 @@ class XRDOriginPro(QMainWindow):
         does nothing without a cod_id (e.g. a phase added from a local .str
         file with no COD identifier) -- hover just won't have hkl for that one."""
         if not cod_id:
-            return
+            return False
         if not hasattr(self, '_hkl_workers'):
             self._hkl_workers = []
         search_idx = self.combo_search_ds.currentIndex()
@@ -8479,16 +8674,39 @@ class XRDOriginPro(QMainWindow):
         worker.error.connect(self._on_hkl_lookup_error)
         self._hkl_workers.append(worker)
         worker.start()
+        return True
+
+    def _settle_pending_explained_check(self, cod_id):
+        """Runs the deferred "is the pattern fully explained" check once this
+        phase's complete reflection list has arrived (or failed to).
+
+        Deferred rather than run straight after confirming, because the full
+        list is computed in the background and the check asks a question only
+        the full list can answer -- see phase_all_two_theta. Run immediately, it
+        would judge the pattern against the stored pattern's strong lines alone
+        and report weak reflections of the phase just confirmed as belonging to
+        something else."""
+        pending = getattr(self, '_pending_explained_cod_ids', None)
+        if not pending or str(cod_id) not in pending:
+            return
+        pending.discard(str(cod_id))
+        if self.table_extracted_peaks.rowCount() > 0:
+            self.populate_peak_table()
+        self._check_all_peaks_explained()
 
     def _on_hkl_lookup_finished(self, cod_id, results):
         for phase in self.confirmed_phases:
             if str(phase.get("cod_id")) == str(cod_id):
                 phase["hkl_data"] = results
         self._hkl_workers = [w for w in getattr(self, '_hkl_workers', []) if w.isRunning()]
+        self._settle_pending_explained_check(cod_id)
 
     def _on_hkl_lookup_error(self, cod_id, message):
         print(f"hkl lookup for {cod_id}: {message}")
         self._hkl_workers = [w for w in getattr(self, '_hkl_workers', []) if w.isRunning()]
+        # Still settle the check, on the stored pattern: a phase whose CIF could
+        # not be read must not leave the user with no answer at all.
+        self._settle_pending_explained_check(cod_id)
 
     def _update_phase_preview(self):
         """Load and show the currently-selected search-match candidate's
