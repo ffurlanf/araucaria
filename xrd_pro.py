@@ -8717,10 +8717,22 @@ class XRDOriginPro(QMainWindow):
         self._check_all_peaks_explained()
 
     def _on_hkl_lookup_finished(self, cod_id, results):
+        updated = False
         for phase in self.confirmed_phases:
             if str(phase.get("cod_id")) == str(cod_id):
                 phase["hkl_data"] = results
+                updated = True
         self._hkl_workers = [w for w in getattr(self, '_hkl_workers', []) if w.isRunning()]
+        if updated:
+            # The tick marks were drawn when the phase was confirmed, which is
+            # before this list existed, so they show only the stored pattern's
+            # lines until the plot is redrawn. Without this the whole point of
+            # drawing from the complete list is lost in the running program
+            # even though the drawing code is correct -- which is exactly how
+            # it shipped: a silver-measured Si standard still showed ticks
+            # ending at 39 degrees. Zoom is preserved, since the user may
+            # already be looking at a detail of the pattern.
+            self.update_plot_keep_zoom()
         self._settle_pending_explained_check(cod_id)
 
     def _on_hkl_lookup_error(self, cod_id, message):
