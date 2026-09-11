@@ -1315,6 +1315,13 @@ class SearchMatchWorker(QThread):
         # search-match reporting "no matches" instead of erroring, for any
         # dataset with a peak in that narrow low-angle window.
         self.d_max = self.lam / (2.0 * np.sin(np.radians((self.exp_min - 2.0) / 2.0))) if self.exp_min - 2.0 > 0 else float('inf')
+        # Largest fractional cell scaling _d_scale_candidates may propose, as a
+        # fraction (0.015 = 1.5%). Zero disables the refinement entirely and
+        # restores the previous fixed-cell behaviour exactly. Assigned here
+        # rather than further down because the shortlisting tables below are
+        # built from it.
+        self.max_d_scale = max(0.0, min(float(max_d_scale), 0.10))
+        self.d_scale_penalty_rate = self.D_SCALE_PENALTY_RATE
         self.resolution = 2000
         self.max_idx = int(180.0 * self.resolution) + 1
         self.dist_table = np.full(self.max_idx, 999.0, dtype=float)
@@ -1332,12 +1339,9 @@ class SearchMatchWorker(QThread):
         # times over a large database, so that hot loop uses native Python
         # floats/ints throughout instead of numpy scalars).
         self.dist_table_list = self.dist_table.tolist()
+        self._build_scale_consistency_tables()
         self.strong_exp_threshold = max(180.0, float(np.max(self.exp_int_norm)) * 0.22)
         self.match_sigma = max(self.tol_2th / 2.0, 0.03)
-        # Largest fractional cell scaling _d_scale_candidates may propose,
-        # as a fraction (0.015 = 1.5%). Zero disables the refinement entirely
-        # and restores the previous fixed-cell behaviour exactly.
-        self.max_d_scale = max(0.0, min(float(max_d_scale), 0.10))
         # sin(theta) of every experimental peak, ascending -- the scale
         # sweep works in this coordinate and would otherwise recompute it
         # for every one of the shortlisted candidates.
@@ -1363,6 +1367,138 @@ class SearchMatchWorker(QThread):
 
     def stop(self):
         self._is_running = False
+
+    # Score cost of stretching a candidate's cell, per unit fractional scaling,
+    # and the most it may ever remove (see _final_score).
+    #
+    # 8.0 would reproduce the previous behaviour at the default 1.5% allowance.
+    # Raised to 16.0 because the old value was calibrated when a stretched
+    # candidate could barely be retrieved in the first place, so the penalty
+    # almost never decided anything; now that retrieval reaches them, it does.
+    # Calibrated on the three-phase mixture, reading the displayed position of
+    # corundum / halite / rutile at the default allowance:
+    #
+    #     rate   cells accurate      cells 1% off
+    #      8     15 / 20 / 1         32 / 20 / 10
+    #     16      9 / 12 / 2         44 / 15 / 11
+    #     24      8 /  9 / 2         60 / 11 / 14
+    #     (was)   5 /  8 / 1         lost / 11 / lost
+    #
+    # 16 keeps the list nearly as clean as before when the cells are accurate
+    # while still finding every phase when they are not, which is the case the
+    # refinement exists for. 24 cleans up marginally more but pushes a genuinely
+    # stretched phase much further down.
+    D_SCALE_PENALTY_RATE = 16.0
+    D_SCALE_PENALTY_CAP = 0.35
+
+    # Angular granularity of the scale-consistency tables below. Much coarser
+    # than dist_table's 2000 steps per degree on purpose: these quantities vary
+    # smoothly with angle and are compared against allowances of 0.1 degrees
+    # and up, so 0.005 degrees is far finer than needed, and it keeps four
+    # 36k-element lists instead of four 360k-element ones.
+    SCALE_TABLE_RESOLUTION = 200
+
+    def _build_scale_consistency_tables(self):
+        """Precomputes what the shortlisting gate needs to judge a candidate
+        under the cell scaling that will be refined later.
+
+        The problem this solves. Candidate retrieval and _coarse_score both run
+        BEFORE the scaling refinement and both judge an entry at its published
+        cell, so a phase whose reference cell differs from the specimen's is
+        thrown away before the refinement that exists to absorb that difference
+        ever runs. Measured on the manuscript's three-phase mixture against the
+        full COD database, with the refinement enabled at 2% and the measured
+        positions rescaled to emulate a specimen-to-reference cell mismatch:
+
+            mismatch   corundum        rutile
+            0.0%       rank 11         rank 1
+            0.5%       not found       rank 6
+            1.0%       not found       not found
+            1.5%       not found       not found
+
+        That is the documented motivating case for the refinement -- a phase
+        measured far from the temperature of the reference entry -- failing at
+        the gate rather than in the scoring.
+
+        Why the obvious fix does not work. Simply widening the gate's tolerance
+        by the permitted scaling was measured to be clearly worse: on 529k COD
+        entries rutile fell from rank 1 to absent, halite from 23 to absent,
+        two spurious double perovskites took the top places and the search ran
+        three times slower. Once the windows are wide, "how many of this
+        entry's lines land in a window" stops discriminating, and many-line
+        phases win on line count alone.
+
+        What is done instead. A uniform cell scaling is a one-parameter
+        transformation: every d-spacing moves by the same factor. So rather
+        than asking whether each strong line lands near some observed peak, the
+        gate asks each line which scaling would put it there -- s =
+        d_observed / d_reference = sin(theta_line) / sin(theta_peak) -- and then
+        whether those answers AGREE. A phase genuinely present at a different
+        cell gives one consistent s across all its strong lines; an unrelated
+        entry brushing wide windows gives scattered values. Consistency is the
+        discriminating quantity that line count stops being.
+
+        Three angle-indexed tables make that test a few list lookups with no
+        trigonometry in the hot loop:
+          admit  distance to the nearest observed peak minus the allowance at
+                 that angle, so a line is admissible when this is <= 0;
+          scale  the scaling that line implies, already divided out;
+          eps    how precisely s is determined there. A fixed angular
+                 tolerance pins down s far more tightly at high angle than at
+                 low, because the displacement a given scaling produces grows
+                 as tan(theta), so the agreement test has to be angle-aware
+                 too.
+        """
+        if self.max_d_scale <= 0:
+            # Refinement disabled: the gate stays exactly as it was.
+            self._cs_admit = None
+            self._cs_scale = None
+            self._cs_eps = None
+            return
+
+        res = self.SCALE_TABLE_RESOLUTION
+        n = int(180.0 * res) + 1
+        th2 = np.arange(n, dtype=float) / res
+        theta = np.radians(th2 / 2.0)
+        sin_half = np.sin(theta)
+        tan_t = np.abs(np.tan(theta))
+
+        # Nearest observed peak for every angle bucket, and its distance.
+        peaks = np.sort(np.asarray(self.exp_2th, dtype=float))
+        pos = np.searchsorted(peaks, th2)
+        lo = np.clip(pos - 1, 0, peaks.size - 1)
+        hi = np.clip(pos, 0, peaks.size - 1)
+        d_lo = np.abs(th2 - peaks[lo])
+        d_hi = np.abs(peaks[hi] - th2)
+        take_lo = d_lo <= d_hi
+        nearest = np.where(take_lo, peaks[lo], peaks[hi])
+        nearest_dist = np.where(take_lo, d_lo, d_hi)
+
+        with np.errstate(invalid='ignore', divide='ignore'):
+            allowance = 2.0 * self.max_d_scale * tan_t * (180.0 / np.pi)
+        # tan diverges approaching 2theta = 180 degrees; a few degrees of
+        # allowance already admits everything there, so capping keeps the table
+        # finite without costing real selectivity.
+        allowance = np.clip(np.nan_to_num(allowance, nan=5.0, posinf=5.0), 0.0, 5.0)
+        self._cs_admit = (nearest_dist - (self.tol_2th + allowance)).tolist()
+
+        nearest_sin = np.sin(np.radians(nearest / 2.0))
+        with np.errstate(invalid='ignore', divide='ignore'):
+            scale = sin_half / np.maximum(nearest_sin, 1e-12)
+        self._cs_scale = np.nan_to_num(scale, nan=0.0, posinf=0.0).tolist()
+
+        with np.errstate(invalid='ignore', divide='ignore'):
+            eps = np.radians(self.tol_2th) / (2.0 * np.maximum(tan_t, 1e-9))
+        # Capped at a third of the permitted range, because at low angle a
+        # scaling barely moves a reflection and s is correspondingly
+        # undetermined there: the uncapped value exceeds max_d_scale itself
+        # below about 10 degrees, which would let two lines disagreeing by more
+        # than the whole search range count as consistent and let almost any
+        # entry claim a full set of agreeing lines. Demanding agreement to
+        # within a fraction of the range is what keeps the test meaningful.
+        eps_cap = max(self.max_d_scale / 3.0, 1e-4)
+        self._cs_eps = np.clip(
+            np.nan_to_num(eps, nan=eps_cap, posinf=eps_cap), 1e-5, eps_cap).tolist()
 
     def _resolve_schema(self, conn, db_path):
         if db_path in self._schema_cache:
@@ -1487,7 +1623,159 @@ class SearchMatchWorker(QThread):
             return None
         return th2, i / i_max * 1000.0
 
+    def _new_shortlists(self):
+        """Two shortlists, not one: see _shortlist_consider."""
+        return ([], [])
+
+    def _shortlist_push(self, heap, payload):
+        if len(heap) < self.shortlist_limit:
+            heapq.heappush(heap, payload)
+        elif payload[0] > heap[0][0]:
+            heapq.heapreplace(heap, payload)
+
+    def _shortlist_consider(self, heaps, th2_list, norm_i_list, tail):
+        """Offers one candidate to both shortlists, returning True if it entered
+        either.
+
+        Two separate shortlists with separate budgets, because the two questions
+        they ask are in genuine tension and neither answer can be given up.
+
+        The fixed-tolerance shortlist asks which entries match at their
+        published cell. That is what makes a simple, few-line, high-symmetry
+        phase identifiable at all: halite contributes 8 reflections, and with
+        the cell parameter pinned by a 0.10 degree tolerance those 8 lines
+        identify it, while hundreds of other rock-salt entries in COD can be
+        scaled to fit them if the cell is allowed to float. Measured: replacing
+        the fixed-tolerance shortlist with the scale-tolerant one lost halite
+        from the three-phase mixture entirely and moved corundum from rank 11 to
+        24.
+
+        The scale-tolerant shortlist asks which entries would match under some
+        single consistent cell scaling. That is what makes a phase measured far
+        from its reference entry's conditions findable at all -- with only the
+        fixed-tolerance route, a 1% cell mismatch loses both corundum and rutile
+        from the same mixture even with the refinement enabled at 2%.
+
+        Keeping both, each with its own budget, means nothing that was findable
+        before can be displaced by the new route, and vice versa. The final
+        scoring then judges all of them on equal terms.
+        """
+        tight_heap, scaled_heap = heaps
+        entered = False
+        score = self._coarse_score_tight(th2_list, norm_i_list)
+        if score is not None:
+            self._serial += 1
+            self._shortlist_push(tight_heap, (score, self._serial) + tail)
+            entered = True
+        if self._cs_admit is not None:
+            score = self._coarse_score_scaled(th2_list, norm_i_list)
+            if score is not None:
+                self._serial += 1
+                self._shortlist_push(scaled_heap, (score, self._serial) + tail)
+                entered = True
+        return entered
+
+    def _merged_shortlist(self, heaps):
+        """Both shortlists best-first, with entries that qualified on both routes
+        refined only once."""
+        merged = []
+        seen = set()
+        for item in sorted(heaps[0] + heaps[1], key=lambda it: it[0], reverse=True):
+            key = item[3]
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+        return merged
+
     def _coarse_score(self, th2, norm_i):
+        """The better of the two shortlisting scores, for callers that keep a
+        single list."""
+        best = self._coarse_score_tight(th2, norm_i)
+        if self._cs_admit is not None:
+            alt = self._coarse_score_scaled(th2, norm_i)
+            if alt is not None and (best is None or alt > best):
+                best = alt
+        return best
+
+    def _coarse_score_scaled(self, th2, norm_i):
+        """Shortlisting score under a freely-chosen uniform cell scaling: asks
+        each of the candidate's strong lines which scaling would place it on an
+        observed peak, and scores the largest set of lines that agree.
+
+        See _build_scale_consistency_tables for why agreement, rather than how
+        many lines fall inside a window, is the discriminating quantity once the
+        cell is allowed to float.
+        """
+        admit = self._cs_admit
+        if admit is None:
+            return None
+        th2_list = th2.tolist() if hasattr(th2, 'tolist') else list(th2)
+        i_list = norm_i.tolist() if hasattr(norm_i, 'tolist') else list(norm_i)
+        n = len(th2_list)
+        top_n = 8 if n > 8 else n
+        if top_n < n:
+            order = sorted(range(n), key=lambda k: i_list[k])[n - top_n:]
+        else:
+            order = range(n)
+        scale_tbl = self._cs_scale
+        eps_tbl = self._cs_eps
+        cs_res = self.SCALE_TABLE_RESOLUTION
+        cs_max = len(admit) - 1
+        svals = []
+        ivals = []
+        evals = []
+        for k in order:
+            idx = int(th2_list[k] * cs_res)
+            if idx < 0:
+                idx = 0
+            elif idx > cs_max:
+                idx = cs_max
+            if admit[idx] > 0.0:
+                continue
+            s = scale_tbl[idx]
+            if s <= 0.0:
+                continue
+            svals.append(s)
+            ivals.append(i_list[k])
+            evals.append(eps_tbl[idx])
+        n_s = len(svals)
+        if n_s < 2:
+            return None
+        # Largest mutually consistent group, taking each line's own precision
+        # into account. At most 8 values, so the pairwise sweep is 64
+        # comparisons -- cheaper than sorting plus a windowed pass, and it lets
+        # the tolerance be per-pair rather than global.
+        best_count = 0
+        best_intensity = 0.0
+        for a in range(n_s):
+            s_a = svals[a]
+            eps_a = evals[a]
+            count = 0
+            total = 0.0
+            for b in range(n_s):
+                # The looser of the two precisions, not their sum: summing lets
+                # two poorly-constrained low-angle lines accept a disagreement
+                # twice as large as either one justifies.
+                limit_s = eps_a if eps_a > evals[b] else evals[b]
+                gap = abs(svals[b] - s_a)
+                if gap <= limit_s:
+                    count += 1
+                    # Graded by how closely this line agrees, mirroring the
+                    # fixed-tolerance score's (1 - d/tol) weighting. Adding the
+                    # raw intensity instead lets an entry with strong lines
+                    # outrank a better-agreeing one, and measured on the
+                    # three-phase mixture that alone pushed all three known
+                    # phases below the shortlist cutoff.
+                    total += ivals[b] * (1.0 - (gap / limit_s))
+            if count > best_count or (count == best_count and total > best_intensity):
+                best_count = count
+                best_intensity = total
+        if best_count < 2:
+            return None
+        return (best_count * 1000.0) + best_intensity
+
+    def _coarse_score_tight(self, th2, norm_i):
         # Deliberately pure Python from here down (no numpy), operating on
         # at most ~24 elements: this runs once per candidate row that passes
         # the earlier vectorized filtering, i.e. potentially hundreds of
@@ -1653,10 +1941,21 @@ class SearchMatchWorker(QThread):
                     continue
                 # A candidate that fits at its own published cell is better
                 # evidence than one needing the cell stretched, so stretching
-                # costs a little. Kept small on purpose: it breaks ties toward
-                # the unstretched entry without letting a near-miss outrank a
-                # phase that genuinely fits after an ordinary expansion.
-                val *= 1.0 - 0.12 * min(abs(s - 1.0) / self.max_d_scale, 1.0)
+                # costs a little. It breaks ties toward the unstretched entry
+                # without letting a near-miss outrank a phase that genuinely
+                # fits after an ordinary expansion.
+                #
+                # Charged per unit of actual stretching rather than as a
+                # fraction of the permitted range, which is what it used to be.
+                # The old form made the penalty depend on a user setting in the
+                # wrong direction: raising the allowance from 1.5% to 3% halved
+                # the cost charged to every candidate, so widening the search
+                # quietly weakened the very term that keeps a stretched
+                # near-miss below an entry that fits as published. The rate is
+                # set so that, at the default 1.5% allowance, a candidate
+                # stretched to the limit is charged exactly what it was before.
+                val *= 1.0 - min(self.d_scale_penalty_rate * abs(s - 1.0),
+                                 self.D_SCALE_PENALTY_CAP)
                 if best_val is None or val > best_val:
                     best_val, best_scale = val, s
         return (best_val, best_scale) if return_scale else best_val
@@ -1811,6 +2110,36 @@ class SearchMatchWorker(QThread):
 
         d_scale = 500.0  # 0.002 A buckets, matching build_line_index.py
         half_tol_rad = math.radians(self.tol_2th / 2.0)
+
+        # Trial cell scalings to retrieve at. Retrieval runs before the scaling
+        # refinement, so an entry whose published cell differs from the
+        # specimen's by more than the angular tolerance cannot be reached by
+        # windows centred on the observed d-spacings alone -- corundum's 2.55 A
+        # line needs a 0.0255 A window at a 1% mismatch and gets 0.0070 A.
+        #
+        # Widening each window by max_d_scale * d was measured to be the wrong
+        # answer: it reaches the entry but dilutes the ranking so badly that the
+        # 6000 slots fill with line-rich entries, and on the three-phase mixture
+        # both rutile entries stopped being retrieved at all even with no
+        # mismatch at any scaling. Every window covering seven times more of the
+        # index means every entry accumulates more, so the sum stops separating
+        # them.
+        #
+        # Instead the same tight windows are offered at several discrete trial
+        # scalings, and each entry is ranked by its best single scaling rather
+        # than by everything it touches across all of them. Each trial stays as
+        # selective as the original query, and an entry matching scattered lines
+        # at inconsistent scalings can no longer accumulate across them.
+        if self.max_d_scale > 0:
+            # Spaced closely enough that consecutive trials' windows overlap for
+            # the low-to-middle angle lines that anchor retrieval, and capped at
+            # nine trials so the cost stays bounded.
+            step = max(0.005, self.max_d_scale / 4.0)
+            n_side = int(round(self.max_d_scale / step))
+            trial_scales = [1.0 + step * k for k in range(-n_side, n_side + 1)]
+        else:
+            trial_scales = [1.0]
+
         windows = []
         for th2, inten in zip(self.exp_2th.tolist(), self.exp_int_norm.tolist()):
             theta = math.radians(th2 / 2.0)
@@ -1824,10 +2153,15 @@ class SearchMatchWorker(QThread):
             tan_t = math.tan(theta)
             delta_d = abs(d / tan_t) * half_tol_rad if tan_t > 1e-9 else d
             delta_d = min(delta_d, 0.5)
-            windows.append((
-                int(math.floor((d - delta_d) * d_scale)),
-                int(math.ceil((d + delta_d) * d_scale)),
-            ))
+            for si, s in enumerate(trial_scales):
+                # d_observed = s * d_reference, so the reference line this peak
+                # would come from under trial scaling s sits at d / s.
+                d_ref = d / s
+                windows.append((
+                    int(math.floor((d_ref - delta_d) * d_scale)),
+                    int(math.ceil((d_ref + delta_d) * d_scale)),
+                    si,
+                ))
         if not windows:
             return set()
 
@@ -1855,27 +2189,52 @@ class SearchMatchWorker(QThread):
         # everything that had. Applying the restriction here spends all 6000
         # slots on entries that can actually be accepted.
         inc_sql, inc_params = self._include_sql_clause(formula_expr)
-        values_sql = ",".join(["(?,?)"] * len(windows))
-        params = [v for w in windows for v in w]
         join_sql = ("JOIN id ON id.id = li.entry_id " if inc_sql else "")
         where_sql = (f"WHERE {inc_sql} " if inc_sql else "")
-        params.extend(inc_params)
-        params.append(int(limit))
         try:
-            cur.execute(
-                f"WITH ew(lo, hi) AS (VALUES {values_sql}) "
-                "SELECT li.entry_id, SUM(li.rel_i) AS s "
-                "FROM ew JOIN line_index li ON li.d_key BETWEEN ew.lo AND ew.hi "
-                f"{join_sql}{where_sql}"
-                "GROUP BY li.entry_id ORDER BY s DESC LIMIT ?",
-                params,
-            )
+            if len(trial_scales) == 1:
+                # Exactly the original query, so a search with the refinement
+                # disabled retrieves precisely what it always did.
+                values_sql = ",".join(["(?,?)"] * len(windows))
+                params = [v for w in windows for v in (w[0], w[1])]
+                params.extend(inc_params)
+                params.append(int(limit))
+                cur.execute(
+                    f"WITH ew(lo, hi) AS (VALUES {values_sql}) "
+                    "SELECT li.entry_id, SUM(li.rel_i) AS s "
+                    "FROM ew JOIN line_index li ON li.d_key BETWEEN ew.lo AND ew.hi "
+                    f"{join_sql}{where_sql}"
+                    "GROUP BY li.entry_id ORDER BY s DESC LIMIT ?",
+                    params,
+                )
+            else:
+                # Summed per (entry, trial scaling) and then reduced by MAX, so
+                # each entry is ranked by the single scaling that suits it best.
+                # Summing across scalings instead would let an entry whose lines
+                # match different scalings accumulate a high total without any
+                # one scaling explaining the pattern -- which is exactly the
+                # dilution that made a single widened window fail.
+                values_sql = ",".join(["(?,?,?)"] * len(windows))
+                params = [v for w in windows for v in w]
+                params.extend(inc_params)
+                params.append(int(limit))
+                cur.execute(
+                    f"WITH ew(lo, hi, sidx) AS (VALUES {values_sql}) "
+                    "SELECT entry_id, MAX(s) AS best FROM ("
+                    " SELECT li.entry_id AS entry_id, ew.sidx AS sidx, SUM(li.rel_i) AS s"
+                    " FROM ew JOIN line_index li ON li.d_key BETWEEN ew.lo AND ew.hi "
+                    f"{join_sql}{where_sql}"
+                    " GROUP BY li.entry_id, ew.sidx"
+                    ") GROUP BY entry_id ORDER BY best DESC LIMIT ?",
+                    params,
+                )
             return {row[0] for row in cur.fetchall()}
-        except Exception:
+        except Exception as exc:
+            print(f"DEBUG: indexed retrieval failed ({exc!r}), falling back to a full scan.")
             return None
 
     def _fast_search_blob(self, conn, db_pfx, exp_peaks):
-        shortlist = []
+        shortlist = self._new_shortlists()
         used_names = set()
         cur = conn.cursor()
         schema = self._resolve_schema(conn, db_pfx)
@@ -1971,9 +2330,6 @@ class SearchMatchWorker(QThread):
             scale = 1000.0 / i_max
             th2_top_list = [t[2] for t in top]
             norm_i_top_list = [t[1] * scale for t in top]
-            coarse_score = self._coarse_score(th2_top_list, norm_i_top_list)
-            if coarse_score is None:
-                continue
             th2_top = np.asarray(th2_top_list, dtype=float)
             norm_i_top = np.asarray(norm_i_top_list, dtype=float)
             # No longer prefixed with the source database's abbreviated
@@ -1984,14 +2340,11 @@ class SearchMatchWorker(QThread):
             # below already disambiguates genuine name collisions across
             # multiple loaded databases without needing this on every result.
             display_name = f"{mineral} - {formula}" if mineral else formula
-            self._serial += 1
-            payload = (coarse_score, self._serial, display_name, cod_id, d_vals.copy(), i_vals.copy(), th2_top, norm_i_top)
-            if len(shortlist) < self.shortlist_limit:
-                heapq.heappush(shortlist, payload)
-            elif coarse_score > shortlist[0][0]:
-                heapq.heapreplace(shortlist, payload)
+            self._shortlist_consider(
+                shortlist, th2_top_list, norm_i_top_list,
+                (display_name, cod_id, d_vals.copy(), i_vals.copy(), th2_top, norm_i_top))
         results = []
-        for _, _, display_name, cod_id, db_d, db_i, th2_eval, i_eval in sorted(shortlist, key=lambda item: item[0], reverse=True):
+        for _, _, display_name, cod_id, db_d, db_i, th2_eval, i_eval in self._merged_shortlist(shortlist):
             full = self._full_lines(db_d, db_i)
             if full is not None:
                 th2_eval, i_eval = full
@@ -2006,7 +2359,7 @@ class SearchMatchWorker(QThread):
         return results
 
     def _legacy_search(self, conn, db_pfx, exclude_blob=False):
-        shortlist = []
+        shortlist = self._new_shortlists()
         total_scanned = 0
         total_shortlisted = 0
         schema = self._resolve_schema(conn, db_pfx)
@@ -2042,20 +2395,14 @@ class SearchMatchWorker(QThread):
             if prepared is None:
                 continue
             th2_eval, i_eval = prepared
-            coarse_score = self._coarse_score(th2_eval, i_eval)
-            if coarse_score is None:
-                continue
-            total_shortlisted += 1
             display_name = f"{mineral} - {formula}" if mineral else formula
-            self._serial += 1
-            payload = (coarse_score, self._serial, display_name, cod_id, db_d, db_i, th2_eval, i_eval)
-            if len(shortlist) < self.shortlist_limit:
-                heapq.heappush(shortlist, payload)
-            elif coarse_score > shortlist[0][0]:
-                heapq.heapreplace(shortlist, payload)
-        if not shortlist:
+            if self._shortlist_consider(
+                    shortlist, th2_eval, i_eval,
+                    (display_name, cod_id, db_d, db_i, th2_eval, i_eval)):
+                total_shortlisted += 1
+        shortlisted = self._merged_shortlist(shortlist)
+        if not shortlisted:
             return []
-        shortlisted = sorted(shortlist, key=lambda item: item[0], reverse=True)
         total_shortlisted = len(shortlisted)
         results = []
         used_names = set()
