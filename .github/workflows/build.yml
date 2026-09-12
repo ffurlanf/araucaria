@@ -4,12 +4,25 @@ name: Build
 # PyInstaller. Windows and Linux binaries cannot be cross-compiled from
 # macOS (or each other), which is why this runs on native runners for each
 # platform instead of a single job.
+#
+# Tags only, deliberately. This used to run on every push to main and on every
+# pull request as well, which meant each release cost two full runs of the
+# matrix: one for the branch push that produces nothing, one for the tag that
+# produces the release. The three runners are not billed equally either --
+# macOS counts tenfold and Windows double against a private repository's
+# allowance -- so a single run costs roughly 65 minutes of quota for about 5
+# minutes of wall time, and a release cost about 130. A day of publishing one
+# fix at a time exhausted the monthly allowance, after which every job failed
+# in seconds with no steps run.
+#
+# Nothing is lost by dropping the branch build: it never produced a release,
+# and a macOS binary is built locally during development anyway. The trade-off
+# is that a build breakage now surfaces when a tag is pushed rather than when
+# the commit is. workflow_dispatch is kept so the matrix can still be run by
+# hand against any branch before tagging.
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
       debug_console:
