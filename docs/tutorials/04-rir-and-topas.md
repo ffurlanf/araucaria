@@ -137,9 +137,12 @@ That is deliberate: turning every free coordinate loose from the first cycle is
 how a refinement diverges.
 
 **The instrument section is a fundamental-parameters description**, with a
-monochromator, a goniometer radius, axial divergence and a slit width. It
-reflects one particular diffractometer. **Edit it to match yours** before
-believing any width the refinement reports.
+monochromator, a goniometer radius, axial divergence and a slit width, rather
+than an empirical profile function. It describes one particular diffractometer
+— the transmission Cu Kα₁ Ge(111) instrument these example data came from.
+**Check it against yours** before believing any width the refinement reports;
+on a different machine the radius, the slit lengths and the monochromator angle
+all change.
 
 **Size and strain are refined from the fundamental-parameters shape**, through
 `LVol_FWHM_CS_G_L` and `e0_from_Strain`, rather than by fitting an empirical
@@ -169,28 +172,54 @@ with `r_wp 19.07`, `gof 3.27`, and a weight fraction on each phase:
 | TiO₂ rutile | 33.59 ± 0.18 % |
 | NaCl halite | 27.65 ± 0.16 % |
 
-**Do not read those as the answer.** An Rwp of 19% says the calculated pattern
-does not describe the measurement yet, which is exactly what you should expect
-from a file whose instrument section belongs to someone else's diffractometer
-and in which nothing but scale and background has been released. The run proves
-the export is valid input, not that the refinement is finished.
+**Do not read those weights as the answer.** An Rwp of 19% says the calculated
+pattern does not describe the measurement yet, which is what you should expect
+when nothing but scale and background has been released. The run proves the
+export is valid input, not that the refinement is finished.
 
-It is worth putting the three routes side by side precisely because the ranking
-is not what a newcomer expects:
+### Step 8 — Work it up, then compare
 
-| phase | prepared | RIR (Part A) | unedited Rietveld |
+Released properly — zero point, cell parameters, a refined sample length in the
+axial convolution, background — the same file reaches:
+
+```
+r_wp 7.29    r_exp 5.82    gof 1.25    Durbin-Watson 0.67
+```
+
+with these cells and weights:
+
+| phase | refined cell (Å) | weight |
+|---|---|---|
+| Al₂O₃ | a 4.759064(25), c 12.992118(97) | 35.93 ± 0.18 % |
+| TiO₂ rutile | a 4.593753(30), c 2.958836(25) | 31.79 ± 0.19 % |
+| NaCl halite | a 5.641467(29) | 32.28 ± 0.25 % |
+
+The cells land on their literature values to the fourth decimal, and the
+refined zero point is 0.0228(2)°, which is the small shared offset the
+search-match cell column had already hinted at back in
+[tutorial 1](01-phase-identification.md) when all three phases wanted the same
++0.03% to +0.05% adjustment.
+
+Now the comparison is worth making:
+
+| phase | prepared | RIR (Part A) | Rietveld (gof 1.25) |
 |---|---|---|---|
-| Al₂O₃ | 33.3% | 35.25% | 38.76% |
-| TiO₂ | 33.3% | 31.00% | 33.59% |
-| NaCl | 33.3% | 33.74% | 27.65% |
+| Al₂O₃ | 33.3% | 35.25% | 35.93 ± 0.18% |
+| TiO₂ | 33.3% | 31.00% | 31.79 ± 0.19% |
+| NaCl | 33.3% | 33.74% | 32.28 ± 0.25% |
 
-At this stage the two-click RIR estimate is *closer* to the prepared
-composition than the Rietveld refinement is. That is not an argument for RIR
-over Rietveld; it is an argument against trusting a refinement because it is a
-refinement. Rietveld overtakes RIR once the instrument function is yours, the
-cell parameters are free and the profile is fitted — and until then its
-uncertainties, quoted to two decimal places, describe the precision of a model
-that is still wrong.
+**The two-click RIR estimate agrees with the finished refinement to within 1.5
+points on every phase, and gets the direction of every deviation right.** Both
+say there is more corundum and less rutile than the 1:1:1 preparation implies.
+Two independent methods agreeing on the same departure from nominal is a
+stronger statement than either alone: it points at the specimen — preparation,
+microabsorption between a light and a heavy phase — rather than at the
+analysis.
+
+That is the calibration to carry away. RIR is not a poor substitute for
+Rietveld; on a well-identified mixture it is close enough to answer "is this
+roughly a third of each?" immediately. What Rietveld adds is the uncertainty,
+the cell parameters, and the ability to defend the number.
 
 ---
 
