@@ -9923,7 +9923,17 @@ class XRDOriginPro(QMainWindow):
                     f.write("    scale @ 0.0001\n")
                     f.write("    r_bragg 0\n")
                     f.write("    Phase_Density_g_on_cm3(0)\n\n")
-                    f.write(f"    local CIF_PHASE_ID {i}\n\n")
+                    # "!" marks it fixed. Without it TOPAS treats a `local` as
+                    # refinable, and it was: a refinement of the exported file
+                    # came back with these written as "1`", the trailing
+                    # backtick being how TOPAS marks a parameter it refined.
+                    # Nothing reads CIF_PHASE_ID, so the effect was only to
+                    # carry three unbounded parameters through every
+                    # refinement and into the correlation matrix -- but an
+                    # unbounded refined parameter with no purpose has no place
+                    # in a file handed to someone else. TOPAS's own templates
+                    # write fixed locals this way.
+                    f.write(f"    local !CIF_PHASE_ID {i}\n\n")
                     f.write("    'Refine sample size/strain contributions from the pure Fundamental Parameters peak shape (Slit_Width above), not a fitted TCHZ\n")
                     f.write(f"    LVol_FWHM_CS_G_L(1, 100, 0.89, 100, csgc{i}, 100, cslc{i}, 100)\n")
                     f.write(f"    e0_from_Strain( 0.001, sgc{i}, 0.001, slc{i}, 0.001)\n\n")
