@@ -92,7 +92,7 @@ from PyQt6.QtWidgets import (
     QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
+    QProgressBar, QProgressDialog, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
     QStatusBar, QTabWidget, QTableWidget, QTableWidgetItem, QToolTip,
     QVBoxLayout, QWidget,
 )
@@ -1289,8 +1289,30 @@ class SearchMatchWorker(QThread):
         self.results_limit = max(10, int(results_limit))
         self._is_running = True
         self._serial = 0
-        self.include_elements = [str(el).strip() for el in (include_elements or []) if str(el).strip()]
-        self.include_re = [re.compile(rf"{re.escape(el)}(?![a-z])") for el in self.include_elements]
+        # Each entry is a group of alternatives: every group must be satisfied,
+        # and within a group any one alternative will do. A plain list of
+        # symbols therefore behaves exactly as it always did, one element per
+        # group, while "Al|Zn|Ca" becomes a single group of three.
+        #
+        # Callers used to pass a flat list of symbols and the boolean syntax the
+        # database-lookup box accepts was silently not understood here: the text
+        # was split on commas alone, so "Al|Zn|Ca" arrived as one token, matched
+        # nothing, and the search returned no candidates at all with no
+        # indication why. Both forms are accepted so old callers keep working.
+        self.include_groups = []
+        for item in (include_elements or []):
+            if isinstance(item, (list, tuple, set)):
+                alts = [str(a).strip() for a in item if str(a).strip()]
+            else:
+                alts = [str(item).strip()] if str(item).strip() else []
+            if alts:
+                self.include_groups.append(alts)
+        # Kept for anything still reading it, and for the SQL clause below.
+        self.include_elements = [a for grp in self.include_groups for a in grp]
+        self.include_re = [
+            [re.compile(rf"{re.escape(el)}(?![a-z])") for el in grp]
+            for grp in self.include_groups
+        ]
         self.exclude_re = [re.compile(rf"{re.escape(el)}(?![a-z])") for el in (exclude_elements or []) if str(el).strip()]
         if self.exp_2th.size != self.exp_int.size or self.exp_2th.size == 0:
             raise ValueError("Experimental peak arrays are empty or inconsistent.")
@@ -1544,8 +1566,9 @@ class SearchMatchWorker(QThread):
         if not (self.include_re or self.exclude_re):
             return True
         formula = formula or ""
-        for regex in self.include_re:
-            if not regex.search(formula):
+        for group in self.include_re:
+            # Any one alternative satisfies its group; every group must be met.
+            if not any(regex.search(formula) for regex in group):
                 return False
         for regex in self.exclude_re:
             if regex.search(formula):
@@ -2080,10 +2103,15 @@ class SearchMatchWorker(QThread):
         reason: a coarse NOT LIKE would drop entries the exact filter would
         have accepted, so exclusion stays in _formula_allowed alone.
         """
-        if not self.include_elements or not formula_expr or formula_expr == "''":
+        if not self.include_groups or not formula_expr or formula_expr == "''":
             return "", []
-        clause = " AND ".join(f"{formula_expr} LIKE ?" for _ in self.include_elements)
-        return clause, [f"%{el}%" for el in self.include_elements]
+        parts, params = [], []
+        for group in self.include_groups:
+            # Alternatives are OR'd inside their group, groups AND'd together,
+            # matching what _formula_allowed then checks exactly.
+            parts.append("(" + " OR ".join(f"{formula_expr} LIKE ?" for _ in group) + ")")
+            params.extend(f"%{el}%" for el in group)
+        return " AND ".join(parts), params
 
     def _indexed_candidate_ids(self, conn, limit=6000, formula_expr=None):
         """Entry ids worth scoring, from the inverted line index.
@@ -4312,6 +4340,68 @@ class CODIncrementalUpdaterWorker(QThread):
             self.error.emit(f"Execution Error / Database Locked: {str(e)}")
 
 
+# macOS marks a file that exists only in the cloud with this stat flag
+# (SF_DATALESS). Both iCloud Drive and the modern Dropbox file provider use it,
+# confirmed on this machine: 3004 such files in one iCloud folder and 961 in a
+# Dropbox one. Reading a byte of such a file blocks until the operating system
+# has fetched the whole thing, which is why opening one froze the window until
+# the download finished. st_flags exists only on BSD-derived systems, so the
+# check degrades to "nothing is dataless" on Windows and Linux.
+CLOUD_DATALESS_FLAG = 0x40000000
+
+
+def dataless_cloud_files(paths):
+    """Which of these paths are cloud placeholders that would block on read."""
+    pending = []
+    for p in paths:
+        try:
+            if os.lstat(p).st_flags & CLOUD_DATALESS_FLAG:
+                pending.append(p)
+        except (OSError, AttributeError, ValueError):
+            continue
+    return pending
+
+
+class CloudFileMaterialiser(QThread):
+    """Forces cloud-only files to be downloaded, off the GUI thread.
+
+    There is no supported way to ask for a download and poll it, so this simply
+    reads each file through: the read is what triggers the fetch, and it returns
+    once the file is local. Doing that here rather than on the GUI thread is the
+    entire point -- the work takes exactly as long either way, but the window
+    keeps repainting and the user gets a progress dialog and a Cancel instead of
+    a beachball and a "not responding" title bar.
+    """
+    progress = pyqtSignal(int, int, str)
+    finished_all = pyqtSignal(list)
+
+    def __init__(self, paths):
+        super().__init__()
+        self.paths = list(paths)
+        self._is_running = True
+
+    def stop(self):
+        self._is_running = False
+
+    def run(self):
+        failed = []
+        total = len(self.paths)
+        for i, p in enumerate(self.paths, start=1):
+            if not self._is_running:
+                break
+            self.progress.emit(i, total, os.path.basename(p))
+            try:
+                with open(p, 'rb') as fh:
+                    # Chunked so a cancel is noticed part-way through a large
+                    # file instead of only between files.
+                    while self._is_running and fh.read(1 << 20):
+                        pass
+            except Exception as e:
+                print(f"DEBUG: could not materialise {p}: {e}")
+                failed.append(p)
+        self.finished_all.emit(failed)
+
+
 class StartupStatsWorker(QThread):
     """Runs the one-time startup database migration-check and stats gathering off
     the main thread, so the main window can appear immediately instead of being
@@ -5132,6 +5222,15 @@ class XRDOriginPro(QMainWindow):
         hl_quick_search.addWidget(QLabel("# Elements:"))
         hl_quick_search.addWidget(self.spin_quick_n_els)
 
+        # Shown rather than only offered on hover: a user who does not know the
+        # operators exist has no reason to hover over the box to discover them.
+        self.lbl_quick_search_hint = QLabel(
+            "<span style='color:#666;'>A formula or mineral name matches literally. "
+            "For a composition: <b>comma</b> = and, <b>|</b> = or, <b>minus</b> = not — "
+            "e.g. <i>Cs, Cl|Br, -O</i></span>")
+        self.lbl_quick_search_hint.setWordWrap(True)
+        self.lbl_quick_search_hint.setToolTip(self.input_quick_search.toolTip())
+
         self.btn_quick_search = QPushButton("Search Database")
         self.btn_quick_search.clicked.connect(self.quick_search_db)
         self.btn_quick_search.setStyleSheet("background-color: #00BCD4; color: white; font-weight: bold;")
@@ -5158,6 +5257,7 @@ class XRDOriginPro(QMainWindow):
             "background-color: #f5f7f8; border: 1px solid #ccd2d6; padding: 6px; font-size: 12px;")
 
         qf.addRow("Search Phase:", hl_quick_search)
+        qf.addRow("", self.lbl_quick_search_hint)
         qf.addRow("", self.btn_quick_search)
         qf.addRow(self.table_quick_results)
         qf.addRow(self.lbl_quick_detail)
@@ -5206,17 +5306,44 @@ class XRDOriginPro(QMainWindow):
             "amount growing with angle.\n"
             "Set to 0 to match strictly at each entry's published cell.")
 
+        # The boolean syntax is worth nothing if it is not discoverable, so the
+        # placeholder shows an alternation rather than a plain list, and the
+        # tooltip spells the operators out. Written for someone who has not read
+        # the manual: the comma is the only operator most users will ever need,
+        # and the rest are there when a mixture calls for them.
+        _element_syntax_hint = (
+            "Comma means AND: <b>Ti, O</b> keeps only phases containing both.<br>"
+            "Vertical bar means OR: <b>Al|Zn|Ca</b> keeps a phase containing any of them —<br>"
+            "use it for a mixture whose phases share no element.<br>"
+            "Minus means NOT: <b>Ti, O, -Fe</b> requires Ti and O and forbids Fe.<br>"
+            "The words <b>and</b>, <b>or</b> and <b>not</b> work too: <i>Ti and O not Fe</i>.<br><br>"
+            "Naming the elements you expect also makes a minor phase easier to find, "
+            "because the filter steers which entries are shortlisted rather than "
+            "only trimming the result list afterwards."
+        )
         self.input_include_els = QLineEdit()
-        self.input_include_els.setPlaceholderText("e.g., Ti, O, Fe")
+        self.input_include_els.setPlaceholderText("Ti, O   ·   Al|Zn|Ca   ·   Ti, O, -Fe")
+        self.input_include_els.setToolTip("<b>Elements that must be present</b><br><br>" + _element_syntax_hint)
 
         self.input_exclude_els = QLineEdit()
         self.input_exclude_els.setPlaceholderText("e.g., C, H, N")
+        self.input_exclude_els.setToolTip(
+            "<b>Elements that must be absent</b><br><br>"
+            "A comma-separated list: <b>C, H, N</b> drops any phase containing "
+            "carbon, hydrogen or nitrogen.")
+
+        lbl_element_hint = QLabel(
+            "<span style='color:#666;'>Comma = and · | = or · minus = not "
+            "(hover for examples)</span>")
+        lbl_element_hint.setToolTip("<b>Composition filters</b><br><br>" + _element_syntax_hint)
+        lbl_element_hint.setWordWrap(True)
 
         smf.addRow("Target Dataset:", self.combo_search_ds)
         smf.addRow("2θ Tolerance (°):", self.spin_2th_tol)
         smf.addRow("Max cell scaling:", self.spin_cell_scale)
         smf.addRow("Include Elements:", self.input_include_els)
         smf.addRow("Exclude Elements:", self.input_exclude_els)
+        smf.addRow("", lbl_element_hint)
 
         # Database controls
         self.btn_load_db = QPushButton("Add Database (.sq, .db)")
@@ -6595,6 +6722,14 @@ class XRDOriginPro(QMainWindow):
         if not files:
             return
 
+        # Everything below reads the files on this thread, which is fine for
+        # local ones and freezes the window for a cloud placeholder: the first
+        # read blocks until the whole file has been fetched. Fetch them first,
+        # in the background, so the wait is visible and cancellable instead of
+        # looking like a crash.
+        if not self._fetch_cloud_files(files):
+            return
+
         # Detect whether the selected file(s) belong to a numbered series
         # (e.g. sample_001.xy, sample_002.xy, ... -- typical of an in-situ /
         # temperature-series run) by finding sibling files in the same folder
@@ -6759,6 +6894,104 @@ class XRDOriginPro(QMainWindow):
         self.update_combo_search()
         self._keep_zoom = False
         self.update_plot()
+
+    def _parse_search_element_filters(self):
+        """The Include/Exclude Elements boxes read as boolean composition
+        queries, in the same syntax the database-lookup box accepts.
+
+        Those two boxes used to be split on commas alone, so every token had to
+        be a bare element symbol. Writing the alternation the other box
+        documents -- "Al|Zn|Ca" for a mixture whose phases share no element --
+        produced one nonsense token that matched nothing, and the search
+        returned zero candidates with nothing to say why. Verified on the
+        CPD-1e three-phase standard: "Al|Zn|Ca" returned no candidates at all,
+        where it should return corundum, zincite and fluorite.
+
+        Returns (include_groups, exclude_elements), where each include group is
+        a list of alternatives that any one of satisfies it. A "-Cl" or "not Cl"
+        term in the include box adds to the exclusions, since that is plainly
+        what it means.
+        """
+        inc_text = self.input_include_els.text().strip()
+        exc_text = self.input_exclude_els.text().strip()
+        groups, excluded = [], []
+
+        parsed = self.parse_element_query(inc_text) if inc_text else None
+        if parsed is not None:
+            groups, excluded = [list(g) for g in parsed[0]], list(parsed[1])
+        elif inc_text:
+            # Not a recognisable composition (a single bare symbol, or
+            # something that is not an element at all): fall back to the old
+            # comma split so nothing that used to work stops working.
+            groups = [[x] for x in inc_text.replace(' ', '').split(',') if x]
+
+        parsed_exc = self.parse_element_query(exc_text) if exc_text else None
+        if parsed_exc is not None:
+            # Everything named in the exclude box is excluded, whichever side of
+            # its own operators it sits on.
+            for grp in parsed_exc[0]:
+                excluded.extend(grp)
+            excluded.extend(parsed_exc[1])
+        elif exc_text:
+            excluded.extend(x for x in exc_text.replace(' ', '').split(',') if x)
+
+        seen = set()
+        exc_unique = [e for e in excluded if not (e in seen or seen.add(e))]
+        return groups, exc_unique
+
+    def _fetch_cloud_files(self, files):
+        """Downloads any cloud-only files among `files` before they are read,
+        showing progress. Returns False if the user cancelled.
+
+        Reading a cloud placeholder blocks until the operating system has
+        fetched it, and every read below this point happens on the GUI thread,
+        so opening a file kept online-only froze the whole window for as long as
+        the download took -- long enough for macOS to mark the app as not
+        responding, with nothing on screen to say a download was under way.
+        Nothing here is faster; it is the same wait, made visible and
+        interruptible.
+        """
+        pending = dataless_cloud_files(files)
+        if not pending:
+            return True
+
+        dlg = QProgressDialog(
+            "Fetching files kept online-only by your cloud storage...",
+            "Cancel", 0, len(pending), self)
+        dlg.setWindowTitle("Downloading from cloud storage")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+
+        state = {'failed': None}
+        worker = CloudFileMaterialiser(pending)
+        worker.progress.connect(
+            lambda i, n, name: (dlg.setValue(i - 1),
+                                dlg.setLabelText(f"Downloading {name}\n({i} of {n})")))
+        worker.finished_all.connect(lambda f: state.__setitem__('failed', f))
+        worker.start()
+        while worker.isRunning():
+            QApplication.processEvents()
+            if dlg.wasCanceled():
+                worker.stop()
+                break
+            worker.wait(50)
+        # A read already in flight cannot be interrupted, so give it a moment to
+        # return rather than dropping the last Python reference to a running
+        # QThread, which aborts the process.
+        worker.wait(30000)
+        dlg.close()
+
+        if dlg.wasCanceled():
+            self._show_status("File loading cancelled while downloading from cloud storage.", 5000)
+            return False
+        failed = state.get('failed') or []
+        if failed:
+            QMessageBox.warning(
+                self, "Cloud storage",
+                "These files could not be downloaded and will be skipped:\n\n"
+                + "\n".join(os.path.basename(p) for p in failed[:10]))
+        return True
 
     def _fit_peak_range_to_data(self, extend_only=False):
         """Sets the peak-detection 2theta bounds from the loaded data.
@@ -8497,8 +8730,7 @@ class XRDOriginPro(QMainWindow):
         exp_int_array = np.array([p[2] for p in search_peaks])
         tol_2th = self.spin_2th_tol.value()
         lam = self._ds_lambda(ds)
-        inc_els = [x for x in self.input_include_els.text().replace(' ', '').split(',') if x]
-        exc_els = [x for x in self.input_exclude_els.text().replace(' ', '').split(',') if x]
+        inc_els, exc_els = self._parse_search_element_filters()
 
         self.btn_run_search.setText("Searching...")
         self.btn_run_search.setEnabled(False)
