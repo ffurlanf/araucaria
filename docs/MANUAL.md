@@ -6,6 +6,8 @@ The main window is a single split view: a **7-tab control panel** on the left, a
 
 You can drag and drop files onto the window at any time: diffraction data files behave like using "Add Files" (Tab 1), and molecule files (`.mol`/`.xyz`/`.pdb`) behave like "Load 3D Molecule" (Tab 7).
 
+This manual describes what every control does. If you would rather be shown how a complete analysis is carried out, [the tutorials](tutorials/README.md) work five real measurements through from the raw file to a result, and say what to do when the program's first answer is not the right one.
+
 ---
 
 ## Tab 1 — Data & Physics

@@ -15,7 +15,7 @@ It was built as an open alternative for labs that rely on COD-backed phase searc
 - **Microstructure & kinetics tools**, **in-situ / 3D map view**, and **rigid-body importer** for molecular structures.
 - Runs on **macOS**, **Windows**, and **Linux**; no license fees, no vendor lock-in.
 
-See [docs/MANUAL.md](docs/MANUAL.md) for a complete description of every tab and control.
+See [docs/MANUAL.md](docs/MANUAL.md) for a complete description of every tab and control, and [docs/tutorials](docs/tutorials/README.md) for five worked examples that take a real measurement through to a result — phase identification, a mixture whose minor phase will not surface, crystallite size and microstrain, semi-quantitative analysis with a Rietveld handover, and an in-situ heating series.
 
 ## Why this exists
 
