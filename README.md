@@ -50,7 +50,7 @@ All three builds are produced automatically by GitHub Actions (see `.github/work
 XRD Pro needs a local, COD-derived SQLite database to search against. It is not bundled with the app itself (it is several gigabytes), so pick one of two ways to get one:
 
 - **Start from scratch.** On first run, create an empty database from the **Phase ID & Quant** tab, then click **Incremental Update from COD**. It downloads and compiles XRPD patterns directly from COD, entry by entry. This can be left running unattended for hours; it is safe to stop and resume at any time (it checkpoints its progress), and it automatically retries entries that failed to download or compile.
-- **Start from a pre-built database.** Download the current, ready-to-use database (~520,000 entries, snapshot dated 2026-08-27) from Zenodo: **[XRD Pro — COD-derived XRPD Database (DOI: 10.5281/zenodo.22129097)](https://doi.org/10.5281/zenodo.22129097)**. Point the app at the downloaded `.sqlite` file from the **Phase ID & Quant** tab, and optionally run **Incremental Update from COD** afterward to pick up anything deposited since the snapshot was taken.
+- **Start from a pre-built database.** Download the current, ready-to-use database from Zenodo: **[XRD Pro — COD-derived XRPD Database (DOI: 10.5281/zenodo.22129096)](https://doi.org/10.5281/zenodo.22129096)**. That DOI always resolves to the most recent version, whose entry count, snapshot date and file name are stated on the record itself. Point the app at the downloaded `.sqlite` file from the **Phase ID & Quant** tab, and optionally run **Incremental Update from COD** afterward to pick up anything deposited since the snapshot was taken.
 
 ## Building from source
 
