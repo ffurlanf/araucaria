@@ -72,7 +72,7 @@ each tutorial says what the common causes are.</p>
 <td>3</td>
 <td><a href="#t03">Crystallite size and microstrain</a></td>
 <td>Profile fitting, the instrument function, Williamson-Hall</td>
-<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/cpd-y2o3">CPD Y₂O₃, single phase</a></td>
+<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/cpd-y2o3">CPD Y₂O₃ width standard</a></td>
 </tr>
 <tr>
 <td>4</td>
@@ -478,11 +478,12 @@ anything, check whether it is in the list at all and where.</p>
 </section>
 <section id="t03">
 <h1>3. Crystallite size and microstrain</h1>
-<p><strong>Sample.</strong> CPD Y₂O₃, a well-crystallised yttria of the kind used as the
-standard line-fitting example in the TOPAS tutorials: a single phase measured
-with unstripped Cu Kα from 5° to 150° 2θ. A single-phase standard is the right
-thing to learn on, because you can tell immediately when something has gone
-wrong.</p>
+<p><strong>Sample.</strong> CPD Y₂O₃: the well-crystallised yttria the IUCr Commission on
+Powder Diffraction distributed with its quantitative-analysis round robin so
+that participants could measure their own instrumental peak widths. A single
+phase, measured with unstripped Cu Kα from 5° to 150° 2θ. A width standard is
+the right thing to learn on, because you know in advance what the answer has to
+be, and you can tell immediately when something has gone wrong.</p>
 <p><strong>Data.</strong> <a href="https://github.com/ffurlanf/xrd-pro/blob/main/docs/tutorials/data/cpd-y2o3/CPD-Y2O3.RAW"><code>data/cpd-y2o3/CPD-Y2O3.RAW</code></a></p>
 <p><strong>What you learn.</strong> How a measured peak width becomes a crystallite size, why
 the instrument has to be subtracted before it means anything, and what the
@@ -498,10 +499,11 @@ peaks, extract, search, confirm.</p>
 <p>Success! All 74 extracted peaks have been explained by the confirmed phases.</p>
 </blockquote>
 <p><strong>Note the peak count.</strong> Detection finds 77 maxima and reports 74. The three
-skipped are Kβ satellites, at 26.34°, 43.63° and 51.67°. A Kβ filter suppresses
-the tube&rsquo;s Kβ line rather than removing it, so a residue of a few tenths of a
-percent still diffracts and places a satellite of every strong reflection at
-lower angle. Those satellites belong to no phase and would be reported as
+skipped are Kβ satellites, at 26.34°, 43.63° and 51.67°. Neither a filter nor a
+monochromator — this pattern was collected through a diffracted-beam graphite
+monochromator — removes Kβ entirely, so a residue of a few tenths of a percent
+still diffracts and places a satellite of every strong reflection at lower
+angle. Those satellites belong to no phase and would be reported as
 unexplained for ever. <strong>Skip Kβ satellites</strong> in Tab 2 is on by default; untick
 it and re-detect if you want to see them.</p>
 <h2>Step 2 — Set the instrument function</h2>
@@ -519,6 +521,13 @@ measured on your own diffractometer, and let it fit. Watch the status line
 beneath the fields: it warns when the parabola goes negative over part of your
 angular range, which means the coefficients cannot describe an instrument there
 and any size you extract in that range is meaningless.</p>
+<p><strong>Following along, the standard is the file you already have.</strong> This yttria was
+distributed as the round robin&rsquo;s width standard, so fit U, V and W from it. The
+size and strain you then extract from the same pattern must come out as no
+measurable broadening — that is arithmetic, not a measurement of the yttria,
+and it is the consistency check of step 6. What the exercise teaches is the
+procedure and how to read the plot; the moment you point it at a specimen of
+your own, the same numbers become a result.</p>
 <h2>Step 3 — Fit the peaks</h2>
 <p>Turn on <strong>Interactive Peak Fitting</strong> and click on a peak. The program fits a
 pseudo-Voigt in a window around your click and adds a row to the table with the
@@ -1087,13 +1096,13 @@ compare against the same result.</p>
 <tr>
 <td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/cpd-1e"><code>cpd-1e/</code></a></td>
 <td>2</td>
-<td>CPD-1e: α-Al₂O₃ + ZnO + CaF₂</td>
-<td>Cu Kα (unstripped), 5.00–149.98° 2θ, 0.02° step, 7250 points</td>
+<td>CPD-1e: α-Al₂O₃ + CaF₂ + ZnO</td>
+<td>Cu Kα (unstripped), 5.00–150.00° 2θ, 0.02° step, 7251 points</td>
 </tr>
 <tr>
 <td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/cpd-y2o3"><code>cpd-y2o3/</code></a></td>
 <td>3</td>
-<td>CPD Y₂O₃, single phase</td>
+<td>CPD Y₂O₃, the instrumental-width standard</td>
 <td>Cu Kα (unstripped), 5.00–150.00° 2θ, 0.02° step, 7251 points</td>
 </tr>
 <tr>
@@ -1116,21 +1125,31 @@ is not cosmetic: the temperature in the filename is where the series axis of
 every plot in tutorial 5 comes from. Select any one of them in <strong>Add Files</strong>
 and the program offers to load the whole series.</p>
 <h2>Provenance</h2>
-<p><strong>CPD-1e</strong> is sample 1e of the IUCr Commission on Powder Diffraction&rsquo;s round
-robin on quantitative phase analysis — the corundum / fluorite / zincite
-mixture series described by Madsen, Scarlett, Cranswick &amp; Lwin, <em>J. Appl.
-Cryst.</em> <strong>34</strong> (2001) 409–426. Its composition as prepared is 55.12% corundum,
-29.62% fluorite and 15.25% zincite by mass, which is what makes it a useful
-test: the phase this sample is hard to identify is not a trace of anything, it
-is nearly a third of the specimen.</p>
-<p><strong>CPD Y₂O₃</strong> is a well-crystallised yttria measured on the same laboratory
-diffractometer, in the same campaign and with the same scan settings as the
-CPD-1e pattern above. A Y₂O₃ specimen of this kind is the standard line-fitting
-example in Bruker&rsquo;s TOPAS tutorials, where it is given as laboratory X-ray data
-with no source cited; that example is a different scan from this one, covering
-15–120° rather than 5–150°.</p>
-<p>Both patterns are single laboratory measurements made in 1998 on a Bruker
-instrument.</p>
+<p><code>CPD-1E.RAW</code> and <code>CPD-Y2O3.RAW</code> are two of the <strong>standard data sets of the IUCr
+Commission on Powder Diffraction&rsquo;s round robin on quantitative phase analysis</strong>,
+circulated to participants in January 1998 and still published on the round
+robin&rsquo;s <a href="https://www.iucr.org/__data/iucr/powder/QARR/data-kit.htm">data kit page</a>.
+The files here are byte-for-byte the ones distributed there, in the Bruker RAW
+conversion the organisers provide. The round robin is reported by Madsen,
+Scarlett, Cranswick &amp; Lwin, <em>J. Appl. Cryst.</em> <strong>34</strong> (2001) 409–426.</p>
+<p><strong>CPD-1e</strong> is one of eight corundum / fluorite / zincite mixtures making up
+Sample 1 of that study. Its composition as prepared is 55.12% corundum, 29.62%
+fluorite and 15.25% zincite by mass, which is what makes it a useful test: the
+phase that is hard to identify in it is not a trace of anything, it is nearly a
+third of the specimen.</p>
+<p><strong>CPD Y₂O₃</strong> is not one of the mixtures. The organisers added it, in their
+words, for participants who needed to determine the instrumental peak widths —
+it is the round robin&rsquo;s line-broadening standard, and that is exactly what
+tutorial 3 uses it as.</p>
+<p>Both were collected on the same instrument under the conditions the organisers
+state for the whole set: a Philips PW3020 goniometer with a PW3710 controller,
+17.3 cm radius; a copper long-fine-focus tube at 40 kV and 40 mA; flat-plate
+Bragg-Brentano reflection geometry with the sample back-packed and unspun; 1°
+divergence and scatter slits, a 0.3 mm receiving slit, incident- and
+diffracted-beam Soller slits; a diffracted-beam curved graphite monochromator
+and a proportional counter; 5 to 150° 2θ in 0.02° steps at 3 s per step. The
+monochromator passes both Kα components, which is why these two patterns are
+unstripped Kα.</p>
 <p>The three-phase mixture and the in-situ series are laboratory measurements from
 the Laboratory of Crystallography and Structural Characterization of Materials
 (LCCEM) at UFABC, prepared as teaching examples.</p>

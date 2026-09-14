@@ -8,8 +8,8 @@ compare against the same result.
 | Folder | Tutorials | Sample | Scan |
 |---|---|---|---|
 | [`mixture-al2o3-tio2-nacl/`](mixture-al2o3-tio2-nacl) | 1 and 4 | α-Al₂O₃ + TiO₂ + NaCl, equal masses | Cu Kα₁, 24.000–131.535° 2θ, 0.015° step, 7170 points |
-| [`cpd-1e/`](cpd-1e) | 2 | CPD-1e: α-Al₂O₃ + ZnO + CaF₂ | Cu Kα (unstripped), 5.00–149.98° 2θ, 0.02° step, 7250 points |
-| [`cpd-y2o3/`](cpd-y2o3) | 3 | CPD Y₂O₃, single phase | Cu Kα (unstripped), 5.00–150.00° 2θ, 0.02° step, 7251 points |
+| [`cpd-1e/`](cpd-1e) | 2 | CPD-1e: α-Al₂O₃ + CaF₂ + ZnO | Cu Kα (unstripped), 5.00–150.00° 2θ, 0.02° step, 7251 points |
+| [`cpd-y2o3/`](cpd-y2o3) | 3 | CPD Y₂O₃, the instrumental-width standard | Cu Kα (unstripped), 5.00–150.00° 2θ, 0.02° step, 7251 points |
 | [`insitu-al2o3-nacl/`](insitu-al2o3-nacl) | 5 | α-Al₂O₃ + NaCl heated in situ | 16 scans, 200–500 °C in 20 °C steps, 24.000–80.685° 2θ, 0.015° step |
 
 ## File formats
@@ -29,23 +29,34 @@ and the program offers to load the whole series.
 
 ## Provenance
 
-**CPD-1e** is sample 1e of the IUCr Commission on Powder Diffraction's round
-robin on quantitative phase analysis — the corundum / fluorite / zincite
-mixture series described by Madsen, Scarlett, Cranswick & Lwin, *J. Appl.
-Cryst.* **34** (2001) 409–426. Its composition as prepared is 55.12% corundum,
-29.62% fluorite and 15.25% zincite by mass, which is what makes it a useful
-test: the phase this sample is hard to identify is not a trace of anything, it
-is nearly a third of the specimen.
+`CPD-1E.RAW` and `CPD-Y2O3.RAW` are two of the **standard data sets of the IUCr
+Commission on Powder Diffraction's round robin on quantitative phase analysis**,
+circulated to participants in January 1998 and still published on the round
+robin's [data kit page](https://www.iucr.org/__data/iucr/powder/QARR/data-kit.htm).
+The files here are byte-for-byte the ones distributed there, in the Bruker RAW
+conversion the organisers provide. The round robin is reported by Madsen,
+Scarlett, Cranswick & Lwin, *J. Appl. Cryst.* **34** (2001) 409–426.
 
-**CPD Y₂O₃** is a well-crystallised yttria measured on the same laboratory
-diffractometer, in the same campaign and with the same scan settings as the
-CPD-1e pattern above. A Y₂O₃ specimen of this kind is the standard line-fitting
-example in Bruker's TOPAS tutorials, where it is given as laboratory X-ray data
-with no source cited; that example is a different scan from this one, covering
-15–120° rather than 5–150°.
+**CPD-1e** is one of eight corundum / fluorite / zincite mixtures making up
+Sample 1 of that study. Its composition as prepared is 55.12% corundum, 29.62%
+fluorite and 15.25% zincite by mass, which is what makes it a useful test: the
+phase that is hard to identify in it is not a trace of anything, it is nearly a
+third of the specimen.
 
-Both patterns are single laboratory measurements made in 1998 on a Bruker
-instrument.
+**CPD Y₂O₃** is not one of the mixtures. The organisers added it, in their
+words, for participants who needed to determine the instrumental peak widths —
+it is the round robin's line-broadening standard, and that is exactly what
+tutorial 3 uses it as.
+
+Both were collected on the same instrument under the conditions the organisers
+state for the whole set: a Philips PW3020 goniometer with a PW3710 controller,
+17.3 cm radius; a copper long-fine-focus tube at 40 kV and 40 mA; flat-plate
+Bragg-Brentano reflection geometry with the sample back-packed and unspun; 1°
+divergence and scatter slits, a 0.3 mm receiving slit, incident- and
+diffracted-beam Soller slits; a diffracted-beam curved graphite monochromator
+and a proportional counter; 5 to 150° 2θ in 0.02° steps at 3 s per step. The
+monochromator passes both Kα components, which is why these two patterns are
+unstripped Kα.
 
 The three-phase mixture and the in-situ series are laboratory measurements from
 the Laboratory of Crystallography and Structural Characterization of Materials

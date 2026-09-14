@@ -1,10 +1,11 @@
 # 3. Crystallite size and microstrain
 
-**Sample.** CPD Y₂O₃, a well-crystallised yttria of the kind used as the
-standard line-fitting example in the TOPAS tutorials: a single phase measured
-with unstripped Cu Kα from 5° to 150° 2θ. A single-phase standard is the right
-thing to learn on, because you can tell immediately when something has gone
-wrong.
+**Sample.** CPD Y₂O₃: the well-crystallised yttria the IUCr Commission on
+Powder Diffraction distributed with its quantitative-analysis round robin so
+that participants could measure their own instrumental peak widths. A single
+phase, measured with unstripped Cu Kα from 5° to 150° 2θ. A width standard is
+the right thing to learn on, because you know in advance what the answer has to
+be, and you can tell immediately when something has gone wrong.
 
 **Data.** [`data/cpd-y2o3/CPD-Y2O3.RAW`](data/cpd-y2o3/CPD-Y2O3.RAW)
 
@@ -26,10 +27,11 @@ Y₂O₃ comes first at 73.6%, and after confirming it:
 > Success! All 74 extracted peaks have been explained by the confirmed phases.
 
 **Note the peak count.** Detection finds 77 maxima and reports 74. The three
-skipped are Kβ satellites, at 26.34°, 43.63° and 51.67°. A Kβ filter suppresses
-the tube's Kβ line rather than removing it, so a residue of a few tenths of a
-percent still diffracts and places a satellite of every strong reflection at
-lower angle. Those satellites belong to no phase and would be reported as
+skipped are Kβ satellites, at 26.34°, 43.63° and 51.67°. Neither a filter nor a
+monochromator — this pattern was collected through a diffracted-beam graphite
+monochromator — removes Kβ entirely, so a residue of a few tenths of a percent
+still diffracts and places a satellite of every strong reflection at lower
+angle. Those satellites belong to no phase and would be reported as
 unexplained for ever. **Skip Kβ satellites** in Tab 2 is on by default; untick
 it and re-detect if you want to see them.
 
@@ -51,6 +53,14 @@ measured on your own diffractometer, and let it fit. Watch the status line
 beneath the fields: it warns when the parabola goes negative over part of your
 angular range, which means the coefficients cannot describe an instrument there
 and any size you extract in that range is meaningless.
+
+**Following along, the standard is the file you already have.** This yttria was
+distributed as the round robin's width standard, so fit U, V and W from it. The
+size and strain you then extract from the same pattern must come out as no
+measurable broadening — that is arithmetic, not a measurement of the yttria,
+and it is the consistency check of step 6. What the exercise teaches is the
+procedure and how to read the plot; the moment you point it at a specimen of
+your own, the same numbers become a result.
 
 ## Step 3 — Fit the peaks
 
