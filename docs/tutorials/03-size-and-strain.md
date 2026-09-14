@@ -1,11 +1,10 @@
 # 3. Crystallite size and microstrain
 
-**Sample.** CPD Y₂O₃: the well-crystallised yttria the IUCr Commission on
-Powder Diffraction distributed with its quantitative-analysis round robin so
-that participants could measure their own instrumental peak widths. A single
-phase, measured with unstripped Cu Kα from 5° to 150° 2θ. A width standard is
-the right thing to learn on, because you know in advance what the answer has to
-be, and you can tell immediately when something has gone wrong.
+**Sample.** CPD Y₂O₃, a well-crystallised yttria distributed by the IUCr
+Commission on Powder Diffraction with its quantitative-analysis round robin: a
+single phase, measured with unstripped Cu Kα from 5° to 150° 2θ. A single-phase
+standard is the right thing to learn on, because you can tell immediately when
+something has gone wrong.
 
 **Data.** [`data/cpd-y2o3/CPD-Y2O3.RAW`](data/cpd-y2o3/CPD-Y2O3.RAW)
 
@@ -54,13 +53,17 @@ beneath the fields: it warns when the parabola goes negative over part of your
 angular range, which means the coefficients cannot describe an instrument there
 and any size you extract in that range is meaningless.
 
-**Following along, the standard is the file you already have.** This yttria was
-distributed as the round robin's width standard, so fit U, V and W from it. The
-size and strain you then extract from the same pattern must come out as no
-measurable broadening — that is arithmetic, not a measurement of the yttria,
-and it is the consistency check of step 6. What the exercise teaches is the
-procedure and how to read the plot; the moment you point it at a specimen of
-your own, the same numbers become a result.
+**The standard has to be a different measurement from the one you are
+analysing, made on the same diffractometer.** Fitting the instrument function
+from the pattern whose broadening you are about to extract is circular: it
+guarantees that nothing is left over, whatever the specimen. The coefficients
+shipped with the program were fitted from a NIST Si standard measured on the
+authors' own instrument; this yttria was collected on the round robin's Philips
+diffractometer, which is not that instrument. So on this pattern, follow the
+steps for the procedure and for how to read the plot, and treat the size and
+strain that come out as an exercise rather than as a property of the yttria.
+The numbers become a result the day you supply both a specimen and a standard
+from your own machine.
 
 ## Step 3 — Fit the peaks
 

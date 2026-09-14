@@ -43,10 +43,13 @@ fluorite and 15.25% zincite by mass, which is what makes it a useful test: the
 phase that is hard to identify in it is not a trace of anything, it is nearly a
 third of the specimen.
 
-**CPD Y₂O₃** is not one of the mixtures. The organisers added it, in their
-words, for participants who needed to determine the instrumental peak widths —
-it is the round robin's line-broadening standard, and that is exactly what
-tutorial 3 uses it as.
+**CPD Y₂O₃** is not one of the mixtures. The organisers added it for
+participants who needed to determine instrumental peak widths on their own
+equipment. Note what that does *not* make it: it is not the source of the
+Caglioti coefficients XRD Pro ships, which were fitted from a NIST Si standard
+measured on the authors' diffractometer, and it is not a width standard for
+anyone whose data came from another machine. Tutorial 3 uses it as a clean
+single-phase pattern to learn profile fitting on.
 
 Both were collected on the same instrument under the conditions the organisers
 state for the whole set: a Philips PW3020 goniometer with a PW3710 controller,
