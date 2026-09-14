@@ -72,7 +72,7 @@ each tutorial says what the common causes are.</p>
 <td>3</td>
 <td><a href="#t03">Crystallite size and microstrain</a></td>
 <td>Profile fitting, the instrument function, Williamson-Hall</td>
-<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/cpd-y2o3">CPD Y₂O₃ round robin</a></td>
+<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/cpd-y2o3">CPD Y₂O₃, single phase</a></td>
 </tr>
 <tr>
 <td>4</td>
@@ -254,8 +254,8 @@ which continues from here with the three phases confirmed.</p>
 <section id="t02">
 <h1>2. When a phase refuses to surface</h1>
 <p><strong>Sample.</strong> CPD-1e, one of the IUCr Commission on Powder Diffraction&rsquo;s
-quantitative-analysis round-robin mixtures: α-Al₂O₃, ZnO and CaF₂. Measured
-with unstripped Cu Kα, 5° to 150° 2θ.</p>
+quantitative-analysis round-robin mixtures: 55.12% α-Al₂O₃, 29.62% CaF₂ and
+15.25% ZnO by mass, as prepared. Measured with unstripped Cu Kα, 5° to 150° 2θ.</p>
 <p><strong>Data.</strong> <a href="https://github.com/ffurlanf/xrd-pro/blob/main/docs/tutorials/data/cpd-1e/CPD-1E.RAW"><code>data/cpd-1e/CPD-1E.RAW</code></a></p>
 <p><strong>The problem.</strong> Two of the three phases come out at the top immediately. The
 third does not, and no amount of re-running the same search will change that.</p>
@@ -339,6 +339,10 @@ The search takes about five seconds and returns 89 candidates:</p>
 </tbody>
 </table>
 <p>Fluorite is there. It is tenth, behind seven phases that are not in the sample.</p>
+<p>Note what it is not: a trace. Fluorite is 29.62% of this specimen by mass, the
+second most abundant phase in it, and it still ranks below NiMo. A phase can be
+plentiful and still be hard to identify — how much of it is present and how
+distinctive its pattern is are two different questions.</p>
 <h2>Why this happens</h2>
 <p>Look at what outranks it: NiMo, FeCuSe₂, NaYF₄, Si, ZnS, CuCl, Zr₃O. They are
 all cubic, and several are fluorite- or sphalerite-structured — NaYF₄ in its
@@ -474,10 +478,11 @@ anything, check whether it is in the list at all and where.</p>
 </section>
 <section id="t03">
 <h1>3. Crystallite size and microstrain</h1>
-<p><strong>Sample.</strong> CPD Y₂O₃, the IUCr Commission on Powder Diffraction&rsquo;s round-robin
-yttria: a single, well-crystallised phase measured with unstripped Cu Kα from
-5° to 150° 2θ. A single-phase standard is the right thing to learn on, because
-you can tell immediately when something has gone wrong.</p>
+<p><strong>Sample.</strong> CPD Y₂O₃, a well-crystallised yttria of the kind used as the
+standard line-fitting example in the TOPAS tutorials: a single phase measured
+with unstripped Cu Kα from 5° to 150° 2θ. A single-phase standard is the right
+thing to learn on, because you can tell immediately when something has gone
+wrong.</p>
 <p><strong>Data.</strong> <a href="https://github.com/ffurlanf/xrd-pro/blob/main/docs/tutorials/data/cpd-y2o3/CPD-Y2O3.RAW"><code>data/cpd-y2o3/CPD-Y2O3.RAW</code></a></p>
 <p><strong>What you learn.</strong> How a measured peak width becomes a crystallite size, why
 the instrument has to be subtracted before it means anything, and what the
@@ -1114,9 +1119,17 @@ and the program offers to load the whole series.</p>
 <p><strong>CPD-1e</strong> is sample 1e of the IUCr Commission on Powder Diffraction&rsquo;s round
 robin on quantitative phase analysis — the corundum / fluorite / zincite
 mixture series described by Madsen, Scarlett, Cranswick &amp; Lwin, <em>J. Appl.
-Cryst.</em> <strong>34</strong> (2001) 409–426. <strong>CPD Y₂O₃</strong> is the Commission&rsquo;s round-robin
-yttria. Both are long-standing community reference specimens, and the patterns
-here are single laboratory measurements of them, made in 1998 on a Bruker
+Cryst.</em> <strong>34</strong> (2001) 409–426. Its composition as prepared is 55.12% corundum,
+29.62% fluorite and 15.25% zincite by mass, which is what makes it a useful
+test: the phase this sample is hard to identify is not a trace of anything, it
+is nearly a third of the specimen.</p>
+<p><strong>CPD Y₂O₃</strong> is a well-crystallised yttria measured on the same laboratory
+diffractometer, in the same campaign and with the same scan settings as the
+CPD-1e pattern above. A Y₂O₃ specimen of this kind is the standard line-fitting
+example in Bruker&rsquo;s TOPAS tutorials, where it is given as laboratory X-ray data
+with no source cited; that example is a different scan from this one, covering
+15–120° rather than 5–150°.</p>
+<p>Both patterns are single laboratory measurements made in 1998 on a Bruker
 instrument.</p>
 <p>The three-phase mixture and the in-situ series are laboratory measurements from
 the Laboratory of Crystallography and Structural Characterization of Materials

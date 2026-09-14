@@ -1,9 +1,10 @@
 # 3. Crystallite size and microstrain
 
-**Sample.** CPD Y₂O₃, the IUCr Commission on Powder Diffraction's round-robin
-yttria: a single, well-crystallised phase measured with unstripped Cu Kα from
-5° to 150° 2θ. A single-phase standard is the right thing to learn on, because
-you can tell immediately when something has gone wrong.
+**Sample.** CPD Y₂O₃, a well-crystallised yttria of the kind used as the
+standard line-fitting example in the TOPAS tutorials: a single phase measured
+with unstripped Cu Kα from 5° to 150° 2θ. A single-phase standard is the right
+thing to learn on, because you can tell immediately when something has gone
+wrong.
 
 **Data.** [`data/cpd-y2o3/CPD-Y2O3.RAW`](data/cpd-y2o3/CPD-Y2O3.RAW)
 

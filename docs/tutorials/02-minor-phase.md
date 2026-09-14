@@ -1,8 +1,8 @@
 # 2. When a phase refuses to surface
 
 **Sample.** CPD-1e, one of the IUCr Commission on Powder Diffraction's
-quantitative-analysis round-robin mixtures: α-Al₂O₃, ZnO and CaF₂. Measured
-with unstripped Cu Kα, 5° to 150° 2θ.
+quantitative-analysis round-robin mixtures: 55.12% α-Al₂O₃, 29.62% CaF₂ and
+15.25% ZnO by mass, as prepared. Measured with unstripped Cu Kα, 5° to 150° 2θ.
 
 **Data.** [`data/cpd-1e/CPD-1E.RAW`](data/cpd-1e/CPD-1E.RAW)
 
@@ -34,6 +34,11 @@ The search takes about five seconds and returns 89 candidates:
 | **10** | **Fluorite — CaF₂** | **37.6%** | +0.18% |
 
 Fluorite is there. It is tenth, behind seven phases that are not in the sample.
+
+Note what it is not: a trace. Fluorite is 29.62% of this specimen by mass, the
+second most abundant phase in it, and it still ranks below NiMo. A phase can be
+plentiful and still be hard to identify — how much of it is present and how
+distinctive its pattern is are two different questions.
 
 ## Why this happens
 

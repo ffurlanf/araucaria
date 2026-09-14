@@ -32,9 +32,19 @@ and the program offers to load the whole series.
 **CPD-1e** is sample 1e of the IUCr Commission on Powder Diffraction's round
 robin on quantitative phase analysis — the corundum / fluorite / zincite
 mixture series described by Madsen, Scarlett, Cranswick & Lwin, *J. Appl.
-Cryst.* **34** (2001) 409–426. **CPD Y₂O₃** is the Commission's round-robin
-yttria. Both are long-standing community reference specimens, and the patterns
-here are single laboratory measurements of them, made in 1998 on a Bruker
+Cryst.* **34** (2001) 409–426. Its composition as prepared is 55.12% corundum,
+29.62% fluorite and 15.25% zincite by mass, which is what makes it a useful
+test: the phase this sample is hard to identify is not a trace of anything, it
+is nearly a third of the specimen.
+
+**CPD Y₂O₃** is a well-crystallised yttria measured on the same laboratory
+diffractometer, in the same campaign and with the same scan settings as the
+CPD-1e pattern above. A Y₂O₃ specimen of this kind is the standard line-fitting
+example in Bruker's TOPAS tutorials, where it is given as laboratory X-ray data
+with no source cited; that example is a different scan from this one, covering
+15–120° rather than 5–150°.
+
+Both patterns are single laboratory measurements made in 1998 on a Bruker
 instrument.
 
 The three-phase mixture and the in-situ series are laboratory measurements from
