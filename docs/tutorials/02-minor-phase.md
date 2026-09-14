@@ -4,6 +4,8 @@
 quantitative-analysis round-robin mixtures: α-Al₂O₃, ZnO and CaF₂. Measured
 with unstripped Cu Kα, 5° to 150° 2θ.
 
+**Data.** [`data/cpd-1e/CPD-1E.RAW`](data/cpd-1e/CPD-1E.RAW)
+
 **The problem.** Two of the three phases come out at the top immediately. The
 third does not, and no amount of re-running the same search will change that.
 

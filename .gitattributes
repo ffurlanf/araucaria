@@ -1,0 +1,4 @@
+# The tutorial measurements are reference data: some are binary, some are text
+# with CRLF endings, and every number the tutorials quote was produced from
+# these exact bytes. Keep them untouched whatever a client's autocrlf is set to.
+docs/tutorials/data/** -text

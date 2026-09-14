@@ -3,6 +3,9 @@
 **Sample.** An Al₂O₃ / NaCl mixture measured at sixteen temperatures from
 200 °C to 500 °C in 20 °C steps, one scan per temperature, 24° to 80.7° 2θ.
 
+**Data.** [`data/insitu-al2o3-nacl/`](data/insitu-al2o3-nacl) — sixteen `.xy`
+files, `CS_t200C.xy` through `CS_t500C.xy`.
+
 **What you learn.** How to load a series so the program knows the temperatures,
 how to see the whole run at once, and how to pull a quantitative trend out of
 one reflection.

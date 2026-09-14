@@ -4,6 +4,8 @@
 NaCl, measured with Cu Kα₁ from 24° to 131.5° 2θ in 0.015° steps. You know
 three phases are present; the program does not.
 
+**Data.** [`data/mixture-al2o3-tio2-nacl/X.xy`](data/mixture-al2o3-tio2-nacl/X.xy)
+
 **Result to aim for.** All three identified, and every detected peak accounted
 for.
 

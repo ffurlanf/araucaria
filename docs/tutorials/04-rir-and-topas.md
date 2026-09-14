@@ -4,6 +4,9 @@
 1:1:1 Al₂O₃ / TiO₂ / NaCl mixture with all three phases confirmed and all 55
 peaks explained.
 
+**Data.** [`data/mixture-al2o3-tio2-nacl/X.xy`](data/mixture-al2o3-tio2-nacl/X.xy),
+the same file as tutorial 1.
+
 **What you learn.** How to get weight fractions without a Rietveld refinement,
 how far to trust them, and how to hand the same analysis to TOPAS-Academic when
 you need better.

@@ -5,6 +5,8 @@ yttria: a single, well-crystallised phase measured with unstripped Cu Kα from
 5° to 150° 2θ. A single-phase standard is the right thing to learn on, because
 you can tell immediately when something has gone wrong.
 
+**Data.** [`data/cpd-y2o3/CPD-Y2O3.RAW`](data/cpd-y2o3/CPD-Y2O3.RAW)
+
 **What you learn.** How a measured peak width becomes a crystallite size, why
 the instrument has to be subtracted before it means anything, and what the
 unstripped Kα₂ does to the answer if it is not handled.
