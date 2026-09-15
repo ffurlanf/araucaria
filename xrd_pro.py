@@ -75,6 +75,7 @@ import subprocess
 import time
 import warnings
 from datetime import datetime as dt
+from fractions import Fraction
 from collections import OrderedDict
 from multiprocessing import Pool, cpu_count
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -144,6 +145,226 @@ def parse_version(text):
     while len(parts) < 3:
         parts.append(0)
     return tuple(parts)
+
+
+CIF_ELEMENT_SYMBOLS = frozenset("""
+    H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co
+    Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb
+    Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re
+    Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es
+    Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og D
+""".split())
+
+
+def implausible_atom_row(label, type_symbol, x, y, z, occ):
+    """Why this CIF row cannot be an atomic site, or None if it can.
+
+    An atom-site loop is read positionally, so anything that survives the
+    loop's own delimiters arrives here looking like a site: a trailing
+    comment, a stray keyword, a row with columns missing. One such row adds a
+    phantom atom to the refinement, with an occupancy of one and a scattering
+    power of whatever element its first letters resemble, and nothing in the
+    exported file says it was ever there. Rows are therefore checked against
+    what an atomic site must look like, and what fails is reported rather
+    than either trusted or silently dropped.
+    """
+    text = f"{type_symbol}".strip() or f"{label}".strip()
+    text = re.sub(r"\([^)]*\)", "", text).strip()
+    symbol = re.match(r"^([A-Za-z]{1,2})", text)
+    if not symbol:
+        return "no element symbol"
+    candidate = symbol.group(1)
+    element = candidate.capitalize()
+    if element not in CIF_ELEMENT_SYMBOLS:
+        # A one-letter reading can still be valid: "Of" is not an element,
+        # "O" is -- but only when nothing else contradicts it.
+        element = candidate[0].upper()
+        if element not in CIF_ELEMENT_SYMBOLS or len(candidate) > 1:
+            return f"'{candidate}' is not an element"
+    for name, value in (("x", x), ("y", y), ("z", z)):
+        if not np.isfinite(value) or abs(value) > 2.0:
+            return f"{name} = {value:g} is outside a unit cell"
+    if not np.isfinite(occ) or occ <= 0.0 or occ > 1.0001:
+        return f"occupancy {occ:g}"
+    return None
+
+
+def cif_symmetry_operations(cif_txt):
+    """The symmetry operations listed in a CIF, as (R, t) pairs.
+
+    R is a 3x3 integer-valued rotation/reflection matrix and t the associated
+    translation, both read from the usual "x,y,z" strings of the
+    _symmetry_equiv_pos_as_xyz (or _space_group_symop_operation_xyz) loop.
+    Returns an empty list when the CIF lists none, which is the caller's
+    signal that nothing can be said about site symmetry.
+    """
+    ops = []
+    in_loop = False
+    for raw_line in cif_txt.splitlines():
+        line = raw_line.strip()
+        low = line.lower()
+        if low.startswith('loop_'):
+            in_loop = False
+            continue
+        if low.startswith('_symmetry_equiv_pos_as_xyz') or \
+           low.startswith('_space_group_symop_operation_xyz'):
+            in_loop = True
+            continue
+        if in_loop:
+            if not line or line.startswith('_') or line.startswith('#'):
+                in_loop = False
+                continue
+            # Rows may be quoted and may carry a leading sequence number.
+            body = line.strip().strip("'\"")
+            body = re.sub(r'^\d+\s+', '', body).strip().strip("'\"")
+            parts = [p.strip() for p in body.split(',')]
+            if len(parts) != 3:
+                in_loop = False
+                continue
+            op = _parse_symop_triplet(parts)
+            if op is not None:
+                ops.append(op)
+    return ops
+
+
+def _parse_symop_triplet(parts):
+    """One "x,-y,z+1/2" triplet as (R, t); None if it will not parse."""
+    R = np.zeros((3, 3))
+    t = np.zeros(3)
+    axes = {'x': 0, 'y': 1, 'z': 2}
+    for row, expr in enumerate(parts):
+        s = expr.replace(' ', '').lower()
+        if not s:
+            return None
+        # Split into signed terms without losing the sign of the first one.
+        for term in re.findall(r'[+-]?[^+-]+', s):
+            sign = -1.0 if term.startswith('-') else 1.0
+            body = term.lstrip('+-')
+            if not body:
+                return None
+            axis = next((a for a in axes if a in body), None)
+            if axis is not None:
+                coeff = body.replace(axis, '')
+                if coeff in ('', '*'):
+                    factor = 1.0
+                elif coeff.startswith('*'):
+                    factor = _symop_number(coeff[1:])
+                else:
+                    factor = _symop_number(coeff)
+                if factor is None:
+                    return None
+                R[row, axes[axis]] += sign * factor
+            else:
+                value = _symop_number(body)
+                if value is None:
+                    return None
+                t[row] += sign * value
+    return R, t
+
+
+def _symop_number(text):
+    """A CIF symmetry-operation number: "1/2", "0.25", "3"."""
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        if '/' in text:
+            num, den = text.split('/', 1)
+            return float(num) / float(den)
+        return float(text)
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def site_symmetry_constraints(ops, xyz, tol=2e-3):
+    """How the space group constrains one atomic position.
+
+    A site sitting on a symmetry element cannot move freely: in rutile the
+    oxygen at (x, x, 0) has y tied to x and z pinned at zero, and refining x
+    and y as two independent parameters would break the very symmetry the
+    space group asserts. This works that out from the operations themselves
+    rather than from a table of Wyckoff positions, so it holds for any group
+    and any setting the CIF happens to use.
+
+    The site's own symmetry group is the set of operations mapping it back
+    onto itself (modulo a lattice translation). Averaging their rotation
+    parts gives the projector onto the displacements that preserve the site;
+    its image is the space of genuinely free directions. Reducing that basis
+    picks one coordinate per free direction as the parameter, leaving every
+    other coordinate either pinned to its present value or an exact affine
+    function of the chosen ones.
+
+    Returns a list of three entries, one per coordinate, each being either
+        ('fixed', value)
+        ('free',  value)                      -- this coordinate is a parameter
+        ('tied',  offset, [(coeff, axis)...]) -- = offset + sum(coeff * axis)
+    with axis indices referring to the coordinates marked 'free'.
+    """
+    xyz = np.asarray(xyz, dtype=float)
+    if not ops:
+        return [('free', float(v)) for v in xyz]
+
+    stabiliser = []
+    for R, t in ops:
+        delta = (R @ xyz + t) - xyz
+        if np.allclose(delta, np.round(delta), atol=tol):
+            stabiliser.append(R)
+    if not stabiliser:
+        return [('free', float(v)) for v in xyz]
+
+    P = np.mean(np.stack(stabiliser), axis=0)
+    # Image of the projector: the directions the site may move along.
+    u, s, _ = np.linalg.svd(P)
+    rank = int(np.sum(s > 1e-6))
+    if rank == 0:
+        return [('fixed', float(v)) for v in xyz]
+    B = u[:, :rank]
+
+    # Choose, as the free parameters, actual coordinates rather than abstract
+    # directions: pivot on the largest component so the choice is stable.
+    pivots = []
+    work = B.copy()
+    for col in range(rank):
+        # Largest component wins; ties go to the earliest axis, so a site at
+        # (x, x, 0) comes out as x free and y tied to it, the way it is
+        # always written, rather than the other way round.
+        order = sorted(range(3),
+                       key=lambda r: (-round(abs(work[r, col]), 6), r))
+        pivot = next(r for r in order if r not in pivots)
+        pivots.append(int(pivot))
+        # eliminate this pivot row from the remaining columns
+        for other in range(col + 1, rank):
+            factor = work[pivot, other] / work[pivot, col]
+            work[:, other] -= factor * work[:, col]
+    Bp = B[pivots, :]
+    if abs(np.linalg.det(Bp)) < 1e-9:
+        return [('free', float(v)) for v in xyz]
+    C = B @ np.linalg.inv(Bp)          # coordinate i = x0_i + C[i] . (p - x0_p)
+
+    out = []
+    for i in range(3):
+        if i in pivots:
+            out.append(('free', float(xyz[i])))
+            continue
+        coeffs = C[i]
+        if np.allclose(coeffs, 0.0, atol=1e-6):
+            out.append(('fixed', float(xyz[i])))
+            continue
+        terms = []
+        offset = float(xyz[i])
+        for k, pivot in enumerate(pivots):
+            c = float(coeffs[k])
+            if abs(c) < 1e-6:
+                continue
+            frac = Fraction(c).limit_denominator(12)
+            if abs(float(frac) - c) > 1e-4:
+                # Not a clean symmetry relation; leave the coordinate free
+                # rather than writing an approximation into a refinement.
+                return [('free', float(v)) for v in xyz]
+            terms.append((frac, pivot))
+            offset -= float(frac) * float(xyz[pivot])
+        out.append(('tied', offset, terms))
+    return out
 
 
 try:
@@ -403,6 +624,7 @@ except Exception:
 
             # Extract atoms from loop
             atoms = []
+            rejected_rows = []
             in_loop = False
             loop_headers = []
 
@@ -418,7 +640,9 @@ except Exception:
                     loop_headers.append(line_stripped)
                     continue
 
-                if in_loop and line_stripped and not line_stripped.startswith('_'):
+                if (in_loop and line_stripped
+                        and not line_stripped.startswith('_')
+                        and not line_stripped.startswith('#')):
                     if loop_headers:
                         has_label = any('_atom_site_label' in h for h in loop_headers)
                         has_x = any('_atom_site_fract_x' in h for h in loop_headers)
@@ -476,14 +700,20 @@ except Exception:
                                 z_val = float(z.split('(')[0])
                                 occ_val = float(occ.split('(')[0]) if occ else 1.0
 
-                                atoms.append({
-                                    'label': str(label).strip(),
-                                    'type': str(type_symbol).strip(),
-                                    'x': x_val,
-                                    'y': y_val,
-                                    'z': z_val,
-                                    'occ': occ_val
-                                })
+                                reason = implausible_atom_row(
+                                    label, type_symbol, x_val, y_val, z_val, occ_val)
+                                if reason:
+                                    rejected_rows.append(
+                                        f"{str(label).strip()[:20]} ({reason})")
+                                else:
+                                    atoms.append({
+                                        'label': str(label).strip(),
+                                        'type': str(type_symbol).strip(),
+                                        'x': x_val,
+                                        'y': y_val,
+                                        'z': z_val,
+                                        'occ': occ_val
+                                    })
                             except Exception:
                                 continue
 
@@ -660,13 +890,87 @@ except Exception:
 
             lines_out.append("    MVW(0, 0, 0)")
             lines_out.append("")
+            # TOPAS needs the "!" glued to the parameter name -- "prm ! name"
+            # does not declare anything, and a macro cannot supply the glue
+            # because substitution happens on whole tokens (both were tried
+            # against TOPAS 8 and both fail). So each free coordinate carries
+            # its own "!" and is released on its own line. The macro is kept
+            # because the file may be edited by hand around it.
             lines_out.append(f"    macro ref{phase_id} {{ }}")
+
+            sym_ops = cif_symmetry_operations(cif_txt)
+            prm_lines = []
+
+            def coordinate_fields(atom, label):
+                """The x/y/z fields for one site, honouring its site symmetry.
+
+                A coordinate the space group pins stays pinned; one it ties to
+                another is written as an expression in that other; only a
+                genuinely free one becomes a parameter of its own. Writing
+                three independent parameters for a site at (x, x, 0), as this
+                did before, lets a refinement walk out of the symmetry the
+                space group asserts.
+                """
+                axis_names = ("x", "y", "z")
+                if not sym_ops:
+                    # No operations in the CIF, so nothing can be asserted
+                    # about site symmetry: every coordinate that does not sit
+                    # on an obviously special value becomes a parameter of its
+                    # own. Same parameter form as the constrained case, so the
+                    # macro means one thing throughout the file.
+                    safe = re.sub(r"[^A-Za-z0-9]", "", label) or "site"
+                    fields = []
+                    for i, axis in enumerate(axis_names):
+                        value = atom[axis]
+                        if is_special_position(value):
+                            fields.append(format_special_coord(value))
+                        else:
+                            name = f"{axis}{safe}_{phase_id}"
+                            prm_lines.append(
+                                f"    prm !{name} {value:.6f}")
+                            fields.append(f"={name};")
+                    return tuple(fields)
+
+                constraints = site_symmetry_constraints(
+                    sym_ops, (atom["x"], atom["y"], atom["z"]))
+                safe = re.sub(r"[^A-Za-z0-9]", "", label) or "site"
+                names = {}
+                for i, entry in enumerate(constraints):
+                    if entry[0] == "free":
+                        names[i] = f"{axis_names[i]}{safe}_{phase_id}"
+
+                fields = []
+                for i, entry in enumerate(constraints):
+                    if entry[0] == "fixed":
+                        fields.append(format_special_coord(entry[1])
+                                      if is_special_position(entry[1])
+                                      else f"={entry[1]:.6f};")
+                    elif entry[0] == "free":
+                        prm_lines.append(
+                            f"    prm !{names[i]} {entry[1]:.6f}")
+                        fields.append(f"={names[i]};")
+                    else:
+                        _, offset, terms = entry
+                        expr = ""
+                        if abs(offset) > 1e-6:
+                            frac = Fraction(offset).limit_denominator(12)
+                            expr += (str(frac) if abs(float(frac) - offset) < 1e-6
+                                     else f"{offset:.6f}")
+                        for coeff, pivot in terms:
+                            name = names[pivot]
+                            sign = "-" if coeff < 0 else ("+" if expr else "")
+                            mag = abs(coeff)
+                            expr += (f"{sign}{name}" if mag == 1
+                                     else f"{sign}{mag}*{name}")
+                        fields.append(f"={expr};")
+                return tuple(fields)
 
             # Add atoms (only asymmetric unit)
             if atoms:
                 element_counts = {}
                 unique_atoms = []
                 seen_positions = set()
+                site_lines = []
 
                 for atom in atoms:
                     pos_key = (round(atom['x'], 4), round(atom['y'], 4), round(atom['z'], 4))
@@ -675,7 +979,7 @@ except Exception:
                     seen_positions.add(pos_key)
                     unique_atoms.append(atom)
 
-                for atom in unique_atoms[:5]:
+                for atom in unique_atoms:
                     element, charge = extract_element_charge(atom['type'])
                     if not element:
                         label_match = re.match(r'^([A-Z][a-z]*)', atom['label'])
@@ -689,20 +993,44 @@ except Exception:
                     else:
                         type_symbol = element
 
-                    x_str = format_coordinate(atom['x'], f"ref{phase_id}")
-                    y_str = format_coordinate(atom['y'], f"ref{phase_id}")
-                    z_str = format_coordinate(atom['z'], f"ref{phase_id}")
-
                     if element not in element_counts:
                         element_counts[element] = 0
                     element_counts[element] += 1
                     label = f"{element}{element_counts[element]}"
 
-                    lines_out.append(
-                        f"    site {label:<8} x {x_str:<12} y {y_str:<12} z {z_str:<12} occ {type_symbol} {atom['occ']:.4f} beq 1"
+                    # Name the parameters after the site as written below, not
+                    # after the CIF's own label: the two need not agree, and a
+                    # reader matching "xO1_1" to "site O1" should not have to
+                    # know that.
+                    x_str, y_str, z_str = coordinate_fields(atom, label)
+
+                    site_lines.append(
+                        f"    site {label:<8} num_posns 0  x {x_str:<14} y {y_str:<14} z {z_str:<14} occ {type_symbol} {atom['occ']:.4f} beq 1"
                     )
+
+                # Parameters first: TOPAS resolves a name only once it has been
+                # declared, and the site lines below refer to these.
+                if rejected_rows:
+                    lines_out.append(
+                        "    'Rows of this CIF's atom-site loop that were not read as atoms:")
+                    for row in rejected_rows:
+                        lines_out.append(f"    '   {row}")
+                if prm_lines:
+                    lines_out.append(
+                        "    'Free positional parameters, one per degree of freedom the")
+                    lines_out.append(
+                        "    'space group actually leaves. Coordinates it pins are written")
+                    lines_out.append(
+                        "    'as constants and coordinates it ties are written as expressions,")
+                    lines_out.append(
+                        "    'so refining these cannot break the site symmetry.")
+                    lines_out.append(
+                        "    'Delete a \"!\" to let that coordinate refine.")
+                    lines_out.extend(prm_lines)
+                    lines_out.append("")
+                lines_out.extend(site_lines)
             else:
-                lines_out.append("    site Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1")
+                lines_out.append("    site Atom1  num_posns 0  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1")
                 lines_out.append("    ' WARNING: No atoms could be extracted from CIF")
 
             return "\n".join(lines_out)
@@ -8914,9 +9242,14 @@ class XRDOriginPro(QMainWindow):
         self.search_match_worker.start()
 
     def plot_selected_phase(self):
-        """Plot the selected phase from search results."""
+        """Plot the selected phase from search results.
+
+        With nothing selected the preview has to go: returning early instead
+        left the last phase's sticks drawn over the pattern with no row
+        highlighted to explain them, so they read as a confirmed phase."""
         selected_items = self.table_matches.selectedItems()
         if not selected_items:
+            self.clear_peak_overlay()
             return
         phase_name = self.table_matches.item(selected_items[0].row(), 0).text()
         self._plot_phase_from_memory(phase_name)
@@ -9999,7 +10332,7 @@ class XRDOriginPro(QMainWindow):
                             f.write(f"\t\tCubic(lpa{i} 5.000000)\n")
                             f.write("\t\tMVW(0, 0, 0)\n")
                             f.write(f"\t\tmacro ref{i} {{ }}\n")
-                            f.write("\t\tsite Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n")
+                            f.write("\t\tsite Atom1  num_posns 0  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n")
                             f.write("\n")
                     else:
                         missing_cifs.append(f"{name} (COD {cid})")
@@ -10008,7 +10341,7 @@ class XRDOriginPro(QMainWindow):
                         f.write(f"\t\tCubic(lpa{i} 5.000000)\n")
                         f.write("\t\tMVW(0, 0, 0)\n")
                         f.write(f"\t\tmacro ref{i} {{ }}\n")
-                        f.write("\t\tsite Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n")
+                        f.write("\t\tsite Atom1  num_posns 0  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n")
                         f.write("\n")
 
                     f.write("    scale @ 0.0001\n")
@@ -11684,10 +12017,15 @@ class XRDOriginPro(QMainWindow):
             return
         self._matches_autosizing = True
         try:
-            self.table_matches.setColumnWidth(1, 95)
-            self.table_matches.setColumnWidth(2, 70)
-            rest = self.table_matches.viewport().width() - 95 - 70
-            self.table_matches.setColumnWidth(0, max(120, rest))
+            total = self.table_matches.viewport().width()
+            # Widening the panel widens all three, not just the names: the
+            # numeric columns take a share of the new space up to the point
+            # where more of it only adds white space around a percentage.
+            score = int(min(170, max(95, total * 0.18)))
+            cell = int(min(140, max(70, total * 0.14)))
+            self.table_matches.setColumnWidth(1, score)
+            self.table_matches.setColumnWidth(2, cell)
+            self.table_matches.setColumnWidth(0, max(120, total - score - cell))
         finally:
             self._matches_autosizing = False
 

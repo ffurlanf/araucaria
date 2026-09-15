@@ -124,9 +124,10 @@ the cell, the sites and their occupancies straight from the CIF:
 STR(R-3cH, "Al2O3")
     Hexagonal(lpa1 4.760500, lpc1 12.995600)
     MVW(0, 0, 0)
-    macro ref1 { }
-    site Al1      x =0;  y =0;  z ref1 0.352160  occ Al+3 1.0000 beq 1
-    site O1       x ref1 0.306680  y =0;  z =1/4;  occ O-2 1.0000 beq 1
+    prm !zAl1_1 0.352160
+    prm !xO1_1 0.306680
+    site Al1  num_posns 0  x =0;        y =0;   z =zAl1_1;  occ Al+3 1.0000 beq 1
+    site O1   num_posns 0  x =xO1_1;    y =0;   z =1/4;     occ O-2 1.0000 beq 1
     scale @ 0.0001
     LVol_FWHM_CS_G_L(1, 100, 0.89, 100, csgc1, 100, cslc1, 100)
     e0_from_Strain( 0.001, sgc1, 0.001, slc1, 0.001)
@@ -134,16 +135,31 @@ STR(R-3cH, "Al2O3")
 
 Three things to notice:
 
-**The `ref1` macro is empty.** Coordinates carry a `ref1` marker where they are
-free by symmetry, but the macro refines nothing until you put something in it.
-That is deliberate: turning every free coordinate loose from the first cycle is
-how a refinement diverges.
+**Every coordinate is either a constant or a named parameter, and the space
+group decides which.** Corundum's aluminium sits at (0, 0, z): the first two
+coordinates are pinned, the third is a parameter. Its oxygen sits at
+(x, 0, ¼): only the first is free. Nothing here can drift off its symmetry
+element, because the coordinates that are not free are not parameters at all.
+Where symmetry ties two coordinates together — rutile's oxygen at (x, x, 0) —
+both read from the same parameter, so refining it moves them together:
+
+```
+    prm !xO1_2 0.306000
+    site O1   num_posns 0  x =xO1_2;  y =xO1_2;  z =0;  occ O 1.0000 beq 1
+```
+
+The `!` means fixed, so nothing positional refines until you delete one. That
+is deliberate: turning every free coordinate loose from the first cycle is how
+a refinement diverges. `num_posns 0` asks TOPAS to fill in each site's
+multiplicity, which it writes back into the file — useful the moment you start
+refining occupancies and want a stoichiometry you can read.
 
 **The instrument section is a fundamental-parameters description**, with a
 monochromator, a goniometer radius, axial divergence and a slit width, rather
 than an empirical profile function. It describes one particular diffractometer
 — the transmission Cu Kα₁ Ge(111) instrument these example data came from.
-**Check it against yours** before believing any width the refinement reports;
+The file says so itself, in a comment above the block. **Check it against
+yours** before believing any width the refinement reports;
 on a different machine the radius, the slit lengths and the monochromator angle
 all change.
 
