@@ -176,7 +176,7 @@ A fast, simple lookup separate from full search-match — useful when you alread
 
 ![The RIR table filled from the phases' own crystal structures.][image-5]
 
-*I/Ic computed from each structure — 3.721, 0.999 and 4.875 — paired with the integrated intensity of the line each value refers to. The recovered composition, 30.9 / 35.4 / 33.8 %, is within about two points of the nominal 33.3 % with nothing entered by hand.*
+*I/Ic computed from each structure — 0.994, 3.589 and 4.790 — paired with the integrated intensity of the line each value refers to. The recovered composition, 34.9 / 31.4 / 33.7 %, is within two points of the nominal 33.3 % with nothing entered by hand. Corundum reads 0.994 rather than exactly 1.000 because this COD entry reports no atomic displacement parameters; the scale itself is set by a corundum standard built into the program, so it is the same whatever database the phase was matched against, and it cancels out of the weights.*
 
 - **Load Confirmed Phases for RIR Quant** — fills the table with one row per confirmed phase, auto-estimating each phase's experimental intensity from its strongest matching peak (default RIR = 1.00).
 - **Compute RIR from Structures** — calculates each phase's I/Ic from its own deposited crystal structure and writes it into the table, together with the integrated intensity of the line the value refers to. Nothing has to be looked up, and phases with no tabulated RIR are covered like any other.

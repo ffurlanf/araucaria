@@ -9777,7 +9777,7 @@ class XRDOriginPro(QMainWindow):
     # ============================================================
 
     @staticmethod
-    def _cif_debye_waller(cif_txt, structure, default_B=0.5):
+    def _cif_debye_waller(cif_txt, structure, default_B=0.30):
         """Per-element isotropic B from the CIF, falling back to `default_B`.
 
         Not an optional refinement. Without any thermal damping the
@@ -9787,6 +9787,20 @@ class XRDOriginPro(QMainWindow):
         calculation picks the reflection at 57.48 degrees, while the measured
         pattern of a real corundum-bearing mixture puts 43.34 degrees clearly
         strongest (100 against 82). A modest B resolves it correctly.
+
+        The fallback is of the same magnitude as the displacement parameters
+        of the corundum standard the RIR scale is defined against (0.19 and
+        0.23 A^2, see CORUNDUM_STANDARD). That matters more than its exact
+        value: when a structure reporting nothing is compared against a
+        reference carrying real parameters, the two sides are damped
+        differently and the ratio picks up several per cent that has nothing
+        to do with either structure -- a corundum entry with no reported
+        parameters read 0.972 against the standard at the previous fallback
+        of 0.5, and reads 0.994 at this one. It is also consistent with what
+        powder refinement of these materials returns: on the mixtures of
+        Section 3 the refined values run from 0.18 to 0.86, with the oxides
+        at the lower end. A phase whose CIF does report its own parameters is
+        unaffected by this number.
         """
         found = {}
         try:
@@ -9997,48 +10011,73 @@ class XRDOriginPro(QMainWindow):
             msg += "\n\nNot computed:\n" + "\n".join(f"    {n}: {why}" for n, why in skipped)
         QMessageBox.information(self, "RIR from Structures", msg)
 
+    # The corundum that defines the RIR scale is a property of the method,
+    # not of the user's database. Picking it from the database -- the first
+    # Al2O3 entry whose cell looked like corundum -- made the scale depend on
+    # row order and on what each depositor happened to report: the entry it
+    # met first carried no displacement parameters and fell back to the
+    # default B, so a confirmed corundum that did carry them came out at
+    # 1.048 instead of 1. These are alpha-Al2O3 in R-3c at room temperature,
+    # agreeing with the deposited determinations to within 0.05% in cell and
+    # 0.0002 in the free coordinates, with isotropic displacement parameters
+    # of 0.19 and 0.23 A^2.
+    CORUNDUM_STANDARD = {
+        "a": 4.75870, "c": 12.99290,
+        "z_Al": 0.35216, "x_O": 0.30624,
+        "B": {"Al": 0.19, "O": 0.23},
+    }
+
     def _corundum_rir_reference(self, wavelength):
-        """The corundum numerator that defines the RIR scale, or None."""
+        """The corundum numerator that defines the RIR scale.
+
+        Computed from the built-in standard above, so that the same phase
+        measured on the same instrument yields the same I/Ic whatever
+        database it was matched against. Note what this number does and does
+        not affect: it scales every phase's RIR alike, so it cancels out of
+        the normalised weight fractions entirely -- changing it moves the
+        reported I/Ic values, not the composition.
+        """
         cached = getattr(self, "_rir_ref_cache", {}).get(wavelength)
         if cached:
             return cached
-        for db in self.db_paths:
-            try:
-                conn = sqlite3.connect(db)
-                try:
-                    conn.execute("PRAGMA query_only = ON")
-                    cur = conn.cursor()
-                    cur.execute("PRAGMA table_info(id)")
-                    cols = [c[1].lower() for c in cur.fetchall()]
-                    if "cif" not in cols:
-                        continue
-                    cur.execute(
-                        "SELECT cif FROM id WHERE replace(chemical_formula,' ','')='Al2O3' "
-                        "AND cif IS NOT NULL LIMIT 40")
-                    for (cif,) in cur.fetchall():
-                        try:
-                            got = self.rir_from_cif(cif, wavelength)
-                        except Exception:
-                            continue
-                        if not got:
-                            continue
-                        # Corundum, not one of the other Al2O3 polymorphs: the
-                        # rhombohedral cell is close to 255 cubic angstroms.
-                        from pymatgen.core import Structure as _S
-                        try:
-                            vol = _S.from_str(cif, fmt="cif").volume
-                        except Exception:
-                            continue
-                        if 250.0 <= vol <= 260.0:
-                            if not hasattr(self, "_rir_ref_cache"):
-                                self._rir_ref_cache = {}
-                            self._rir_ref_cache[wavelength] = got[0]
-                            return got[0]
-                finally:
-                    conn.close()
-            except Exception:
-                continue
-        return None
+        try:
+            from pymatgen.core import Lattice as _Lattice, Structure as _Structure
+            from pymatgen.analysis.diffraction.xrd import (
+                WAVELENGTHS as _WAVELENGTHS, XRDCalculator as _XRD)
+            spec = self.CORUNDUM_STANDARD
+            st = _Structure.from_spacegroup(
+                "R-3c", _Lattice.hexagonal(spec["a"], spec["c"]),
+                ["Al", "O"],
+                [[0.0, 0.0, spec["z_Al"]], [spec["x_O"], 0.0, 0.25]])
+            pattern = _XRD(wavelength=wavelength,
+                           debye_waller_factors=spec["B"]).get_pattern(
+                st, scaled=False, two_theta_range=(5, 90))
+            if len(pattern.y) == 0:
+                return None
+            mass = sum(sp.atomic_mass * amt for sp, amt in st.composition.items())
+            # Pinned to corundum's (113), d = 2.0855 A: that is the line a
+            # measured corundum pattern shows strongest, and the line the
+            # I/Ic convention is built on. Taking the calculated maximum
+            # instead puts the scale on a knife edge -- with these
+            # displacement parameters the (116) at 57.5 degrees computes
+            # 0.2% above the (113), reversing an ordering that the
+            # measurement puts at 100 against 90.
+            d_113 = 2.0855
+            # The callers name the radiation ("CuKa1"), which pymatgen
+            # understands but arithmetic does not.
+            lam = (_WAVELENGTHS[wavelength] if isinstance(wavelength, str)
+                   else float(wavelength))
+            d_vals = lam / (2.0 * np.sin(np.radians(pattern.x) / 2.0))
+            k = int(np.argmin(np.abs(d_vals - d_113)))
+            if abs(d_vals[k] - d_113) > 0.01:
+                k = int(np.argmax(pattern.y))
+            value = float(pattern.y[k]) / (st.volume * mass)
+        except Exception:
+            return None
+        if not hasattr(self, "_rir_ref_cache"):
+            self._rir_ref_cache = {}
+        self._rir_ref_cache[wavelength] = value
+        return value
 
     def load_rir_phases(self):
         """Load confirmed phases into RIR table."""

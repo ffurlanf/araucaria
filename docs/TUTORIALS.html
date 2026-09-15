@@ -713,8 +713,8 @@ areas</strong>. That is not a refinement, it is a correction: I/Ic is defined on
 integrated intensities, and pairing a computed ratio with a peak height is
 wrong in a way that gets worse the more a phase is broadened. On this mixture
 the halite is hand-ground and carries microstrain, so the same area arrives as
-a lower peak; using heights puts the composition 6.2 points from nominal where
-areas land within 1.6.</p>
+a lower peak; using heights puts the composition 5.8 points from nominal where
+areas land within 1.9.</p>
 <p>The table then reads:</p>
 <table>
 <thead>
@@ -729,31 +729,40 @@ areas land within 1.6.</p>
 <tr>
 <td>Al₂O₃</td>
 <td>715.5</td>
-<td><strong>1.001</strong></td>
-<td>35.25%</td>
+<td><strong>0.994</strong></td>
+<td>34.87%</td>
 </tr>
 <tr>
 <td>Rutile — TiO₂</td>
 <td>2325.3</td>
-<td>3.699</td>
-<td>31.00%</td>
+<td>3.589</td>
+<td>31.39%</td>
 </tr>
 <tr>
 <td>Halite — NaCl</td>
 <td>3335.4</td>
-<td>4.875</td>
+<td>4.790</td>
 <td>33.74%</td>
 </tr>
 </tbody>
 </table>
 <p>against 33.3% each by preparation.</p>
 <h3>Step 3 — Use the built-in check</h3>
-<p><strong>Corundum comes out at 1.001.</strong> By definition it is 1.000, and the corundum
-here is a different COD entry from the one used as the internal reference. That
-those two agree to a thousandth is a free check that the whole calculation —
+<p><strong>Corundum comes out at 0.994.</strong> By definition it is 1.000: the scale is set
+by a corundum standard built into the program — cell, coordinates and
+displacement parameters of α-Al₂O₃ at room temperature — so that the same
+phase gives the same I/Ic whatever database it was matched against. The 0.994
+is the corundum <em>entry you confirmed</em> measured against that standard, and it
+agreeing to within half a percent is a free check that the whole calculation —
 structure factors, multiplicities, Lorentz-polarisation, cell volumes — is
-behaving. If you ever see corundum come out at, say, 0.94, do not trust the
-other rows either.</p>
+behaving.</p>
+<p>A few per cent is normal here and tells you something specific: this COD entry
+reports no atomic displacement parameters, so the calculation falls back to a
+generic value instead of the entry&rsquo;s own. An entry that does report them lands
+closer. What would be worth stopping for is a gross deviation — 0.8, or 1.3 —
+which means the structure being read is not the one you think it is. Note that
+this row does not affect the composition at all: the standard divides every
+phase&rsquo;s I/Ic alike, so it cancels in the normalisation.</p>
 <h3>Step 4 — Know what you have</h3>
 <p>Three phases within 2 points of a 1:1:1 preparation is a good semi-quantitative
 result, and it took two clicks. But it is semi-quantitative, and the reasons

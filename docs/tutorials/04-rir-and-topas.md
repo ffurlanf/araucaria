@@ -43,27 +43,37 @@ areas**. That is not a refinement, it is a correction: I/Ic is defined on
 integrated intensities, and pairing a computed ratio with a peak height is
 wrong in a way that gets worse the more a phase is broadened. On this mixture
 the halite is hand-ground and carries microstrain, so the same area arrives as
-a lower peak; using heights puts the composition 6.2 points from nominal where
-areas land within 1.6.
+a lower peak; using heights puts the composition 5.8 points from nominal where
+areas land within 1.9.
 
 The table then reads:
 
 | phase | intensity | RIR | weight |
 |---|---|---|---|
-| Al₂O₃ | 715.5 | **1.001** | 35.25% |
-| Rutile — TiO₂ | 2325.3 | 3.699 | 31.00% |
-| Halite — NaCl | 3335.4 | 4.875 | 33.74% |
+| Al₂O₃ | 715.5 | **0.994** | 34.87% |
+| Rutile — TiO₂ | 2325.3 | 3.589 | 31.39% |
+| Halite — NaCl | 3335.4 | 4.790 | 33.74% |
 
 against 33.3% each by preparation.
 
 ### Step 3 — Use the built-in check
 
-**Corundum comes out at 1.001.** By definition it is 1.000, and the corundum
-here is a different COD entry from the one used as the internal reference. That
-those two agree to a thousandth is a free check that the whole calculation —
+**Corundum comes out at 0.994.** By definition it is 1.000: the scale is set
+by a corundum standard built into the program — cell, coordinates and
+displacement parameters of α-Al₂O₃ at room temperature — so that the same
+phase gives the same I/Ic whatever database it was matched against. The 0.994
+is the corundum *entry you confirmed* measured against that standard, and it
+agreeing to within half a percent is a free check that the whole calculation —
 structure factors, multiplicities, Lorentz-polarisation, cell volumes — is
-behaving. If you ever see corundum come out at, say, 0.94, do not trust the
-other rows either.
+behaving.
+
+A few per cent is normal here and tells you something specific: this COD entry
+reports no atomic displacement parameters, so the calculation falls back to a
+generic value instead of the entry's own. An entry that does report them lands
+closer. What would be worth stopping for is a gross deviation — 0.8, or 1.3 —
+which means the structure being read is not the one you think it is. Note that
+this row does not affect the composition at all: the standard divides every
+phase's I/Ic alike, so it cancels in the normalisation.
 
 ### Step 4 — Know what you have
 
