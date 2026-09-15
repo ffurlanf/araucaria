@@ -150,10 +150,14 @@ try:
     from xrd_pro_final_3 import parse_cif_for_topas
 except Exception:
     # Replace the ENTIRE parse_cif_for_topas function with this complete version
-    def parse_cif_for_topas(cif_txt, phase_id=1):
+    def parse_cif_for_topas(cif_txt, phase_id=1, phase_name=None):
         """
         Convert a CIF text block into a complete TOPAS STR phase definition.
         Parses CIF text directly to extract atoms, space group, and cell parameters.
+
+        phase_name, when given, names the phase in the STR line instead of the
+        formula read from the CIF -- this is how a phase the user renamed in
+        the confirmed list reaches the refinement under the name they chose.
         """
         import re
 
@@ -636,7 +640,7 @@ except Exception:
             # Build output lines
             lines_out = []
             sg = sg.replace(':', '')  # TOPAS rejects the CIF ":H"/":R" setting-suffix notation (e.g. "R-3c:H" must be "R-3cH")
-            lines_out.append(f"STR({sg}, \"{formula}\")")
+            lines_out.append(f"STR({sg}, \"{phase_name or formula}\")")
 
             if is_cubic:
                 lines_out.append(f"    Cubic(lpa{phase_id} {a:.6f})")
@@ -5498,9 +5502,45 @@ class XRDOriginPro(QMainWindow):
 
         self.table_matches = QTableWidget(0, 3)
         self.table_matches.setHorizontalHeaderLabels(["Candidate Phases", "Match Score", "Cell"])
-        self.table_matches.setColumnWidth(0, 300)
-        self.table_matches.setColumnWidth(1, 90)
-        self.table_matches.horizontalHeader().setStretchLastSection(True)
+        # The two numeric columns are the whole point of the table, and a
+        # fixed 300 px name column pushed them off the right edge of the
+        # panel at ordinary window widths -- reachable only by scrolling
+        # sideways, so in practice invisible. Let the name column absorb
+        # whatever width is left (Qt elides a long name with an ellipsis)
+        # and pin the numbers to their own modest widths, so Match Score and
+        # Cell are always on screen however narrow the panel gets.
+        # Every section stays Interactive so the dividers can still be
+        # dragged -- a long "Mineral - Formula [ID nnnnnnn]" often needs more
+        # room than the default. The widths are merely chosen for you: the
+        # numbers keep theirs and the name column takes the rest, recomputed
+        # whenever the panel changes size, until you drag a divider yourself,
+        # after which your widths stand.
+        matches_header = self.table_matches.horizontalHeader()
+        matches_header.setStretchLastSection(False)
+        matches_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        matches_header.setMinimumSectionSize(55)
+        self._matches_cols_user_sized = False
+        self._matches_autosizing = False
+        matches_header.sectionResized.connect(self._on_matches_section_resized)
+        self.table_matches.viewport().installEventFilter(self)
+        self._autosize_matches_columns()
+        # Neither number explains itself, so the header says what it is.
+        self.table_matches.horizontalHeaderItem(1).setToolTip(
+            "How well the candidate fits: agreement in position and in intensity "
+            "of the matched lines, how much of the candidate's own intensity and "
+            "of your pattern each accounts for, less penalties for strong lines "
+            "predicted but absent and for strong peaks left unexplained, and "
+            "corrected for the matches expected by chance.\n\n"
+            "A ranking device, not a probability. Compare candidates within one "
+            "search; scores from searches with different peak sets are not "
+            "comparable.")
+        self.table_matches.horizontalHeaderItem(2).setToolTip(
+            "Uniform cell scaling refined for this candidate: "
+            "d(sample) = s × d(reference), shown as (s − 1) in per cent.\n\n"
+            "Small values sharing one sign across several phases usually mean a "
+            "common instrumental offset. A large value means the entry only fits "
+            "after a substantial adjustment, which is weaker evidence than the "
+            "score alone suggests.")
         self.table_matches.setAutoScroll(False)
         self.table_matches.itemSelectionChanged.connect(self.plot_selected_phase)
         self.table_matches.itemSelectionChanged.connect(self._update_phase_preview)
@@ -9024,13 +9064,36 @@ class XRDOriginPro(QMainWindow):
             for phase in self.confirmed_phases:
                 if phase["name"] == identity_key:
                     phase["display_label"] = item.text()
+                    self._sync_rir_phase_label(phase)
                     self.update_plot()
                     return
         # Fallback for the (currently unreachable) case of no UserRole data.
         row = self.list_confirmed.row(item)
         if 0 <= row < len(self.confirmed_phases):
-            self.confirmed_phases[row]["display_label"] = item.text()
+            phase = self.confirmed_phases[row]
+            phase["display_label"] = item.text()
+            self._sync_rir_phase_label(phase)
             self.update_plot()
+
+    def _sync_rir_phase_label(self, phase):
+        """Carry a renamed phase's label into an already-loaded RIR table.
+
+        The RIR table is filled from confirmed_phases when the user loads it,
+        so a rename afterwards would otherwise leave the original
+        search-match name sitting in the Phase Name column while the plot and
+        the confirmed list show the new one. Only the displayed text changes:
+        nothing downstream reads that column, and the quantification keys on
+        the phase itself."""
+        label = (phase.get("display_label") or phase["name"])[:35]
+        for r in range(self.table_rir.rowCount()):
+            it = self.table_rir.item(r, 0)
+            if it is not None and it.data(Qt.ItemDataRole.UserRole) == phase["name"]:
+                was_blocked = self.table_rir.signalsBlocked()
+                # cellChanged recomputes the weights; renaming must not.
+                self.table_rir.blockSignals(True)
+                it.setText(label)
+                self.table_rir.blockSignals(was_blocked)
+                return
 
     def _start_hkl_lookup(self, cod_id):
         """Kick off a background HklLookupWorker for a newly confirmed phase,
@@ -9657,7 +9720,11 @@ class XRDOriginPro(QMainWindow):
         for phase in self.confirmed_phases:
             r = self.table_rir.rowCount()
             self.table_rir.insertRow(r)
-            it_name = QTableWidgetItem(phase["name"][:35])
+            it_name = QTableWidgetItem((phase.get("display_label") or phase["name"])[:35])
+            # Key the row to the phase's identity, not to its position, so a
+            # later rename can find its row without assuming the table and
+            # confirmed_phases stayed in step.
+            it_name.setData(Qt.ItemDataRole.UserRole, phase["name"])
             it_name.setFlags(Qt.ItemFlag.ItemIsEnabled)
             it_name.setBackground(QColor("#F5F5F5"))
             exp_int = 100.0
@@ -9793,7 +9860,9 @@ class XRDOriginPro(QMainWindow):
                 # Header
                 f.write("'Input file for Rietveld Refinement\n")
                 f.write(f"'Created {dt.now().strftime('%d-%b-%Y')} by XRD Pro\n")
-                f.write(f"'Phases found: {', '.join([p['name'] for p in self.confirmed_phases])}\n")
+                f.write(f"'Phases found: "
+                        + ', '.join(p.get('display_label') or p['name']
+                                    for p in self.confirmed_phases) + "\n")
                 f.write("r_wp 0\nr_exp 0\nr_p 0\n")
                 f.write("weighted_Durbin_Watson 0\n")
                 f.write("gof 0\n\n")
@@ -9812,7 +9881,22 @@ class XRDOriginPro(QMainWindow):
                 f.write("\tx_calculation_step = Yobs_dx_at(Xo); convolution_step 4\n")
                 f.write("\tbkg @\n    0\n    0\n    0\n    0\n    0\n    0\n\t\n")
 
-                # Radiation settings
+                # Radiation settings.
+                #
+                # These are a description of one real diffractometer, not
+                # defaults: the exported file would otherwise hand every
+                # user this laboratory's geometry wearing the face of a
+                # sensible starting value. The banner below says so inside
+                # the .inp itself, where whoever refines it will see it.
+                f.write("    '--------------------------------------------------------------\n")
+                f.write("    'The instrument block below describes ONE SPECIFIC DIFFRACTOMETER:\n")
+                f.write("    'a transmission geometry, Ge(111) incident-beam monochromator,\n")
+                f.write("    'Mythen 1K detector, 191 mm goniometer radius. Widths refined\n")
+                f.write("    'against it are meaningless on another machine. Check the radius,\n")
+                f.write("    'the monochromator angle, the axial lengths and the slit width\n")
+                f.write("    'against your own instrument before trusting any size or strain\n")
+                f.write("    'this refinement reports.\n")
+                f.write("    '--------------------------------------------------------------\n")
                 if "Cu" in rad:
                     f.write("    'Transmission Cu Ka1 Ge(111) incident beam mono Mythen 1K peak shape\n")
                     f.write("    LP_Factor(!th2_monochromator, 27.26)\n")
@@ -9821,7 +9905,7 @@ class XRDOriginPro(QMainWindow):
                     f.write("    axial_conv\n")
                     f.write("        filament_length 12\n")
                     f.write("        sample_length @ 3\n")
-                    f.write("        receiving_slit_length 3\n")
+                    f.write("        receiving_slit_length 8\n")
                     f.write("        axial_n_beta  30\n")
                     f.write("    Slit_Width(0.05)\n")
                 elif "Mo" in rad:
@@ -9843,7 +9927,7 @@ class XRDOriginPro(QMainWindow):
                     f.write("    axial_conv\n")
                     f.write("        filament_length 12\n")
                     f.write("        sample_length @ 3\n")
-                    f.write("        receiving_slit_length 3\n")
+                    f.write("        receiving_slit_length 8\n")
                     f.write("        axial_n_beta  30\n")
                     f.write("    Slit_Width(0.05)\n")
                 elif "Ag" in rad:
@@ -9892,11 +9976,18 @@ class XRDOriginPro(QMainWindow):
                     if not clean_name:
                         clean_name = f"Phase_{i}"
 
+                    # A phase the user renamed goes into the refinement under
+                    # that name; one left alone keeps whatever the converter
+                    # takes from its CIF, so an untouched export is unchanged.
+                    given_label = re.sub(r'[^a-zA-Z0-9_\s-]', '',
+                                         str(ph.get("display_label") or "")).strip()
+                    str_label = given_label or None
+
                     cif_text = cif_data.get(cid, "") or cif_data.get(str(cid), "")
 
                     if cif_text and 'data_' in cif_text[:2000]:
                         try:
-                            str_content = parse_cif_for_topas(cif_text, i)
+                            str_content = parse_cif_for_topas(cif_text, i, phase_name=str_label)
                             f.write(f"'Structural information from {cid}.cif\n")
                             f.write(str_content)
                             f.write("\n")
@@ -9904,7 +9995,7 @@ class XRDOriginPro(QMainWindow):
                             print(f"Error parsing CIF for {name}: {e}")
                             missing_cifs.append(f"{name} (COD {cid}) - parsing error")
                             f.write(f"'Phase: {name} (COD {cid}) - MINIMAL STRUCTURE\n")
-                            f.write(f"\tSTR(P1:{i}, \"{clean_name}\")\n")
+                            f.write(f"\tSTR(P1:{i}, \"{str_label or clean_name}\")\n")
                             f.write(f"\t\tCubic(lpa{i} 5.000000)\n")
                             f.write("\t\tMVW(0, 0, 0)\n")
                             f.write(f"\t\tmacro ref{i} {{ }}\n")
@@ -9913,7 +10004,7 @@ class XRDOriginPro(QMainWindow):
                     else:
                         missing_cifs.append(f"{name} (COD {cid})")
                         f.write(f"'Phase: {name} (COD {cid}) - NO CIF FOUND\n")
-                        f.write(f"\tSTR(P1:{i}, \"{clean_name}\")\n")
+                        f.write(f"\tSTR(P1:{i}, \"{str_label or clean_name}\")\n")
                         f.write(f"\t\tCubic(lpa{i} 5.000000)\n")
                         f.write("\t\tMVW(0, 0, 0)\n")
                         f.write(f"\t\tmacro ref{i} {{ }}\n")
@@ -11577,9 +11668,41 @@ class XRDOriginPro(QMainWindow):
             self._keep_zoom = True
             self.canvas.draw_idle()
 
+    def _on_matches_section_resized(self, *_):
+        """A drag on a Possible Matches divider hands the widths to the user."""
+        if not self._matches_autosizing:
+            self._matches_cols_user_sized = True
+
+    def _autosize_matches_columns(self):
+        """Fit the Possible Matches columns to the panel.
+
+        Match Score and Cell keep widths just wide enough for their headings
+        and the name column takes whatever is left, so both numbers stay on
+        screen at any panel width. Does nothing once the user has dragged a
+        divider: their choice outlives any later resize."""
+        if getattr(self, "_matches_cols_user_sized", False):
+            return
+        self._matches_autosizing = True
+        try:
+            self.table_matches.setColumnWidth(1, 95)
+            self.table_matches.setColumnWidth(2, 70)
+            rest = self.table_matches.viewport().width() - 95 - 70
+            self.table_matches.setColumnWidth(0, max(120, rest))
+        finally:
+            self._matches_autosizing = False
+
     def eventFilter(self, obj, event):
         """Filter events to capture keyboard events before matplotlib."""
-        if obj == self.canvas and event.type() == event.Type.KeyPress:
+        if (obj is self.table_matches.viewport()
+                and event.type() == event.Type.Resize):
+            self._autosize_matches_columns()
+            return False
+        # The matches table is built before the plot canvas, and its first
+        # resize arrives in between, so the canvas cannot be assumed to exist.
+        canvas = getattr(self, "canvas", None)
+        if canvas is None:
+            return super().eventFilter(obj, event)
+        if obj == canvas and event.type() == event.Type.KeyPress:
             key = event.key()
 
             if key == Qt.Key.Key_Left:
@@ -11597,7 +11720,7 @@ class XRDOriginPro(QMainWindow):
             elif key == Qt.Key.Key_Shift:
                 self._shift_pressed = True
                 return False
-        elif obj == self.canvas and event.type() == event.Type.KeyRelease:
+        elif obj == canvas and event.type() == event.Type.KeyRelease:
             if event.key() == Qt.Key.Key_Shift:
                 self._shift_pressed = False
                 return False

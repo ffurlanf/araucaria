@@ -131,7 +131,11 @@ because everything downstream depends on them:</p>
   then on.</li>
 </ul>
 <h2>Step 2 — Subtract the background</h2>
-<p>Tab 2, <strong>Apply SNIP Background</strong>, then tick <strong>Apply Subtraction to Plot</strong>.</p>
+<p>Tab 2, <strong>Apply SNIP Background</strong>. That one click does three things: it
+estimates the background, switches the fit method to Cubic Spline, and turns
+on <strong>Apply Subtraction to Plot</strong> for you — so the pattern you see from then on
+is the subtracted one. Untick that box if you want the raw pattern back; it
+also governs what peak finding, the RIR intensities and the TOPAS export use.</p>
 <p>SNIP estimates the background by repeatedly replacing each channel with the
 lesser of itself and the mean of two channels equally far to either side. Sharp
 features cannot survive that and are clipped away; broad ones remain. The
@@ -194,12 +198,33 @@ that plateau is fine.</p>
 </table>
 <p>Two of the three phases are first and second, the third is fourth, and one
 stranger sits between them. That is a normal, good result — not a failure.</p>
+<p><strong>Where those two numbers come from.</strong> They are the second and third columns of
+the Possible Matches table, and neither is explained anywhere on screen, so:</p>
+<p>The <strong>score</strong> is one percentage combining five quantities: how closely the
+matched reflections agree in position, how closely they agree in intensity, how
+much of the candidate&rsquo;s own diffracted intensity your peaks account for, how
+much of your pattern the candidate explains, and penalties for strong lines the
+candidate predicts where you measured nothing and for strong peaks of yours it
+leaves unexplained. Coverage is additionally corrected for coincidence, because
+with enough experimental peaks a fixed share of any candidate&rsquo;s reflections
+lands inside some matching window by chance — 28% of them, for a 145-peak
+pattern at a 0.10° tolerance — which would otherwise flatter a high-symmetry
+phase with few lines.</p>
+<p>Two things follow from that, and both matter more than the number itself.
+<strong>It is a ranking device, not a probability</strong>: 48.2% does not mean 48% certain,
+and a correct identification routinely scores in the forties. And <strong>scores are
+not comparable between runs</strong>: extract more peaks and every score falls, since
+each phase then accounts for a smaller share of the pattern. Here, widening the
+peak range from 44 peaks to 55 took corundum from 55.0% to 47.8% without
+changing a thing about the identification. Compare candidates within one list;
+never across two.</p>
 <p><strong>Read the Cell column as well as the score.</strong> It is how much the entry&rsquo;s unit
-cell had to be stretched or squeezed to fit your data. The three real phases
-need +0.03% to +0.05%, all the same sign and size, which is the signature of a
-small shared instrumental offset rather than anything about the phases. The
-interloper needs −0.65%, twenty times more. A candidate that only fits after a
-large adjustment is weaker evidence than its score alone suggests.</p>
+cell had to be stretched or squeezed to fit your data — the search refines one
+uniform scaling per candidate, and reports it as a percentage. The three real
+phases need +0.03% to +0.05%, all the same sign and size, which is the
+signature of a small shared instrumental offset rather than anything about the
+phases. The interloper needs −0.65%, twenty times more. A candidate that only
+fits after a large adjustment is weaker evidence than its score alone suggests.</p>
 <h2>Step 5 — Confirm, one phase at a time</h2>
 <p>Select <strong>Al₂O₃</strong> and click <strong>Confirm Phase</strong>. Three things happen: its
 reflections appear as tick marks under the pattern, the peaks it explains turn
