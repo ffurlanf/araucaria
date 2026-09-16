@@ -3787,12 +3787,24 @@ class AboutDialog(QDialog):
 
     @staticmethod
     def _logo_path():
-        """The laboratory's logo, from a source tree or a packaged build."""
-        base = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
-                else os.path.dirname(os.path.abspath(__file__)))
-        for candidate in (os.path.join(base, "lccem_logo.png"),
-                          os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                       "lccem_logo.png")):
+        """The laboratory's logo, from a source tree or a packaged build.
+
+        PyInstaller does not put bundled data beside the executable on macOS:
+        in a .app it lands in Contents/Resources and Contents/Frameworks,
+        while sys.executable is in Contents/MacOS. Searching only beside the
+        executable found the file when run from source and never in the
+        packaged build, which is the one users get."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        roots = [getattr(sys, "_MEIPASS", None), here]
+        if getattr(sys, "frozen", False):
+            exe_dir = os.path.dirname(sys.executable)
+            roots += [exe_dir,
+                      os.path.join(exe_dir, os.pardir, "Resources"),
+                      os.path.join(exe_dir, os.pardir, "Frameworks")]
+        for root in roots:
+            if not root:
+                continue
+            candidate = os.path.join(root, "lccem_logo.png")
             if os.path.exists(candidate):
                 return candidate
         return None
@@ -12255,8 +12267,14 @@ class XRDOriginPro(QMainWindow):
 
     def eventFilter(self, obj, event):
         """Filter events to capture keyboard events before matplotlib."""
-        if (obj is self.table_matches.viewport()
-                and event.type() == event.Type.Resize):
+        try:
+            matches_viewport = self.table_matches.viewport()
+        except RuntimeError:
+            # The window is being torn down: Qt can still deliver events after
+            # the C++ side of a child widget is gone, and touching it here
+            # raises rather than returning None.
+            return super().eventFilter(obj, event)
+        if obj is matches_viewport and event.type() == event.Type.Resize:
             self._autosize_matches_columns()
             return False
         # The matches table is built before the plot canvas, and its first
