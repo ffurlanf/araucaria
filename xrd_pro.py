@@ -88,7 +88,7 @@ import requests
 import sqlite3
 
 from PyQt6.QtCore import Qt, QSettings, QThread, QUrl, pyqtSignal, QTimer
-from PyQt6.QtGui import QAction, QColor, QCursor, QDesktopServices, QIcon
+from PyQt6.QtGui import QAction, QColor, QCursor, QDesktopServices, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox,
     QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -3785,13 +3785,44 @@ class AboutDialog(QDialog):
     click so nobody has to be walked through finding them.
     """
 
+    @staticmethod
+    def _logo_path():
+        """The laboratory's logo, from a source tree or a packaged build."""
+        base = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+                else os.path.dirname(os.path.abspath(__file__)))
+        for candidate in (os.path.join(base, "lccem_logo.png"),
+                          os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                       "lccem_logo.png")):
+            if os.path.exists(candidate):
+                return candidate
+        return None
+
     def __init__(self, parent=None, db_summary=""):
         super().__init__(parent)
         self.setWindowTitle("About XRD Pro")
-        self.setMinimumSize(560, 520)
+        self.setMinimumSize(560, 560)
         self._details = self._diagnostics(db_summary)
 
         layout = QVBoxLayout(self)
+
+        logo = self._logo_path()
+        if logo:
+            pix = QPixmap(logo)
+            if not pix.isNull():
+                # Stored at twice the displayed size so it stays sharp on a
+                # Retina screen; the device pixel ratio does the rest.
+                pix.setDevicePixelRatio(2.0)
+                holder = QLabel()
+                holder.setPixmap(pix)
+                holder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                layout.addWidget(holder)
+                caption = QLabel(
+                    '<div style="text-align:center">Laboratory of Crystallography and '
+                    'Structural Characterization of Materials (LCCEM)<br>'
+                    '<a href="http://lccem.ufabc.edu.br/">lccem.ufabc.edu.br</a></div>')
+                caption.setOpenExternalLinks(True)
+                caption.setWordWrap(True)
+                layout.addWidget(caption)
         body = QTextBrowser()
         body.setOpenExternalLinks(True)
         body.setHtml(self._html())
@@ -3849,10 +3880,10 @@ class AboutDialog(QDialog):
         Database.</p>
 
         <h4>Authors</h4>
-        <p>Fabiano Rafael Praxedes and Fabio Furlan Ferreira<br>
-        Laboratory of Crystallography and Structural Characterization of
-        Materials (LCCEM), Center for Natural and Human Sciences (CCNH),
-        Federal University of ABC (UFABC), Brazil</p>
+        <p>Written by <b>Fabio Furlan Ferreira</b>, from an initial version and
+        the original idea of <b>Fabiano Rafael Praxedes</b>.<br>
+        Center for Natural and Human Sciences (CCNH), Federal University of ABC
+        (UFABC), Brazil.</p>
 
         <h4>Licence</h4>
         <p>MIT License &mdash; Copyright &copy; 2026 LCCEM. The source is at

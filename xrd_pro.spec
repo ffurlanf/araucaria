@@ -70,6 +70,10 @@ hiddenimports += pmg_hidden
 # Icons (optional -- build still works without them, just without a custom icon)
 if os.path.exists('xrd_icon.icns'):
     datas.append(('xrd_icon.icns', '.'))
+# The About dialog shows the laboratory's logo; without this the dialog
+# still opens, just without it.
+if os.path.exists('lccem_logo.png'):
+    datas.append(('lccem_logo.png', '.'))
 if os.path.exists('xrd_icon.ico'):
     datas.append(('xrd_icon.ico', '.'))
 
