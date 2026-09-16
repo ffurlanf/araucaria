@@ -4,6 +4,7 @@ Full version with compact BLOB storage, fast search-match, incremental COD updat
 """
 import sys
 import os
+import platform
 import traceback
 import multiprocessing
 import threading
@@ -87,15 +88,15 @@ import requests
 import sqlite3
 
 from PyQt6.QtCore import Qt, QSettings, QThread, QUrl, pyqtSignal, QTimer
-from PyQt6.QtGui import QColor, QCursor, QDesktopServices, QIcon
+from PyQt6.QtGui import QAction, QColor, QCursor, QDesktopServices, QIcon
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox,
     QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QProgressDialog, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
-    QStatusBar, QTabWidget, QTableWidget, QTableWidgetItem, QToolTip,
-    QVBoxLayout, QWidget,
+    QStatusBar, QTabWidget, QTableWidget, QTableWidgetItem, QTextBrowser,
+    QToolTip, QVBoxLayout, QWidget,
 )
 
 # PdfPages (matplotlib.backends.backend_pdf) is also deferred to its one call site
@@ -124,6 +125,8 @@ __version__ = "1.0.0"
 GITHUB_OWNER_REPO = "ffurlanf/xrd-pro"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_OWNER_REPO}/releases/latest"
+GITHUB_ISSUES_PAGE = f"https://github.com/{GITHUB_OWNER_REPO}/issues"
+DATABASE_CONCEPT_DOI = "10.5281/zenodo.22129096"
 UPDATE_ASSET_BY_PLATFORM = {
     "darwin": "XRD_Pro-macOS.zip",
     "win32": "XRD_Pro-Windows.zip",
@@ -3772,6 +3775,118 @@ class DBPatternEnricherWorker(QThread):
         except Exception as e:
             self.error.emit(str(e))
 
+class AboutDialog(QDialog):
+    """Authorship, licence, how to cite, and where to report a bug.
+
+    A program without any of this leaves a user who hits a bug with nowhere
+    to go, and a user who publishes with it unsure what to cite. The
+    diagnostic block at the bottom is the part that makes a bug report
+    actionable -- version, platform, interpreter and Qt build, copied in one
+    click so nobody has to be walked through finding them.
+    """
+
+    def __init__(self, parent=None, db_summary=""):
+        super().__init__(parent)
+        self.setWindowTitle("About XRD Pro")
+        self.setMinimumSize(560, 520)
+        self._details = self._diagnostics(db_summary)
+
+        layout = QVBoxLayout(self)
+        body = QTextBrowser()
+        body.setOpenExternalLinks(True)
+        body.setHtml(self._html())
+        layout.addWidget(body)
+
+        row = QHBoxLayout()
+        btn_copy = QPushButton("Copy diagnostics")
+        btn_copy.setToolTip("Copy version, platform and database details, to "
+                            "paste into a bug report.")
+        btn_copy.clicked.connect(self._copy_details)
+        self.lbl_copied = QLabel("")
+        btn_issue = QPushButton("Report a bug")
+        btn_issue.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(GITHUB_ISSUES_PAGE)))
+        row.addWidget(btn_copy)
+        row.addWidget(self.lbl_copied)
+        row.addStretch(1)
+        row.addWidget(btn_issue)
+        layout.addLayout(row)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
+
+    @staticmethod
+    def _diagnostics(db_summary):
+        qt = ""
+        try:
+            from PyQt6.QtCore import QT_VERSION_STR, PYQT_VERSION_STR
+            qt = f"Qt {QT_VERSION_STR}, PyQt {PYQT_VERSION_STR}"
+        except Exception:
+            qt = "Qt version unavailable"
+        frozen = " (packaged build)" if getattr(sys, "frozen", False) else " (from source)"
+        lines = [
+            f"XRD Pro {__version__}{frozen}",
+            f"{platform.platform()}  |  {platform.machine()}",
+            f"Python {platform.python_version()}  |  {qt}",
+        ]
+        if db_summary:
+            lines.append(db_summary)
+        return "\n".join(lines)
+
+    def _copy_details(self):
+        QApplication.clipboard().setText(self._details)
+        self.lbl_copied.setText("copied")
+
+    def _html(self):
+        return f"""
+        <h2 style="margin-bottom:2px">XRD Pro <span style="font-weight:normal">
+        {__version__}</span></h2>
+        <p style="margin-top:0;color:#555">Phase identification and
+        microstructure analysis for X-ray powder diffraction, with a reference
+        database synchronised directly from the Crystallography Open
+        Database.</p>
+
+        <h4>Authors</h4>
+        <p>Fabiano Rafael Praxedes and Fabio Furlan Ferreira<br>
+        Laboratory of Crystallography and Structural Characterization of
+        Materials (LCCEM), Center for Natural and Human Sciences (CCNH),
+        Federal University of ABC (UFABC), Brazil</p>
+
+        <h4>Licence</h4>
+        <p>MIT License &mdash; Copyright &copy; 2026 LCCEM. The source is at
+        <a href="https://github.com/{GITHUB_OWNER_REPO}">github.com/{GITHUB_OWNER_REPO}</a>,
+        and the licence text ships with it.</p>
+
+        <h4>If you publish work that used this program</h4>
+        <p>Cite the reference database you searched against:
+        <a href="https://doi.org/{DATABASE_CONCEPT_DOI}">{DATABASE_CONCEPT_DOI}</a>
+        (this DOI resolves to its current version; the record states which).
+        Cite the Crystallography Open Database itself as its
+        <a href="https://wiki.crystallography.net/howtocite/">citation
+        guidelines</a> ask, since every reference pattern derives from it.</p>
+
+        <h4>Built on</h4>
+        <p>The <a href="https://www.crystallography.net/">Crystallography Open
+        Database</a>, including entries mirrored from the American Mineralogist
+        Crystal Structure Database; <a href="https://pymatgen.org/">pymatgen</a>
+        for computing patterns from structures; PyQt6, NumPy, SciPy and
+        Matplotlib. Refinement input is written for
+        <a href="http://www.topas-academic.net/">TOPAS-Academic</a>, which is
+        separate, independently licensed software.</p>
+
+        <h4>Found a bug?</h4>
+        <p>Open an issue at
+        <a href="{GITHUB_ISSUES_PAGE}">github.com/{GITHUB_OWNER_REPO}/issues</a>.
+        Press <b>Copy diagnostics</b> below and paste the result into the
+        report, together with what you did and what happened. If a file is
+        involved, say which format it came from.</p>
+
+        <pre style="background:#f4f4f4;padding:6px">{self._details}</pre>
+        """
+
+
 class RadiationDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -4892,6 +5007,16 @@ class XRDOriginPro(QMainWindow):
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle(f"XRD Pro {__version__} - Advanced Phase & Microstructure Analysis")
+        # macOS puts About under the application menu, and that is where a Mac
+        # user looks for it; the menu bar there is the global one, so this adds
+        # nothing to the window itself. Elsewhere the program deliberately has
+        # no menu bar -- every action lives in a tab -- so the button in Tab 3
+        # is the only route.
+        if sys.platform == "darwin":
+            about_action = QAction("About XRD Pro", self)
+            about_action.setMenuRole(QAction.MenuRole.AboutRole)
+            about_action.triggered.connect(self.show_about)
+            self.menuBar().addMenu("&Help").addAction(about_action)
         self.setGeometry(50, 50, 1600, 950)
         self.setAcceptDrops(True)
 
@@ -5777,6 +5902,13 @@ class XRDOriginPro(QMainWindow):
         )
         self.btn_check_updates.clicked.connect(lambda: self.check_for_updates(silent=False))
 
+        self.btn_about = QPushButton("About XRD Pro")
+        self.btn_about.setStyleSheet("background-color: #607D8B; color: white; font-weight: bold;")
+        self.btn_about.setToolTip(
+            "Authors, licence, how to cite, and where to report a bug."
+        )
+        self.btn_about.clicked.connect(self.show_about)
+
         hl_db = QVBoxLayout()
         hl_db.setSpacing(6)
         # Incremental Update from COD is the most-used action here by far, so
@@ -5791,6 +5923,7 @@ class XRDOriginPro(QMainWindow):
         hl_db.addWidget(self.btn_reset_sync)
         hl_db.addWidget(self.btn_abort_sync)
         hl_db.addWidget(self.btn_check_updates)
+        hl_db.addWidget(self.btn_about)
 
         self.lbl_dbs = QLabel("No DBs loaded")
         self.lbl_dbs.setStyleSheet("color: #555; font-style: italic; font-weight: bold;")
@@ -8980,6 +9113,27 @@ class XRDOriginPro(QMainWindow):
             hit = any(np.any(np.abs(th2_arr - twotheta) <= tol) for th2_arr in candidate_th2_lists)
             explained.append(hit)
         return explained
+
+    def show_about(self):
+        """Open the About dialog, telling it what databases are loaded.
+
+        The database line goes into the copied diagnostics because a
+        surprising share of reports come down to which database was searched
+        and how much of it had compiled patterns."""
+        summary = ""
+        try:
+            parts = []
+            for db in self.db_paths:
+                conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                try:
+                    n = conn.execute("SELECT COUNT(*) FROM id").fetchone()[0]
+                finally:
+                    conn.close()
+                parts.append(f"{os.path.basename(db)}: {n:,} entries")
+            summary = "Databases: " + ("; ".join(parts) if parts else "none loaded")
+        except Exception as exc:
+            summary = f"Databases: unreadable ({str(exc)[:60]})"
+        AboutDialog(self, db_summary=summary).exec()
 
     def check_for_updates(self, silent=False):
         """Ask GitHub for a newer release.
