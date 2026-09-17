@@ -12597,8 +12597,15 @@ class XRDOriginPro(QMainWindow):
         floor and ceiling -- a percentage needs a floor to stay readable and a
         ceiling past which more width is only white space -- and the `elastic`
         column absorbs whatever is left over, which is also what keeps the
-        total exact to the pixel. Dragging any divider hands the widths to the
-        user for good: from then on this leaves the table alone.
+        total exact to the pixel.
+
+        Dragging a divider changes those proportions rather than replacing
+        them with fixed widths, so the table goes on following the panel
+        under the ratio the user chose. Freezing the widths instead, as this
+        first did, meant that touching a divider once -- the natural thing to
+        do when a column is too narrow to read -- silently stopped the table
+        resizing for the rest of the session, with nothing on screen to say
+        so and no way back short of restarting.
 
         `shares` entries may be None for the elastic column, whose width is
         never a share of anything.
@@ -12624,15 +12631,31 @@ class XRDOriginPro(QMainWindow):
         self.autosize_table_columns(table)
 
     def _on_auto_section_resized(self, table):
-        """A drag on a divider hands that table's widths to the user."""
+        """Re-express a user's drag as the proportions to keep from now on.
+
+        The widths they dragged to are read back as shares of the width the
+        table has at this moment, so the ratio survives every later resize
+        while the table still grows and shrinks with the panel. Ceilings are
+        dropped once the user has spoken -- they have just asked for a width,
+        which is not for this to overrule -- and a floor gives way to a
+        narrower column if that is what they chose."""
         spec = getattr(table, "_auto_columns", None)
-        if spec is not None and not spec["applying"]:
-            spec["user_sized"] = True
+        if spec is None or spec["applying"]:
+            return
+        total = table.viewport().width()
+        if total <= 0:
+            return
+        widths = [table.columnWidth(i) for i in range(table.columnCount())]
+        spec["shares"] = [None if i == spec["elastic"] else w / total
+                          for i, w in enumerate(widths)]
+        spec["ceilings"] = [None] * len(widths)
+        spec["floors"] = [min(spec["floors"][i], w) for i, w in enumerate(widths)]
+        spec["user_sized"] = True
 
     def autosize_table_columns(self, table):
         """Recompute one registered table's column widths for its width now."""
         spec = getattr(table, "_auto_columns", None)
-        if spec is None or spec["user_sized"]:
+        if spec is None:
             return
         spec["applying"] = True
         try:
