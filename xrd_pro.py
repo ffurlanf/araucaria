@@ -148,6 +148,29 @@ if sys.platform == "darwin":
         FigureCanvas.set_cursor = set_cursor
 
     _disable_matplotlib_wait_cursor()
+
+
+def set_busy_cursor():
+    """Show a busy pointer for a long operation -- except on macOS.
+
+    The same Qt 6.11 / macOS 26-27 fault that made the matplotlib wait
+    cursor fatal applies to the application-wide override cursor: Qt builds
+    Qt::WaitCursor from its own bitmap, and AppKit's registration of it
+    intermittently receives a null CGImage and dies inside CoreGraphics. A
+    session crashed exactly there on "Compute RIR from Structures", in
+    QGuiApplication::setOverrideCursor, before any of the computation ran.
+    Cocoa offers no system busy cursor to substitute, so on macOS nothing is
+    set; the operations that call this also report progress in their own
+    buttons and status line. Always pair with restore_busy_cursor(), which
+    is a no-op in exactly the same cases, so the pairing stays balanced."""
+    if sys.platform != "darwin":
+        QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+
+
+def restore_busy_cursor():
+    """Undo set_busy_cursor(); does nothing where that did nothing."""
+    if sys.platform != "darwin":
+        QApplication.restoreOverrideCursor()
 # pymatgen (XRDCalculator, Structure, Lattice) is deliberately NOT imported here.
 # Its import chain alone (pulls in scipy.stats, monty, ruamel.yaml, ...) measured
 # 600ms+ even with a warm disk cache, and several seconds cold -- over half of the
@@ -9541,7 +9564,7 @@ class XRDOriginPro(QMainWindow):
         if not target:
             return
 
-        QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+        set_busy_cursor()
         self._show_status(f"Downloading XRD Pro {version}...")
         try:
             with requests.get(asset_url, timeout=60, stream=True) as r:
@@ -9560,11 +9583,11 @@ class XRDOriginPro(QMainWindow):
                             )
                         QApplication.processEvents()
         except Exception as e:
-            QApplication.restoreOverrideCursor()
+            restore_busy_cursor()
             self._show_status("Update download failed.", 5000)
             QMessageBox.warning(self, "Download Failed", f"Could not download the update:\n\n{e}")
             return
-        QApplication.restoreOverrideCursor()
+        restore_busy_cursor()
 
         self._show_status(f"XRD Pro {version} downloaded.", 8000)
         QMessageBox.information(
@@ -9629,11 +9652,11 @@ class XRDOriginPro(QMainWindow):
                 lambda err: QMessageBox.warning(self, "Index Build Failed", err)
             )
             self._show_status(f"Building search index for {os.path.basename(db_path)}...")
-            QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+            set_busy_cursor()
             try:
                 worker.run()  # synchronous: the search depends on its result
             finally:
-                QApplication.restoreOverrideCursor()
+                restore_busy_cursor()
         self._show_status("Search index ready.", 5000)
         return True
 
@@ -10434,7 +10457,7 @@ class XRDOriginPro(QMainWindow):
                 wl = f"{el}Ka1"
                 break
 
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        set_busy_cursor()
         try:
             # Corundum sets the scale, by definition. Its own structure is
             # taken from the loaded database so the same scattering factors,
@@ -10442,7 +10465,7 @@ class XRDOriginPro(QMainWindow):
             # denominator alike, and every constant cancels.
             ref = self._corundum_rir_reference(wl)
             if ref is None:
-                QApplication.restoreOverrideCursor()
+                restore_busy_cursor()
                 return QMessageBox.warning(
                     self, "No Corundum Reference",
                     "RIR is defined relative to corundum, and no Al2O3 entry with a "
@@ -10502,7 +10525,7 @@ class XRDOriginPro(QMainWindow):
             self.table_rir.blockSignals(False)
             self.calculate_rir()
         finally:
-            QApplication.restoreOverrideCursor()
+            restore_busy_cursor()
 
         if not done:
             return QMessageBox.warning(
