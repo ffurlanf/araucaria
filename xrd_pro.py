@@ -413,6 +413,237 @@ def site_symmetry_constraints(ops, xyz, tol=2e-3):
     return out
 
 
+# Space-group number ranges of the seven crystal systems (International
+# Tables for Crystallography A).
+_CRYSTAL_SYSTEM_RANGES = (
+    (1, 2, "triclinic"),
+    (3, 15, "monoclinic"),
+    (16, 74, "orthorhombic"),
+    (75, 142, "tetragonal"),
+    (143, 167, "trigonal"),
+    (168, 194, "hexagonal"),
+    (195, 230, "cubic"),
+)
+
+
+def cif_crystal_system(cif_txt):
+    """The crystal system a CIF states, or None if it states none.
+
+    The system decides which cell parameters a refinement may vary, and it
+    is a property of the space group, not of the numbers in the cell. It
+    used to be inferred here from the cell metric alone, which is wrong in
+    both directions: a monoclinic phase in the ordinary b-unique setting
+    (alpha = gamma = 90, beta free) was read as triclinic and every angle
+    released, while a monoclinic phase whose beta happens to be 90.0 in the
+    deposited file would be read as orthorhombic and its beta frozen at 90
+    where it must be allowed to refine. Li2CO3 in C 1 2/c 1 (space group
+    15, beta = 114.677) came out as Triclinic(...) for exactly this reason.
+
+    A CIF normally says the answer outright, so it is asked first and the
+    metric is used only for what the symmetry genuinely leaves open (which
+    axis is unique, which axes a trigonal group is expressed in). In order
+    of authority: the International Tables number, the crystal-system
+    keyword, then the Hermann-Mauguin symbol. Returns one of the seven
+    system names in lower case, or None when the CIF carries none of them
+    and the caller must fall back to the metric."""
+    names = {n for _, _, n in _CRYSTAL_SYSTEM_RANGES}
+    from_number = from_keyword = from_legacy = None
+    for line in cif_txt.split('\n'):
+        stripped = line.strip()
+        low = stripped.lower()
+        parts = stripped.split()
+        if len(parts) < 2:
+            continue
+        if low.startswith("_space_group_it_number") or \
+                low.startswith("_symmetry_int_tables_number"):
+            if from_number is None:
+                try:
+                    n = int(parts[1].split('(')[0])
+                except ValueError:
+                    continue
+                for lo, hi, name in _CRYSTAL_SYSTEM_RANGES:
+                    if lo <= n <= hi:
+                        from_number = name
+                        break
+            continue
+        target = None
+        if low.startswith("_space_group_crystal_system"):
+            target = "keyword"
+        elif low.startswith("_symmetry_cell_setting"):
+            target = "legacy"
+        if target is None:
+            continue
+        value = parts[1].strip("'\"").lower()
+        value = "trigonal" if value == "rhombohedral" else value
+        if value not in names:
+            continue
+        if target == "keyword" and from_keyword is None:
+            from_keyword = value
+        elif target == "legacy" and from_legacy is None:
+            from_legacy = value
+    # Strict priority, never file order: these three disagree in real
+    # records. COD 1514601 is P -1, number 2, _space_group_crystal_system
+    # triclinic -- and carries a stale _symmetry_cell_setting of monoclinic,
+    # a tag deprecated precisely because it was so often left wrong.
+    return (from_number or from_keyword or from_legacy or
+            _crystal_system_from_hm_symbol(cif_txt))
+
+
+def _hm_direction_blocks(symbol):
+    """A Hermann-Mauguin symbol split into its symmetry-direction blocks.
+
+    A symbol names the lattice type and then one block per symmetry
+    direction: 'P m -3 m' is m, -3, m and 'C 1 2/c 1' is 1, 2/c, 1, the
+    ones marking directions the group leaves empty. Where the CIF keeps the
+    spaces they do the splitting; where a compact form has lost them
+    ('P2_1/c', 'Pnma') the blocks are scanned out character by character,
+    with one rule that matters: a digit other than 1 may take a following
+    digit as its screw subscript, a 1 never does -- without that, 'C12/c1'
+    reads as a fictitious 1_2 axis instead of the placeholder and the axis
+    that follows it."""
+    symbol = symbol.split('(')[0].split(':')[0].replace('_', '').strip()
+    if not symbol:
+        return []
+    tokens = symbol.split()
+    if len(tokens) >= 2:
+        return tokens[1:]
+    body, blocks, i = symbol[1:], [], 0
+    while i < len(body):
+        ch = body[i]
+        if ch == '-' and i + 1 < len(body) and body[i + 1].isdigit():
+            block, i = body[i:i + 2], i + 2
+        elif ch.isdigit():
+            block, i = ch, i + 1
+            if block != '1' and i < len(body) and body[i].isdigit():
+                block, i = block + body[i], i + 1
+        elif ch.isalpha():
+            block, i = ch, i + 1
+        else:
+            i += 1
+            continue
+        if i < len(body) and body[i] == '/':
+            block, i = block + body[i:i + 2], i + 2
+        blocks.append(block)
+    return blocks
+
+
+def _crystal_system_from_hm_symbol(cif_txt):
+    """Last resort: read the system off the Hermann-Mauguin symbol.
+
+    The rotation orders present, and the direction each sits in, fix the
+    system. The one genuinely ambiguous order is 3: in a cubic symbol it
+    occupies the second direction, the body diagonal (P m -3 m, F d -3 m,
+    P 2_1 3, I a -3 d), and in a trigonal one the first (P 3_1 2 1, R -3 c).
+    Where no threefold, fourfold or sixfold appears at all, the count of
+    occupied directions separates orthorhombic (three) from monoclinic
+    (one) from triclinic (none).
+
+    Returns None when the CIF carries no symbol, so the caller can fall
+    back to the cell metric rather than act on a guess."""
+    symbol = None
+    for line in cif_txt.split('\n'):
+        low = line.strip().lower()
+        if low.startswith("_symmetry_space_group_name_h-m") or \
+                low.startswith("_space_group_name_h-m_alt"):
+            parts = line.strip().split(None, 1)
+            if len(parts) > 1:
+                symbol = parts[1].strip().strip("'\"").strip()
+                if symbol:
+                    break
+    if not symbol:
+        return None
+    blocks = _hm_direction_blocks(symbol)
+    if not blocks:
+        return None
+    orders = []
+    for block in blocks:
+        match = re.match(r"-?(\d)", block)
+        orders.append(int(match.group(1)) if match else None)
+    if 6 in orders:
+        return "hexagonal"
+    if 3 in orders:
+        return "trigonal" if orders[0] == 3 else "cubic"
+    if 4 in orders:
+        return "tetragonal"
+    occupied = [b for b in blocks if b.lstrip('-') != '1']
+    if len(occupied) >= 3:
+        return "orthorhombic"
+    return "monoclinic" if occupied else "triclinic"
+
+
+def topas_cell_lines(system, phase_id, a, b, c, al, be, ga):
+    """The TOPAS lines that declare the unit cell, with the freedoms the
+    crystal system allows and no others.
+
+    TOPAS's own macros cover the common settings, and each one both seeds
+    the refinable parameters and pins the fixed ones -- Monoclinic(), for
+    instance, writes al 90 and ga 90 itself. Two settings the macros do not
+    cover are written out parameter by parameter instead: monoclinic on a
+    unique a or c axis (Monoclinic() is defined for unique b only, so using
+    it there would silently move the obtuse angle onto the wrong axis), and
+    trigonal expressed in rhombohedral axes. Which of those applies is the
+    one thing the cell metric, not the space group, decides.
+    """
+    def line(keyword, name, value):
+        return f"    {keyword} {name}{phase_id} {value:.6f}"
+
+    if system == "cubic":
+        return [f"    Cubic(lpa{phase_id} {a:.6f})"]
+    if system == "tetragonal":
+        return [f"    Tetragonal(lpa{phase_id} {a:.6f}, lpc{phase_id} {c:.6f})"]
+    if system in ("hexagonal", "trigonal"):
+        if abs(ga - 120) > 1.0 and abs(al - 90) > 1.0 and abs(al - ga) < 1.0:
+            # Rhombohedral axes: a = b = c, alpha = beta = gamma != 90.
+            return [line("a", "lpa", a),
+                    f"    b = lpa{phase_id};", f"    c = lpa{phase_id};",
+                    line("al", "lpal", al),
+                    f"    be = lpal{phase_id};", f"    ga = lpal{phase_id};"]
+        return [f"    Hexagonal(lpa{phase_id} {a:.6f}, lpc{phase_id} {c:.6f})"]
+    if system == "orthorhombic":
+        return [f"    Orthorhombic(lpa{phase_id} {a:.6f}, lpb{phase_id} {b:.6f}, "
+                f"lpc{phase_id} {c:.6f})"]
+    if system == "monoclinic":
+        if abs(al - 90) > abs(be - 90) and abs(al - 90) > abs(ga - 90):
+            return [line("a", "lpa", a), line("b", "lpb", b), line("c", "lpc", c),
+                    line("al", "lpal", al), "    be 90", "    ga 90"]
+        if abs(ga - 90) > abs(be - 90) and abs(ga - 90) > abs(al - 90):
+            return [line("a", "lpa", a), line("b", "lpb", b), line("c", "lpc", c),
+                    "    al 90", "    be 90", line("ga", "lpga", ga)]
+        # Unique b, including the case of a deposited beta of exactly 90:
+        # the angle is still free to refine, which is the whole difference
+        # between this and the orthorhombic branch above.
+        return [f"    Monoclinic(lpa{phase_id} {a:.6f}, lpb{phase_id} {b:.6f}, "
+                f"lpc{phase_id} {c:.6f}, lpbe{phase_id} {be:.6f})"]
+    return [f"    Triclinic(lpa{phase_id} {a:.6f}, lpb{phase_id} {b:.6f}, "
+            f"lpc{phase_id} {c:.6f}, lpal{phase_id} {al:.6f}, "
+            f"lpbe{phase_id} {be:.6f}, lpga{phase_id} {ga:.6f})"]
+
+
+def crystal_system_from_metric(a, b, c, al, be, ga):
+    """The crystal system suggested by the cell alone.
+
+    Used only when the CIF states no symmetry at all. It can never be more
+    than a suggestion -- a cell is consistent with its own system and with
+    every lower one -- so it errs towards the lower symmetry, which costs a
+    refinement some redundant parameters but never imposes a constraint the
+    structure does not have."""
+    eq = lambda u, v: abs(u - v) < 0.001
+    right = lambda x: abs(x - 90) < 0.001
+    if right(al) and right(be) and right(ga):
+        if eq(a, b) and eq(b, c):
+            return "cubic"
+        if eq(a, b):
+            return "tetragonal"
+        return "orthorhombic"
+    if right(al) and right(be) and abs(ga - 120) < 0.001 and eq(a, b):
+        return "hexagonal"
+    if eq(a, b) and eq(b, c) and eq(al, be) and eq(be, ga):
+        return "trigonal"
+    if sum(1 for x in (al, be, ga) if right(x)) == 2:
+        return "monoclinic"
+    return "triclinic"
+
+
 try:
     from xrd_pro_final_3 import parse_cif_for_topas
 except Exception:
@@ -902,37 +1133,18 @@ except Exception:
             be = cell_params['beta']
             ga = cell_params['gamma']
 
-            # Determine crystal system
-            is_cubic = (abs(a - b) < 0.001 and abs(b - c) < 0.001 and
-                        abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 90) < 0.001)
-            is_tetragonal = (abs(a - b) < 0.001 and abs(c - a) > 0.001 and
-                             abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 90) < 0.001)
-            is_hexagonal = (abs(a - b) < 0.001 and abs(c - a) > 0.001 and
-                            abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 120) < 0.001)
-            is_orthorhombic = (abs(a - b) > 0.001 and abs(b - c) > 0.001 and
-                               abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 90) < 0.001)
-            is_monoclinic = (abs(al - 90) > 0.1 or abs(ga - 90) > 0.1) and abs(be - 90) < 0.1
+            # The crystal system comes from the symmetry the CIF states, and
+            # only from the cell metric when it states none. The cell decides
+            # the setting within that system (monoclinic unique axis,
+            # hexagonal versus rhombohedral axes), which is all it can decide.
+            system = cif_crystal_system(cif_txt) or \
+                crystal_system_from_metric(a, b, c, al, be, ga)
 
             # Build output lines
             lines_out = []
             sg = sg.replace(':', '')  # TOPAS rejects the CIF ":H"/":R" setting-suffix notation (e.g. "R-3c:H" must be "R-3cH")
             lines_out.append(f"STR({sg}, \"{phase_name or formula}\")")
-
-            if is_cubic:
-                lines_out.append(f"    Cubic(lpa{phase_id} {a:.6f})")
-            elif is_tetragonal:
-                lines_out.append(f"    Tetragonal(lpa{phase_id} {a:.6f}, lpc{phase_id} {c:.6f})")
-            elif is_hexagonal:
-                lines_out.append(f"    Hexagonal(lpa{phase_id} {a:.6f}, lpc{phase_id} {c:.6f})")
-            elif is_orthorhombic:
-                lines_out.append(
-                    f"    Orthorhombic(lpa{phase_id} {a:.6f}, lpb{phase_id} {b:.6f}, lpc{phase_id} {c:.6f})")
-            elif is_monoclinic:
-                lines_out.append(
-                    f"    Monoclinic(lpa{phase_id} {a:.6f}, lpb{phase_id} {b:.6f}, lpc{phase_id} {c:.6f}, lpbe{phase_id} {be:.6f})")
-            else:
-                lines_out.append(
-                    f"    Triclinic(lpa{phase_id} {a:.6f}, lpb{phase_id} {b:.6f}, lpc{phase_id} {c:.6f}, lpal{phase_id} {al:.6f}, lpbe{phase_id} {be:.6f}, lpga{phase_id} {ga:.6f})")
+            lines_out.extend(topas_cell_lines(system, phase_id, a, b, c, al, be, ga))
 
             lines_out.append("    MVW(0, 0, 0)")
             lines_out.append("")

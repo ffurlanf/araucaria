@@ -164,6 +164,17 @@ a refinement diverges. `num_posns 0` asks TOPAS to fill in each site's
 multiplicity, which it writes back into the file — useful the moment you start
 refining occupancies and want a stoichiometry you can read.
 
+**The cell line carries the freedoms the crystal system allows.** A cubic
+phase gets `Cubic(lpa1 ...)` — one parameter — a monoclinic one
+`Monoclinic(lpa1 ..., lpb1 ..., lpc1 ..., lpbe1 ...)`, with α and γ pinned at
+90° by the macro itself. The system comes from the symmetry the CIF states,
+not from the shape of the cell, which is a distinction worth knowing about:
+a monoclinic cell in the ordinary unique-*b* setting looks triclinic to
+anything that only reads the numbers, and a monoclinic β that happens to be
+90.000° in the deposited file looks orthorhombic. Neither would stop the
+refinement running — the first just refines three angles where one is free,
+the second silently forbids the one angle that must move.
+
 **The instrument section is a fundamental-parameters description**, with a
 monochromator, a goniometer radius, axial divergence and a slit width, rather
 than an empirical profile function. It describes one particular diffractometer
