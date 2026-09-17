@@ -1152,9 +1152,13 @@ except Exception:
             # does not declare anything, and a macro cannot supply the glue
             # because substitution happens on whole tokens (both were tried
             # against TOPAS 8 and both fail). So each free coordinate carries
-            # its own "!" and is released on its own line. The macro is kept
-            # because the file may be edited by hand around it.
-            lines_out.append(f"    macro ref{phase_id} {{ }}")
+            # its own "!" and is released on its own line.
+            #
+            # An empty "macro ref<n> { }" used to be written here, left over
+            # from the earlier scheme where the coordinates were released
+            # through it. Nothing has invoked it since, and an empty macro
+            # that is never called only invites the reader to work out what it
+            # is for, so it is no longer written.
 
             sym_ops = cif_symmetry_operations(cif_txt)
             prm_lines = []
@@ -1299,7 +1303,6 @@ except Exception:
                 f"    Cubic(lpa{phase_id} 5.000000)\n"
                 "    MVW(0, 0, 0)\n"
                 "\n"
-                f"    macro ref{phase_id} {{ }}\n"
                 "    site Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n"
                 f"    ' CIF conversion failed: {str(exc)[:100]}\n"
             )
@@ -10864,7 +10867,6 @@ class XRDOriginPro(QMainWindow):
                             f.write(f"\tSTR(P1:{i}, \"{str_label or clean_name}\")\n")
                             f.write(f"\t\tCubic(lpa{i} 5.000000)\n")
                             f.write("\t\tMVW(0, 0, 0)\n")
-                            f.write(f"\t\tmacro ref{i} {{ }}\n")
                             f.write("\t\tsite Atom1  num_posns 0  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n")
                             f.write("\n")
                     else:
@@ -10873,7 +10875,6 @@ class XRDOriginPro(QMainWindow):
                         f.write(f"\tSTR(P1:{i}, \"{str_label or clean_name}\")\n")
                         f.write(f"\t\tCubic(lpa{i} 5.000000)\n")
                         f.write("\t\tMVW(0, 0, 0)\n")
-                        f.write(f"\t\tmacro ref{i} {{ }}\n")
                         f.write("\t\tsite Atom1  num_posns 0  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n")
                         f.write("\n")
 
