@@ -5986,8 +5986,13 @@ class XRDOriginPro(QMainWindow):
         sa3 = QScrollArea()
         sa3.setWidgetResizable(True)
         sc3 = QWidget()
+        # A minimum, but deliberately no maximum: this panel used to be capped
+        # at 560 px, so dragging the splitter past that point widened the plot
+        # and left this tab alone, unlike every other one. The tables inside it
+        # were the visible symptom -- Candidate Phases, Match Score and Cell
+        # stayed truncated no matter how much room the window had, and only a
+        # drag on a column divider would widen them.
         sc3.setMinimumWidth(420)
-        sc3.setMaximumWidth(560)
         sl3 = QVBoxLayout(sc3)
 
         # Extract Peaks
@@ -5998,8 +6003,15 @@ class XRDOriginPro(QMainWindow):
 
         self.table_extracted_peaks = QTableWidget(0, 4)
         self.table_extracted_peaks.setHorizontalHeaderLabels(["2θ (°)", "d-spacing", "Int", "Rel. I (%)"])
-        self.table_extracted_peaks.horizontalHeader().setStretchLastSection(True)
         self.table_extracted_peaks.setAutoScroll(False)
+        # Four numeric columns of comparable length, so they share the width
+        # evenly. Stretching only the last one, as this did, grew "Rel. I (%)"
+        # and left the other three at their starting width.
+        self.install_proportional_columns(
+            self.table_extracted_peaks,
+            shares=[0.25, 0.25, 0.25, None],
+            floors=[68, 75, 60, 70],
+            elastic=3)
 
         self.lbl_peak_confirmation = QLabel("Peak extraction: no peaks confirmed yet.")
         self.lbl_peak_confirmation.setStyleSheet(
@@ -6056,11 +6068,16 @@ class XRDOriginPro(QMainWindow):
         self.table_quick_results = QTableWidget(0, 5)
         self.table_quick_results.setHorizontalHeaderLabels(
             ["Formula", "Name", "Space group", "Cell a, b, c (Å)", "COD ID"])
-        self.table_quick_results.setColumnWidth(0, 150)
-        self.table_quick_results.setColumnWidth(1, 110)
-        self.table_quick_results.setColumnWidth(2, 95)
-        self.table_quick_results.setColumnWidth(3, 195)
-        self.table_quick_results.horizontalHeader().setStretchLastSection(True)
+        # The cell column carries three numbers and is the one that gains most
+        # from extra room, so it takes the remainder; the COD ID is a
+        # fixed-length integer and is capped. The fixed widths these replace
+        # added up to 550 px, more than the panel itself used to be allowed.
+        self.install_proportional_columns(
+            self.table_quick_results,
+            shares=[0.20, 0.18, 0.15, None, 0.14],
+            floors=[90, 80, 80, 140, 75],
+            ceilings=[220, 220, 160, None, 110],
+            elastic=3)
         self.table_quick_results.setAutoScroll(False)
         self.table_quick_results.itemSelectionChanged.connect(self.plot_quick_phase)
 
@@ -6277,15 +6294,12 @@ class XRDOriginPro(QMainWindow):
         # numbers keep theirs and the name column takes the rest, recomputed
         # whenever the panel changes size, until you drag a divider yourself,
         # after which your widths stand.
-        matches_header = self.table_matches.horizontalHeader()
-        matches_header.setStretchLastSection(False)
-        matches_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        matches_header.setMinimumSectionSize(55)
-        self._matches_cols_user_sized = False
-        self._matches_autosizing = False
-        matches_header.sectionResized.connect(self._on_matches_section_resized)
-        self.table_matches.viewport().installEventFilter(self)
-        self._autosize_matches_columns()
+        self.install_proportional_columns(
+            self.table_matches,
+            shares=[None, 0.18, 0.14],
+            floors=[120, 95, 70],
+            ceilings=[None, 170, 140],
+            elastic=0)
         # Neither number explains itself, so the header says what it is.
         self.table_matches.horizontalHeaderItem(1).setToolTip(
             "How well the candidate fits: agreement in position and in intensity "
@@ -12569,46 +12583,92 @@ class XRDOriginPro(QMainWindow):
             self._keep_zoom = True
             self.canvas.draw_idle()
 
-    def _on_matches_section_resized(self, *_):
-        """A drag on a Possible Matches divider hands the widths to the user."""
-        if not self._matches_autosizing:
-            self._matches_cols_user_sized = True
+    def install_proportional_columns(self, table, shares, floors,
+                                     ceilings=None, elastic=0):
+        """Let a table's columns follow the width of the panel they sit in.
 
-    def _autosize_matches_columns(self):
-        """Fit the Possible Matches columns to the panel.
+        Qt's own modes are each wrong here in a different way. Interactive
+        leaves every column at its starting width, so widening the panel only
+        adds empty space on the right. Stretch divides the width evenly, which
+        gives a two-character column as much room as a phase name. Stretching
+        the last section grows that one column and freezes the rest.
 
-        Match Score and Cell keep widths just wide enough for their headings
-        and the name column takes whatever is left, so both numbers stay on
-        screen at any panel width. Does nothing once the user has dragged a
-        divider: their choice outlives any later resize."""
-        if getattr(self, "_matches_cols_user_sized", False):
+        So each column takes `shares[i]` of the viewport, bounded by its own
+        floor and ceiling -- a percentage needs a floor to stay readable and a
+        ceiling past which more width is only white space -- and the `elastic`
+        column absorbs whatever is left over, which is also what keeps the
+        total exact to the pixel. Dragging any divider hands the widths to the
+        user for good: from then on this leaves the table alone.
+
+        `shares` entries may be None for the elastic column, whose width is
+        never a share of anything.
+        """
+        header = table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setMinimumSectionSize(min(floors) if floors else 40)
+        table._auto_columns = {
+            "shares": shares,
+            "floors": floors,
+            "ceilings": ceilings or [None] * len(shares),
+            "elastic": elastic,
+            "user_sized": False,
+            "applying": False,
+        }
+        if not hasattr(self, "_proportional_tables"):
+            self._proportional_tables = []
+        self._proportional_tables.append(table)
+        header.sectionResized.connect(
+            lambda *_, t=table: self._on_auto_section_resized(t))
+        table.viewport().installEventFilter(self)
+        self.autosize_table_columns(table)
+
+    def _on_auto_section_resized(self, table):
+        """A drag on a divider hands that table's widths to the user."""
+        spec = getattr(table, "_auto_columns", None)
+        if spec is not None and not spec["applying"]:
+            spec["user_sized"] = True
+
+    def autosize_table_columns(self, table):
+        """Recompute one registered table's column widths for its width now."""
+        spec = getattr(table, "_auto_columns", None)
+        if spec is None or spec["user_sized"]:
             return
-        self._matches_autosizing = True
+        spec["applying"] = True
         try:
-            total = self.table_matches.viewport().width()
-            # Widening the panel widens all three, not just the names: the
-            # numeric columns take a share of the new space up to the point
-            # where more of it only adds white space around a percentage.
-            score = int(min(170, max(95, total * 0.18)))
-            cell = int(min(140, max(70, total * 0.14)))
-            self.table_matches.setColumnWidth(1, score)
-            self.table_matches.setColumnWidth(2, cell)
-            self.table_matches.setColumnWidth(0, max(120, total - score - cell))
+            total = table.viewport().width()
+            elastic = spec["elastic"]
+            widths = []
+            for i, share in enumerate(spec["shares"]):
+                if i == elastic or share is None:
+                    widths.append(0)
+                    continue
+                w = total * share
+                ceiling = spec["ceilings"][i]
+                if ceiling is not None:
+                    w = min(ceiling, w)
+                widths.append(int(max(spec["floors"][i], w)))
+            widths[elastic] = max(spec["floors"][elastic],
+                                  total - sum(widths) + widths[elastic])
+            for i, w in enumerate(widths):
+                table.setColumnWidth(i, w)
         finally:
-            self._matches_autosizing = False
+            spec["applying"] = False
 
     def eventFilter(self, obj, event):
         """Filter events to capture keyboard events before matplotlib."""
-        try:
-            matches_viewport = self.table_matches.viewport()
-        except RuntimeError:
-            # The window is being torn down: Qt can still deliver events after
-            # the C++ side of a child widget is gone, and touching it here
-            # raises rather than returning None.
-            return super().eventFilter(obj, event)
-        if obj is matches_viewport and event.type() == event.Type.Resize:
-            self._autosize_matches_columns()
-            return False
+        if event.type() == event.Type.Resize:
+            for table in getattr(self, "_proportional_tables", ()):
+                try:
+                    viewport = table.viewport()
+                except RuntimeError:
+                    # The window is being torn down: Qt can still deliver
+                    # events after the C++ side of a child widget is gone, and
+                    # touching it here raises rather than returning None.
+                    continue
+                if obj is viewport:
+                    self.autosize_table_columns(table)
+                    return False
         # The matches table is built before the plot canvas, and its first
         # resize arrives in between, so the canvas cannot be assumed to exist.
         canvas = getattr(self, "canvas", None)
