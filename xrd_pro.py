@@ -6535,6 +6535,21 @@ class XRDOriginPro(QMainWindow):
         mic_g.setLayout(mic_f)
 
         self.lbl_micro_res = QLabel("<b>Results W-H:</b><br>Assign phases to calculate.")
+        self.lbl_micro_res.setWordWrap(True)
+        self.lbl_micro_res.setToolTip(
+            "Size comes from the intercept of the Williamson-Hall line and strain from its "
+            "slope; the ± values are the standard errors of that straight-line fit, "
+            "propagated from the standard errors of the individual peak fits.\n\n"
+            "χ²red is the reduced chi-squared of the same line: the mean squared distance "
+            "of the points from it, each measured in units of that point's own error bar. "
+            "Near 1 the line describes the points as well as their uncertainties allow. "
+            "Well above 1 the points scatter more than their error bars explain — a phase "
+            "whose broadening is anisotropic, a misassigned peak, or an instrumental "
+            "function that does not fit the data — and the quoted errors are widened "
+            "accordingly. Well below 1 the peak uncertainties are larger than the scatter, "
+            "which is not a reason to quote a tighter result, so the errors are left alone.\n\n"
+            "Two reflections define a line exactly and yield no uncertainty at all; three "
+            "or more are needed for size and strain to carry error bars.")
         self.lbl_micro_res.setStyleSheet(
             "font-size: 14px; background-color: #f9f9f9; padding: 10px; border: 1px solid #ccc;")
 
@@ -9638,6 +9653,7 @@ class XRDOriginPro(QMainWindow):
                 if phase["name"] == identity_key:
                     phase["display_label"] = item.text()
                     self._sync_rir_phase_label(phase)
+                    self._sync_fit_phase_labels(phase)
                     self.update_plot()
                     return
         # Fallback for the (currently unreachable) case of no UserRole data.
@@ -9646,6 +9662,7 @@ class XRDOriginPro(QMainWindow):
             phase = self.confirmed_phases[row]
             phase["display_label"] = item.text()
             self._sync_rir_phase_label(phase)
+            self._sync_fit_phase_labels(phase)
             self.update_plot()
 
     def _sync_rir_phase_label(self, phase):
@@ -9667,6 +9684,31 @@ class XRDOriginPro(QMainWindow):
                 it.setText(label)
                 self.table_rir.blockSignals(was_blocked)
                 return
+
+    def _sync_fit_phase_labels(self, phase):
+        """Carry a renamed phase's label into the fitted-peak assignment combos.
+
+        Every fitted peak in the microstructure tab is assigned to a phase
+        through a combo filled at the moment the peak was fitted. The
+        Williamson-Hall results, its legend and the per-peak table all take
+        their phase names from that combo's visible text, so without this a
+        rename left those three announcing the original search-match name
+        for a phase the plot and the confirmed list had already renamed.
+        The combo keys on the internal name, which the rename never touches,
+        so only the text on screen changes."""
+        label = phase.get("display_label") or phase["name"]
+        for ds in self.datasets:
+            for fit in ds.get("fits", []):
+                cmb = fit.get("combo")
+                if cmb is None:
+                    continue
+                try:
+                    idx = cmb.findData(phase["name"])
+                except RuntimeError:
+                    # The row was removed and Qt already deleted the widget.
+                    continue
+                if idx >= 0:
+                    cmb.setItemText(idx, label)
 
     def _start_hkl_lookup(self, cod_id):
         """Kick off a background HklLookupWorker for a newly confirmed phase,
@@ -11025,12 +11067,21 @@ class XRDOriginPro(QMainWindow):
 
         Points whose uncertainty is missing, zero or non-finite make a
         weighted fit meaningless, so the whole set falls back to an ordinary
-        unweighted fit rather than silently inventing weights for them. The
-        parameter errors are then scaled by the square root of the reduced
-        chi-squared, the same convention a Rietveld esd follows: if the
-        points scatter by more than their own error bars, the line's
-        parameters deserve correspondingly larger errors, and a chi-squared
-        near 1 leaves them untouched.
+        unweighted fit rather than silently inventing weights for them. In
+        that fallback the scatter about the line is the only error estimate
+        there is, and the parameter errors come entirely from it.
+
+        With usable weights the errors are scaled by the square root of the
+        reduced chi-squared whenever that exceeds one -- the convention a
+        Rietveld esd follows: points scattering by more than their own error
+        bars earn the line correspondingly larger errors. Below one the
+        scaling is not applied, because a chi-squared under one says the
+        data agree with their uncertainties better than expected, not that
+        the line is known better than they allow.
+
+        With exactly two points the line passes through them both, dof is
+        zero and no uncertainty exists; the errors come back as nan and
+        chi2_red as nan, which the caller reports rather than hides.
         """
         x = np.asarray(x, dtype=float)
         y = np.asarray(y, dtype=float)
@@ -11063,7 +11114,17 @@ class XRDOriginPro(QMainWindow):
         chi2_red = chi2 / dof if dof > 0 else np.nan
         if dof > 0:
             if weighted:
-                scale = max(chi2_red, 0.0)
+                # Scale the errors up when the points scatter by more than
+                # their own error bars, never down. A reduced chi-squared
+                # below one means the data agree with their uncertainties
+                # better than expected; the errors propagated from the
+                # weights alone are then already the honest answer, and
+                # multiplying them by that chi-squared understates them.
+                # Scaling in both directions produced a three-point fit
+                # reported as 61.99 +/- 0.05 nm -- a precision no powder
+                # pattern supports -- because its residuals happened to
+                # fall well inside the error bars.
+                scale = max(chi2_red, 1.0)
             else:
                 # Unweighted: the only error estimate available is the
                 # scatter of the points about the line itself.
@@ -11210,7 +11271,7 @@ class XRDOriginPro(QMainWindow):
             phase_groups[group_key]["sx"].append(sx_val)
             r = self.table_micro.rowCount()
             self.table_micro.insertRow(r)
-            self.table_micro.setItem(r, 0, QTableWidgetItem(group_key[:20]))
+            self.table_micro.setItem(r, 0, QTableWidgetItem(group_key[:30]))
             self.table_micro.setItem(r, 1, QTableWidgetItem(f"{th2:.3f}"))
             self.table_micro.setItem(r, 2, QTableWidgetItem(f"{beta_deg:.4f}"))
             self.table_micro.setItem(r, 3, QTableWidgetItem(f"{y_val:.5f}"))
@@ -11235,11 +11296,11 @@ class XRDOriginPro(QMainWindow):
                 self.ax_wh.errorbar(X_wh, Y_wh,
                                     yerr=SY_plot,
                                     xerr=np.where(np.isfinite(SX_plot), SX_plot, 0.0),
-                                    fmt='o', color=col, label=f'{g_key[:20]}',
+                                    fmt='o', color=col, label=g_key[:28],
                                     markersize=7, capsize=3, elinewidth=1.0,
                                     ecolor=col, alpha=0.9)
             else:
-                self.ax_wh.plot(X_wh, Y_wh, 'o', color=col, label=f'{g_key[:20]}', markersize=8)
+                self.ax_wh.plot(X_wh, Y_wh, 'o', color=col, label=g_key[:28], markersize=8)
             if len(X_wh) == 1:
                 th_rad = np.radians(data["th2"][0] / 2.0)
                 beta_rad = np.radians(data["beta"][0])
@@ -11256,7 +11317,7 @@ class XRDOriginPro(QMainWindow):
                 y0 = data["y"][0]
                 if np.isfinite(sy0) and y0 > 0 and np.isfinite(D):
                     sD = f" ± {D / 10.0 * (sy0 / y0):.1f}"
-                res_text += (f"<font color='{col}'><b>{g_key[:15]}:</b></font> "
+                res_text += (f"<font color='{col}'><b>{g_key}:</b></font> "
                              f"Size: {D/10.0:.1f}{sD} nm | Strain: N/A "
                              f"<i>(one reflection: no strain separable)</i><br>")
             else:
@@ -11272,12 +11333,20 @@ class XRDOriginPro(QMainWindow):
                 strain_txt = self.format_with_error(strain * 100.0,
                                                     s_strain * 100.0 if np.isfinite(s_strain) else None,
                                                     " %")
-                note = ""
-                if not weighted:
+                # The two silent cases are the ones worth naming. With two
+                # reflections the line is fixed by the points themselves and
+                # no uncertainty exists at all, which otherwise shows only as
+                # a missing "±" the reader has to account for.
+                if not np.isfinite(chi2_red):
+                    note = (" <i>(two reflections: the line passes exactly "
+                            "through them, so no uncertainty can be derived "
+                            "— fit a third peak)</i>")
+                elif not weighted:
                     note = " <i>(unweighted: peak uncertainties unavailable)</i>"
-                elif np.isfinite(chi2_red):
-                    note = f" <i>(&chi;&sup2;<sub>red</sub> = {chi2_red:.1f})</i>"
-                res_text += (f"<font color='{col}'><b>{g_key[:15]}:</b></font> "
+                else:
+                    chi_txt = f"{chi2_red:.2f}" if chi2_red >= 0.01 else f"{chi2_red:.1e}"
+                    note = f" <i>(&chi;&sup2;<sub>red</sub> = {chi_txt})</i>"
+                res_text += (f"<font color='{col}'><b>{g_key}:</b></font> "
                              f"Size: {size_txt} | Strain: {strain_txt}{note}<br>")
                 xf = np.linspace(0, max(X_wh) * 1.1, 100)
                 self.ax_wh.plot(xf, strain * xf + intercept, '--', color=col, alpha=0.7)
@@ -11988,9 +12057,16 @@ class XRDOriginPro(QMainWindow):
                                     if np.min(diffs) < min_diff:
                                         min_diff = np.min(diffs)
                                         best_phase = ph["name"]
+                            # The combo shows each phase's label but carries
+                            # its internal name in the item data, so a later
+                            # rename in the confirmed list can find its
+                            # entries again (see _sync_fit_phase_labels).
                             cmb_phase = QComboBox()
-                            cmb_phase.addItems(["Unknown"] + [ph["name"] for ph in self.confirmed_phases])
-                            cmb_phase.setCurrentText(best_phase)
+                            cmb_phase.addItem("Unknown", None)
+                            for ph in self.confirmed_phases:
+                                cmb_phase.addItem(ph.get("display_label") or ph["name"], ph["name"])
+                            best_idx = cmb_phase.findData(best_phase)
+                            cmb_phase.setCurrentIndex(best_idx if best_idx >= 0 else 0)
                             cmb_dir = QComboBox()
                             cmb_dir.addItems(["Isotropic", "[00l] (c-axis)", "[hk0] (ab-plane)"])
                             if "fits" not in ds:

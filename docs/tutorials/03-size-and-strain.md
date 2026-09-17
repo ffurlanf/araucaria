@@ -129,10 +129,21 @@ phase, with a weighted straight line through each:
 - the **intercept** gives the volume-weighted crystallite size, Kλ/intercept
 - the **slope** gives the microstrain
 
-Both come with uncertainties, propagated from the fitted peak widths and scaled
-by the square root of the reduced chi-squared, the same convention a Rietveld
-standard uncertainty follows. If the points scatter by more than their own
-error bars, the line's parameters get correspondingly larger errors.
+Both come with uncertainties, propagated from the fitted peak widths and, where
+the reduced chi-squared of the line exceeds 1, scaled by its square root — the
+same convention a Rietveld standard uncertainty follows. If the points scatter
+by more than their own error bars, the line's parameters get correspondingly
+larger errors. Below 1 the scaling is not applied: the points agreeing with
+their error bars better than expected is not a reason to quote a tighter size.
+
+**Fit at least three peaks per phase.** Two reflections define a straight line
+exactly, so there is nothing left to estimate an uncertainty from and the
+result comes back with no ± at all — the panel says so when that happens. One
+reflection gives a Scherrer size and no strain.
+
+The phase names in the results, the plot legend and the per-peak table are the
+ones from the **Phase** dropdown, and they follow any renaming you did in the
+confirmed-phase list in Tab 3.
 
 ## Step 6 — Judge the result before using it
 
