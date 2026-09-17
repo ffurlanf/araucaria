@@ -75,10 +75,15 @@ This produces `dist/XRD_Pro.app` (macOS), `dist/XRD_Pro/XRD_Pro.exe` (Windows), 
 
 None of the three platforms can be cross-compiled from another — build natively on each, or use the GitHub Actions workflow, which builds all three automatically.
 
-## Authors
+## Authors and contact
 
-- **Prof. Fabio Furlan Ferreira** — Laboratory of Crystallography and Structural Characterization of Materials (LCCEM), Center for Natural and Human Sciences (CCNH), Federal University of ABC (UFABC)
-- **Dr. Fabiano Rafael Praxedes** — postdoctoral researcher
+XRD Pro was written by **Prof. Fabio Furlan Ferreira**, from an initial version and the original idea of **Dr. Fabiano Rafael Praxedes**.
+
+Laboratory of Crystallography and Structural Characterization of Materials (LCCEM), Center for Natural and Human Sciences (CCNH), Federal University of ABC (UFABC), Santo André, SP, Brazil — [lccem.ufabc.edu.br](http://lccem.ufabc.edu.br/)
+
+**Correspondence and bug reports:** Fabio Furlan Ferreira, <fabio.furlan@ufabc.edu.br>
+
+For anything reproducible, an [issue](../../issues) is better than an e-mail: it is public, searchable, and keeps the answer where the next person with the same problem will find it. The **About XRD Pro** dialog in the program has a *Copy diagnostics* button that assembles the version, platform, Python and Qt builds and the databases loaded — paste that into the report along with what you did and what happened.
 
 ## Data sources & acknowledgments
 
