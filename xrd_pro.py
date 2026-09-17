@@ -10676,6 +10676,20 @@ class XRDOriginPro(QMainWindow):
     # TOPAS Export Methods
     # ============================================================
 
+    @staticmethod
+    def _topas_phase_label(phase):
+        """The name a phase is written under in a TOPAS file.
+
+        It is the name the confirmed list shows: the user's label if they
+        renamed the phase, otherwise the search-match name without its
+        "[ID nnnn]" disambiguator, which identifies a database record rather
+        than the phase. Characters TOPAS would choke on inside a quoted name
+        are dropped. Used for both the header and every STR block, so the
+        two can no longer disagree about what a phase is called."""
+        shown = phase.get("display_label") or re.sub(
+            r'\s*\[ID\s+\d+\]', '', str(phase.get("name") or ""))
+        return re.sub(r'[^a-zA-Z0-9_\s-]', '', shown).strip()
+
     def export_to_topas(self):
         """Export confirmed phases to TOPAS .inp file."""
         if not self.confirmed_phases:
@@ -10744,7 +10758,7 @@ class XRDOriginPro(QMainWindow):
                 f.write("'Input file for Rietveld Refinement\n")
                 f.write(f"'Created {dt.now().strftime('%d-%b-%Y')} by XRD Pro\n")
                 f.write(f"'Phases found: "
-                        + ', '.join(p.get('display_label') or p['name']
+                        + ', '.join(self._topas_phase_label(p) or p['name']
                                     for p in self.confirmed_phases) + "\n")
                 f.write("r_wp 0\nr_exp 0\nr_p 0\n")
                 f.write("weighted_Durbin_Watson 0\n")
@@ -10859,12 +10873,17 @@ class XRDOriginPro(QMainWindow):
                     if not clean_name:
                         clean_name = f"Phase_{i}"
 
-                    # A phase the user renamed goes into the refinement under
-                    # that name; one left alone keeps whatever the converter
-                    # takes from its CIF, so an untouched export is unchanged.
-                    given_label = re.sub(r'[^a-zA-Z0-9_\s-]', '',
-                                         str(ph.get("display_label") or "")).strip()
-                    str_label = given_label or None
+                    # The phase goes into the refinement under the name the
+                    # confirmed list shows: the user's label if they renamed
+                    # it, otherwise the search-match name without its
+                    # "[ID nnnn]" disambiguator. Only a renamed phase used to
+                    # get its name through; any other took the formula the
+                    # converter assembles from the CIF's atom sites, in Hill
+                    # order, so a phase listed as "Y2O3" -- and headed "Y2O3"
+                    # in this same file -- was refined as "O3Y2". Renaming it
+                    # to the text it already had did not help either, since
+                    # Qt reports no change for an unchanged edit.
+                    str_label = self._topas_phase_label(ph) or None
 
                     cif_text = cif_data.get(cid, "") or cif_data.get(str(cid), "")
 
