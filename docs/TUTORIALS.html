@@ -647,10 +647,19 @@ phase, with a weighted straight line through each:</p>
 <li>the <strong>intercept</strong> gives the volume-weighted crystallite size, Kλ/intercept</li>
 <li>the <strong>slope</strong> gives the microstrain</li>
 </ul>
-<p>Both come with uncertainties, propagated from the fitted peak widths and scaled
-by the square root of the reduced chi-squared, the same convention a Rietveld
-standard uncertainty follows. If the points scatter by more than their own
-error bars, the line&rsquo;s parameters get correspondingly larger errors.</p>
+<p>Both come with uncertainties, propagated from the fitted peak widths and, where
+the reduced chi-squared of the line exceeds 1, scaled by its square root — the
+same convention a Rietveld standard uncertainty follows. If the points scatter
+by more than their own error bars, the line&rsquo;s parameters get correspondingly
+larger errors. Below 1 the scaling is not applied: the points agreeing with
+their error bars better than expected is not a reason to quote a tighter size.</p>
+<p><strong>Fit at least three peaks per phase.</strong> Two reflections define a straight line
+exactly, so there is nothing left to estimate an uncertainty from and the
+result comes back with no ± at all — the panel says so when that happens. One
+reflection gives a Scherrer size and no strain.</p>
+<p>The phase names in the results, the plot legend and the per-peak table are the
+ones from the <strong>Phase</strong> dropdown, and they follow any renaming you did in the
+confirmed-phase list in Tab 3.</p>
 <h2>Step 6 — Judge the result before using it</h2>
 <p>A Williamson-Hall plot is easy to over-read. Three checks:</p>
 <p><strong>Do the points lie on a line?</strong> If they scatter with no trend, the broadening
@@ -833,6 +842,16 @@ is deliberate: turning every free coordinate loose from the first cycle is how
 a refinement diverges. <code>num_posns 0</code> asks TOPAS to fill in each site&rsquo;s
 multiplicity, which it writes back into the file — useful the moment you start
 refining occupancies and want a stoichiometry you can read.</p>
+<p><strong>The cell line carries the freedoms the crystal system allows.</strong> A cubic
+phase gets <code>Cubic(lpa1 ...)</code> — one parameter — a monoclinic one
+<code>Monoclinic(lpa1 ..., lpb1 ..., lpc1 ..., lpbe1 ...)</code>, with α and γ pinned at
+90° by the macro itself. The system comes from the symmetry the CIF states,
+not from the shape of the cell, which is a distinction worth knowing about:
+a monoclinic cell in the ordinary unique-<em>b</em> setting looks triclinic to
+anything that only reads the numbers, and a monoclinic β that happens to be
+90.000° in the deposited file looks orthorhombic. Neither would stop the
+refinement running — the first just refines three angles where one is free,
+the second silently forbids the one angle that must move.</p>
 <p><strong>The instrument section is a fundamental-parameters description</strong>, with a
 monochromator, a goniometer radius, axial divergence and a slit width, rather
 than an empirical profile function. It describes one particular diffractometer
