@@ -105,6 +105,49 @@ from PyQt6.QtWidgets import (
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.ticker import AutoMinorLocator
+
+if sys.platform == "darwin":
+    def _disable_matplotlib_wait_cursor():
+        """Stop matplotlib setting a wait cursor while it draws, on macOS.
+
+        Cocoa has no system cursor for Qt::WaitCursor, so Qt builds one from
+        its own bitmap and hands it to AppKit, which registers it with the
+        window server. On macOS 26/27 with Qt 6.11 that registration
+        intermittently receives a null CGImage and the process dies inside
+        CoreGraphics -- a segmentation fault, not a Python exception, so
+        nothing above it can catch or report it. One such crash was captured
+        in a session that had run for eight hours and was three minutes past
+        a wake from sleep; the stack ran
+
+            FigureCanvasAgg.draw
+              -> NavigationToolbar2._wait_cursor_for_draw_cm
+                -> canvas.set_cursor(Cursors.WAIT)
+                  -> QWidget.setCursor -> -[NSCursor set] -> SIGSEGV.
+
+        That context manager runs on every canvas draw more than a second
+        after the previous one, which in normal use is most of them, so it
+        is by far the most frequent way the program asks for a bitmap
+        cursor. The cursor itself is decorative: it exists to hint that a
+        slow draw is in progress, and the long operations that genuinely
+        need a busy pointer set their own override cursor. Dropping it
+        removes the exposure at no cost to the user.
+
+        The same defence for the high-frequency mouse-move path lives in
+        _set_canvas_cursor, which additionally only ever asks for shapes
+        Cocoa provides itself (arrow, crosshair, closed hand).
+        """
+        from matplotlib.backend_tools import Cursors
+
+        original_set_cursor = FigureCanvas.set_cursor
+
+        def set_cursor(self, cursor):
+            if cursor is Cursors.WAIT:
+                return
+            return original_set_cursor(self, cursor)
+
+        FigureCanvas.set_cursor = set_cursor
+
+    _disable_matplotlib_wait_cursor()
 # pymatgen (XRDCalculator, Structure, Lattice) is deliberately NOT imported here.
 # Its import chain alone (pulls in scipy.stats, monty, ruamel.yaml, ...) measured
 # 600ms+ even with a warm disk cache, and several seconds cold -- over half of the
