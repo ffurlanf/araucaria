@@ -5355,6 +5355,7 @@ class XRDOriginPro(QMainWindow):
         self._keep_zoom = False
         self._drag_bg_pt = None
         self.overlay_lines = None
+        self._preview_phase_name = None
         self._last_kinetics_data = None
         self._peak_crosshair_v = None
         self._peak_crosshair_h = None
@@ -6027,6 +6028,7 @@ class XRDOriginPro(QMainWindow):
         self.table_extracted_peaks = QTableWidget(0, 4)
         self.table_extracted_peaks.setHorizontalHeaderLabels(["2θ (°)", "d-spacing", "Int", "Rel. I (%)"])
         self.table_extracted_peaks.setAutoScroll(False)
+        self.follow_current_row(self.table_extracted_peaks)
         # Four numeric columns of comparable length, so they share the width
         # evenly. Stretching only the last one, as this did, grew "Rel. I (%)"
         # and left the other three at their starting width.
@@ -6102,6 +6104,7 @@ class XRDOriginPro(QMainWindow):
             ceilings=[220, 220, 160, None, 110],
             elastic=3)
         self.table_quick_results.setAutoScroll(False)
+        self.follow_current_row(self.table_quick_results)
         self.table_quick_results.itemSelectionChanged.connect(self.plot_quick_phase)
 
         self.btn_add_quick_phase = QPushButton("Add Selected to Confirmed")
@@ -6341,6 +6344,7 @@ class XRDOriginPro(QMainWindow):
             "after a substantial adjustment, which is weaker evidence than the "
             "score alone suggests.")
         self.table_matches.setAutoScroll(False)
+        self.follow_current_row(self.table_matches)
         self.table_matches.itemSelectionChanged.connect(self.plot_selected_phase)
         self.table_matches.itemSelectionChanged.connect(self._update_phase_preview)
 
@@ -9762,31 +9766,59 @@ class XRDOriginPro(QMainWindow):
         self._plot_phase_from_memory(phase_name)
 
     def _plot_phase_from_memory(self, name):
-        """Plot a phase from memory cache."""
+        """Preview a search candidate: its row in the reference strip and its
+        sticks over the pattern, both drawn by update_plot.
+
+        The redraw is coalesced. A full redraw costs about 100 ms, and the
+        arrow keys auto-repeat faster than that, so drawing on every selection
+        change would queue work behind a key held down; restarting a short
+        timer on each change draws only the row the user stops on."""
         if name not in self.search_results_memory:
             return
-        data_tuple = self.search_results_memory[name]
-        db_d = np.array(data_tuple[0])
-        db_i = np.array(data_tuple[1])
-        self.clear_peak_overlay()
-        y_max = self.ax.get_ylim()[1]
-        search_idx = self.combo_search_ds.currentIndex()
-        lam = self._ds_lambda(self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None)
-        with np.errstate(invalid='ignore', divide='ignore'):
-            plot_x = np.degrees(2.0 * np.arcsin(np.clip(lam / (2.0 * db_d), -1, 1)))
-        xlim = self.ax.get_xlim()
-        sel_lo, sel_hi = self._measured_x_bounds(
-            self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None,
-            "2θ", lam, xlim[0], xlim[1])
-        is_valid_range = ((plot_x > max(xlim[0], sel_lo)) & (plot_x < min(xlim[1], sel_hi)))
-        if np.any(is_valid_range):
-            x_sticks = plot_x[is_valid_range]
-            y_sticks = (db_i[is_valid_range] / 1000.0) * y_max
-            self.overlay_lines = self.ax.vlines(x_sticks, 0, y_sticks, color='purple', alpha=0.6, linewidth=1.5, label="Preview")
-        self.canvas.draw_idle()
+        self._preview_phase_name = name
+        self._schedule_preview_redraw()
+
+    def _schedule_preview_redraw(self):
+        timer = getattr(self, "_preview_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(60)
+            timer.timeout.connect(self.update_plot_keep_zoom)
+            self._preview_timer = timer
+        timer.start()
+
+    def _peak_owners(self, ds):
+        """Each extracted peak's 2theta with the index, in confirmed_phases,
+        of the first phase for this dataset that explains it, or None.
+
+        The same test as _peaks_explained_by_confirmed -- complete reflection
+        list, refined cell scaling, the search tolerance -- kept per phase so
+        the reference strip can colour each peak by its owner."""
+        peaks = self._get_search_match_peaks(ds) or []
+        if not peaks:
+            return []
+        lam = self._ds_lambda(ds)
+        tol = self.spin_2th_tol.value()
+        target_id = id(ds)
+        lists = []
+        for k, phase in enumerate(self.confirmed_phases):
+            if phase.get("dataset_id") != target_id:
+                continue
+            th2 = self.phase_all_two_theta(phase, lam)
+            if th2.size:
+                lists.append((k, th2))
+        owners = []
+        for twotheta, *_rest in peaks:
+            owner = next((k for k, th2 in lists if np.any(np.abs(th2 - twotheta) <= tol)), None)
+            owners.append((twotheta, owner))
+        return owners
 
     def clear_peak_overlay(self):
-        """Clear the peak overlay from the plot."""
+        """Clear the candidate preview from the plot."""
+        if getattr(self, "_preview_phase_name", None) is not None:
+            self._preview_phase_name = None
+            self._schedule_preview_redraw()
         if self.overlay_lines is not None:
             try:
                 self.overlay_lines.remove()
@@ -12625,6 +12657,26 @@ class XRDOriginPro(QMainWindow):
             self._keep_zoom = True
             self.canvas.draw_idle()
 
+    @staticmethod
+    def follow_current_row(table):
+        """Keep the row the keyboard has moved to on screen.
+
+        These tables run with autoScroll off, and in Qt that one property also
+        governs whether the view follows its current item: with it off, the
+        arrow keys moved the selection -- and redrew the purple preview for the
+        new candidate -- while the list itself stayed put, so the row being
+        previewed could be out of sight with nothing to say which it was. The
+        property stays off, since turning it back on would also let a click on
+        a wide cell drag the view sideways; this restores only the following.
+        EnsureVisible scrolls just far enough, so a row already in view does not
+        move and the list does not jump when the mouse is used."""
+        def follow(row, column, *_):
+            if row < 0:
+                return
+            index = table.model().index(row, max(column, 0))
+            table.scrollTo(index, QAbstractItemView.ScrollHint.EnsureVisible)
+        table.currentCellChanged.connect(follow)
+
     def install_proportional_columns(self, table, shares, floors,
                                      ceilings=None, elastic=0):
         """Let a table's columns follow the width of the panel they sit in.
@@ -13010,53 +13062,117 @@ class XRDOriginPro(QMainWindow):
             if global_min_x == float('inf'):
                 global_min_x, global_max_x = 0, 180
 
-            # Plot confirmed phases
+            # Reference strip below the pattern: which extracted peak belongs to
+            # which phase, and what the candidate under the cursor would add.
+            #
+            # The candidate preview used to be drawn only as purple sticks over
+            # the pattern, the same colour for every candidate. With one phase
+            # that reads well; with a second or third to find, its sticks land
+            # among reflections already accounted for, and nothing on the plot
+            # says which of them are new -- which is the only question the
+            # search for an additional phase is asking. The strip answers it
+            # directly: row 0 marks every extracted peak in the colour of the
+            # phase that explains it, black while nothing does, and the
+            # candidate's own row grades each of its reflections by whether it
+            # lands on a still-unexplained peak, on an explained one, or on
+            # nothing. Purple is reserved for the candidate, so it can never be
+            # mistaken for a confirmed phase.
             self._phase_tick_regions = []
-            if self.confirmed_phases:
+            tick_colors = ['#e41a1c', '#377eb8', '#4daf4a', '#ff7f00', '#a65628', '#f781bf']
+            candidate_color = '#7b1fa2'
+            unexplained_color = '#212121'
+            preview_name = getattr(self, "_preview_phase_name", None)
+            if preview_name not in self.search_results_memory:
+                preview_name = None
+
+            search_idx = self.combo_search_ds.currentIndex()
+            sds = self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None
+            lam_s = self._ds_lambda(sds)
+            peak_owners = self._peak_owners(sds) if sds is not None else []
+
+            def to_plot_x(two_theta, lam):
+                """A 2theta position in whichever abscissa is on screen."""
+                if "2θ" in x_mode:
+                    return two_theta
+                th = np.radians(two_theta / 2.0)
+                if th <= 0:
+                    return None
+                d = lam / (2.0 * np.sin(th))
+                if "d" in x_mode:
+                    return d
+                if "1/Q" in x_mode:
+                    return d / (2.0 * np.pi)
+                return two_theta
+
+            show_peak_row = bool(peak_owners) and (bool(self.confirmed_phases) or preview_name is not None)
+            n_rows = (1 if show_peak_row else 0) + len(self.confirmed_phases) + (1 if preview_name else 0)
+            strip_shown = n_rows > 0
+            if strip_shown:
                 tick_height = global_max_y * 0.03
                 tick_step = global_max_y * 0.05
-                lowest_tick = - (len(self.confirmed_phases) + 1) * tick_step
-                tick_colors = ['#e41a1c', '#377eb8', '#4daf4a', '#984ea3', '#ff7f00', '#ffff33']
+                lowest_tick = - (n_rows + 1) * tick_step
                 trans_blended = transforms.blended_transform_factory(self.ax.transAxes, self.ax.transData)
                 xlim = self.ax.get_xlim()
+                label_x = self.spin_phase_label_x.value()
+                label_ha = 'right' if label_x > 0.6 else ('left' if label_x < 0.4 else 'center')
+
+                def row_label(text, y_base, color):
+                    # The label shares its row with that row's ticks, so some
+                    # reflections may run under it; position and backing are
+                    # the user's to choose (see the label controls).
+                    bbox_cfg = None
+                    if self.check_phase_label_bg.isChecked() or self.check_phase_label_border.isChecked():
+                        bbox_cfg = dict(
+                            facecolor=(self.phase_label_bg_color
+                                       if self.check_phase_label_bg.isChecked() else 'none'),
+                            edgecolor=(color if self.check_phase_label_border.isChecked() else 'none'),
+                            linewidth=0.8, pad=4.0)
+                    self.ax.text(label_x, y_base + tick_height / 2, text, color=color, va='center',
+                                 ha=label_ha, fontsize=9, transform=trans_blended, zorder=5,
+                                 bbox=bbox_cfg)
+
+                row = 0
+                # --- row 0: the extracted peaks, coloured by owner ------------
+                if show_peak_row:
+                    y_base = - (row + 1) * tick_step
+                    lo, hi = self._measured_x_bounds(sds, x_mode, lam_s, global_min_x, global_max_x)
+                    lo, hi = max(lo, xlim[0]), min(hi, xlim[1])
+                    for owner in [None] + list(range(len(self.confirmed_phases))):
+                        xs = [to_plot_x(tt, lam_s) for tt, o in peak_owners if o == owner]
+                        xs = [v for v in xs if v is not None and lo <= v <= hi]
+                        if not xs:
+                            continue
+                        if owner is None:
+                            self.ax.vlines(x=xs, ymin=y_base, ymax=y_base + tick_height,
+                                           color=unexplained_color, linewidth=1.8, zorder=4)
+                        else:
+                            self.ax.vlines(x=xs, ymin=y_base, ymax=y_base + tick_height,
+                                           color=tick_colors[owner % len(tick_colors)],
+                                           linewidth=1.2, alpha=0.85, zorder=3)
+                    n_open = sum(1 for _, o in peak_owners if o is None)
+                    row_label(f"Extracted peaks ({n_open} unexplained)" if n_open
+                              else "Extracted peaks (all explained)",
+                              y_base, unexplained_color)
+                    row += 1
+
+                # --- one row per confirmed phase ----------------------------
                 for k, phase in enumerate(self.confirmed_phases):
-                    color, y_base = tick_colors[k % len(tick_colors)], - (k + 1) * tick_step
+                    color, y_base = tick_colors[k % len(tick_colors)], - (row + 1) * tick_step
+                    row += 1
                     owner_ds = next((d for d in self.datasets if id(d) == phase.get("dataset_id")), None)
                     lam_phase = self._ds_lambda(owner_ds)
-                    # Bound the ticks by the range that was actually MEASURED,
-                    # not by the axis limits. A calculated reference pattern
-                    # now runs to 150 degrees 2theta, so a scan ending at,
-                    # say, 131.6 degrees drew a further trail of ticks over
-                    # empty axis beyond its own data -- which says nothing
-                    # about the identification, collides with the phase
-                    # labels at the right-hand edge, and makes a correct
-                    # match look like it predicts reflections that were
-                    # simply never scanned.
+                    # Bounded by the range actually MEASURED, not the axis
+                    # limits: a calculated pattern runs to 150 degrees, and a
+                    # scan ending earlier would otherwise trail ticks over empty
+                    # axis, predicting reflections that were never scanned.
                     tick_lo, tick_hi = self._measured_x_bounds(
                         owner_ds, x_mode, lam_phase, global_min_x, global_max_x)
                     tick_lo, tick_hi = max(tick_lo, xlim[0]), min(tick_hi, xlim[1])
-                    plot_x = []
-                    # No intensity cutoff here: this used to skip any
-                    # calculated line under 5% relative intensity (intensity
-                    # < 50 on the 0-1000 normalized scale), which silently
-                    # hid real, weak-but-genuine reflections of a correctly
-                    # identified phase from the tick marks -- making a
-                    # complete, correct match visually look incomplete, even
-                    # though the actual completeness check
-                    # (_peaks_explained_by_confirmed) never applied this
-                    # threshold and always used every line. The candidate-
-                    # preview overlay (_plot_phase_from_memory) never filtered
-                    # by intensity either; this now matches both.
-                    # Same scaling as everywhere else the phase's lines are
-                    # used, so the ticks sit where the match actually put them.
-                    # Every reflection the structure has, not only the strong
-                    # ones the reference database stores. With short-wavelength
-                    # radiation the difference is the whole high-angle half of
-                    # the plot: a silver-measured Si standard running to 111
-                    # degrees drew ticks only to 39, because that is as far as
-                    # the stored pattern's smallest d-spacing reaches at that
-                    # wavelength. See phase_all_d_spacings.
+                    # Every reflection the structure has, at the cell scaling
+                    # the match refined -- the same list the completeness check
+                    # uses (see phase_all_d_spacings, phase_two_theta).
                     ph_scale = float(phase.get("d_scale") or 1.0)
+                    plot_x = []
                     for d_raw in self.phase_all_d_spacings(phase):
                         d = d_raw * ph_scale
                         val = None
@@ -13071,63 +13187,65 @@ class XRDOriginPro(QMainWindow):
                     if plot_x:
                         self.ax.vlines(x=plot_x, ymin=y_base, ymax=y_base + tick_height, color=color, linewidth=1.5)
                         label_text = phase.get("display_label") or phase["name"]
-                        # The label shares its row with the phase's own ticks,
-                        # so wherever it goes some reflections may run under
-                        # it. Rather than settle on one compromise, position
-                        # and backing are left to the user: an opaque fill
-                        # hides the few ticks behind the text (they remain in
-                        # the hover tooltip and in exported data), while
-                        # turning it off keeps every tick visible instead.
-                        # The pad is generous because the box has to cover the
-                        # full height of the tick band, not just of the text.
-                        label_x = self.spin_phase_label_x.value()
-                        # Align away from the nearer edge, so the text stays
-                        # inside the axes at either extreme.
-                        label_ha = 'right' if label_x > 0.6 else ('left' if label_x < 0.4 else 'center')
-                        bbox_cfg = None
-                        if self.check_phase_label_bg.isChecked() or self.check_phase_label_border.isChecked():
-                            bbox_cfg = dict(
-                                facecolor=(self.phase_label_bg_color
-                                           if self.check_phase_label_bg.isChecked() else 'none'),
-                                edgecolor=(color if self.check_phase_label_border.isChecked() else 'none'),
-                                linewidth=0.8, pad=4.0)
-                        self.ax.text(label_x, y_base + tick_height / 2, f"{label_text[:25]}", color=color, va='center',
-                                     ha=label_ha, fontsize=9, transform=trans_blended, zorder=5,
-                                     bbox=bbox_cfg)
+                        row_label(f"{label_text[:25]}", y_base, color)
                         self._phase_tick_regions.append((y_base, y_base + tick_height, phase))
+
+                # --- the candidate under the cursor, graded by coincidence ---
+                if preview_name is not None:
+                    y_base = - (row + 1) * tick_step
+                    db_d, db_i, _cid = self.search_results_memory[preview_name]
+                    c_scale = float(getattr(self, "_phase_cell_scale", {}).get(preview_name, 1.0))
+                    tol = self.spin_2th_tol.value()
+                    lo, hi = self._measured_x_bounds(sds, x_mode, lam_s, global_min_x, global_max_x)
+                    lo, hi = max(lo, xlim[0]), min(hi, xlim[1])
+                    peaks_tt = np.array([tt for tt, _ in peak_owners], dtype=float)
+                    owners = [o for _, o in peak_owners]
+                    graded = {"new": [], "shared": [], "none": []}
+                    hit_open = set()
+                    stick_x, stick_y = [], []
+                    for d, inten in zip(np.asarray(db_d, dtype=float), np.asarray(db_i, dtype=float)):
+                        d = d * c_scale
+                        if not np.isfinite(d) or d <= lam_s / 2.0:
+                            continue
+                        tt = float(np.degrees(2.0 * np.arcsin(lam_s / (2.0 * d))))
+                        val = to_plot_x(tt, lam_s)
+                        if val is None or not (lo <= val <= hi):
+                            continue
+                        stick_x.append(val)
+                        stick_y.append((inten / 1000.0) * global_max_y)
+                        cls = "none"
+                        if peaks_tt.size:
+                            j = int(np.argmin(np.abs(peaks_tt - tt)))
+                            if abs(peaks_tt[j] - tt) <= tol:
+                                if owners[j] is None:
+                                    cls = "new"
+                                    hit_open.add(j)
+                                else:
+                                    cls = "shared"
+                        graded[cls].append(val)
+                    style = {"new": (1.0, 2.2, 1.0), "shared": (0.55, 1.2, 0.55), "none": (0.3, 1.0, 0.3)}
+                    for cls, xs in graded.items():
+                        if xs:
+                            frac, lw, alpha = style[cls]
+                            self.ax.vlines(x=xs, ymin=y_base, ymax=y_base + frac * tick_height,
+                                           color=candidate_color, linewidth=lw, alpha=alpha, zorder=4)
+                    n_open = sum(1 for o in owners if o is None)
+                    tag = (f"  – explains {len(hit_open)} of {n_open} unexplained"
+                           if show_peak_row and n_open else "")
+                    # The "[ID nnnn]" disambiguator is dropped here: the row is
+                    # for reading which reflections are new, and the ID was
+                    # what pushed the count off the end of the label.
+                    short = re.sub(r'\s*\[ID\s+\d+\]', '', preview_name)
+                    short = short if len(short) <= 30 else short[:29] + "…"
+                    row_label(f"▸ {short}{tag}", y_base, candidate_color)
+                    # The stick pattern stays over the data as well, lighter, for
+                    # the intensity comparison the strip cannot show.
+                    if stick_x:
+                        self.overlay_lines = self.ax.vlines(x=stick_x, ymin=0, ymax=stick_y,
+                                                            color=candidate_color, linewidth=1.5,
+                                                            alpha=0.35, zorder=2)
             else:
                 lowest_tick = 0
-
-            # Plot overlay from search results
-            if self.overlay_lines is not None and self.table_matches.selectedItems():
-                phase_name = self.table_matches.item(self.table_matches.selectedItems()[0].row(), 0).text()
-                if phase_name in self.search_results_memory:
-                    db_d, db_i, _ = self.search_results_memory[phase_name]
-                    search_idx = self.combo_search_ds.currentIndex()
-                    lam_search = self._ds_lambda(self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None)
-                    plot_x, plot_y = [], []
-                    xlim = self.ax.get_xlim()
-                    # Same reasoning as the confirmed-phase ticks above: a
-                    # preview must not predict reflections outside the range
-                    # the pattern was actually scanned over.
-                    ov_ds = self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None
-                    ov_lo, ov_hi = self._measured_x_bounds(
-                        ov_ds, x_mode, lam_search, global_min_x, global_max_x)
-                    ov_lo, ov_hi = max(ov_lo, xlim[0]), min(ov_hi, xlim[1])
-                    for d, intensity in zip(db_d, db_i):
-                        val = None
-                        if "2θ" in x_mode and d > lam_search / 2.0:
-                            val = np.degrees(2.0 * np.arcsin(lam_search / (2.0 * d)))
-                        elif "d" in x_mode:
-                            val = d
-                        elif "1/Q" in x_mode:
-                            val = d / (2.0 * np.pi)
-                        if val is not None and ov_lo <= val <= ov_hi:
-                            plot_x.append(val)
-                            plot_y.append((intensity / 1000.0) * global_max_y)
-                    if plot_x:
-                        self.overlay_lines = self.ax.vlines(x=plot_x, ymin=0, ymax=plot_y, color='purple', linewidth=2,
-                                                            alpha=0.7)
 
             # Axis labels and formatting
             self.ax.set_xlabel(xlabel, fontsize=self.spin_f_label.value())
@@ -13167,7 +13285,7 @@ class XRDOriginPro(QMainWindow):
                 self.ax.autoscale(enable=True, axis='both', tight=None)
 
                 # Adjust bottom for confirmed phases
-                if self.confirmed_phases and tick_height > 0:
+                if strip_shown and tick_height > 0:
                     current_bottom = self.ax.get_ylim()[0]
                     new_bottom = min(current_bottom, lowest_tick - tick_height * 0.5)
                     self.ax.set_ylim(bottom=new_bottom)
