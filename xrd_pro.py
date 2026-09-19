@@ -10766,7 +10766,8 @@ class XRDOriginPro(QMainWindow):
 
     @staticmethod
     def _cif_debye_waller(cif_txt, structure, default_B=0.30):
-        """Per-element isotropic B from the CIF, falling back to `default_B`.
+        """Per-element isotropic B from the CIF, anisotropic parameters
+        included as their isotropic equivalent, falling back to `default_B`.
 
         Not an optional refinement. Without any thermal damping the
         calculated intensities of near-degenerate reflections can rank in the
@@ -10784,7 +10785,11 @@ class XRDOriginPro(QMainWindow):
         differently and the ratio picks up several per cent that has nothing
         to do with either structure -- a corundum entry with no reported
         parameters read 0.972 against the standard at the previous fallback
-        of 0.5, and reads 0.994 at this one. It is also consistent with what
+        of 0.5, and reads 0.994 at this one. (That was the 1990 entry, whose
+        parameters are anisotropic and were not read at the time; it now
+        uses its own, reads 1.012, and its three strongest lines fall within
+        4% of one another, so that which of them counts as strongest is
+        itself decided by fractions of a per cent.) It is also consistent with what
         powder refinement of these materials returns: on the mixtures of
         Section 3 the refined values run from 0.18 to 0.86, with the oxides
         at the lower end. A phase whose CIF does report its own parameters is
@@ -10825,6 +10830,47 @@ class XRDOriginPro(QMainWindow):
                             if 0.0 <= val < 8.0:
                                 found.setdefault(sym.group(0), val)
                     j += 1
+            # An element whose sites carry only anisotropic parameters would
+            # otherwise fall back to default_B although its entry reports its
+            # displacements in full -- the 1990 corundum and 1991 rutile
+            # entries among them. Each is reduced to the isotropic equivalent
+            # a structure report quotes, U_eq = (1/3) sum_ij U_ij a*_i a*_j
+            # (a_i . a_j), which is exact for any cell.
+            missing = {str(e.symbol) for e in structure.composition.elements} - set(found)
+            if missing:
+                def col(tag):
+                    return XRDOriginPro._cif_loop_column(cif_txt, tag)
+                labels = col("_atom_site_aniso_label")
+                kind = "U" if col("_atom_site_aniso_U_11") else ("B" if col("_atom_site_aniso_B_11") else None)
+                if labels and kind:
+                    comps = {ij: col(f"_atom_site_aniso_{kind}_{ij}")
+                             for ij in ("11", "22", "33", "12", "13", "23")}
+                    site_labels = col("_atom_site_label")
+                    site_types = col("_atom_site_type_symbol")
+                    label_type = (dict(zip(site_labels, site_types))
+                                  if len(site_types) == len(site_labels) else {})
+                    metric = np.asarray(structure.lattice.metric_tensor, dtype=float)
+                    astar = np.asarray(structure.lattice.reciprocal_lattice_crystallographic.abc, dtype=float)
+                    for k, lab in enumerate(labels):
+                        try:
+                            u = {ij: float(re.sub(r'\(.*?\)', '', comps[ij][k])) for ij in comps}
+                        except (ValueError, IndexError):
+                            continue
+                        tensor = np.array([[u["11"], u["12"], u["13"]],
+                                           [u["12"], u["22"], u["23"]],
+                                           [u["13"], u["23"], u["33"]]])
+                        # A displacement tensor is positive definite. One
+                        # that is not was mis-transcribed -- AMCSD-derived
+                        # COD entries have been found with the six values in
+                        # U11 U12 U13 U22 U23 U33 order under U11 U22 U33
+                        # U12 U13 U23 labels -- and is ignored, not averaged.
+                        if not np.all(np.linalg.eigvalsh(tensor) > 0.0):
+                            continue
+                        eq = float(np.sum(tensor * np.outer(astar, astar) * metric) / 3.0)
+                        val = eq * 8.0 * math.pi ** 2 if kind == "U" else eq
+                        sym = re.match(r"[A-Z][a-z]?", label_type.get(lab, lab))
+                        if sym and sym.group(0) in missing and 0.0 <= val < 8.0:
+                            found.setdefault(sym.group(0), val)
         except Exception:
             found = {}
         return {str(e.symbol): found.get(str(e.symbol), default_B)
