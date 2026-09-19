@@ -12277,6 +12277,7 @@ class XRDOriginPro(QMainWindow):
         colors = ['blue', 'red', 'green', 'purple', 'orange', 'cyan', 'magenta']
         res_text = "<b>Results W-H:</b><br>"
         reading = []
+        report_phases = []   # (name, result line, reading), for the PDF report
         color_idx = 0
         for g_key, data in phase_groups.items():
             if not data["x"]:
@@ -12322,6 +12323,8 @@ class XRDOriginPro(QMainWindow):
                             "strain the true size is larger. Fit two or more reflections of it "
                             "for a line.")
                 reading.append(f"<p><font color='{col}'><b>{g_key}</b></font> — {one_line}</p>")
+                report_phases.append((g_key, f"Size: {D/10.0:.1f}{sD} nm | Strain: N/A "
+                                             f"(one reflection)", one_line))
             else:
                 SY = np.array(data["sy"], dtype=float)
                 strain, intercept, s_strain, s_int, chi2_red, weighted = \
@@ -12353,6 +12356,8 @@ class XRDOriginPro(QMainWindow):
                 phase_reading = self._wh_reading(
                     data, (strain, intercept, s_strain, s_int, chi2_red, weighted), K, lam, U, V, W)
                 reading.append(f"<p><font color='{col}'><b>{g_key}</b></font> — {phase_reading}</p>")
+                report_phases.append((g_key, f"Size: {size_txt} | Strain: {strain_txt}{note}",
+                                      phase_reading))
                 xf = np.linspace(0, max(X_wh) * 1.1, 100)
                 self.ax_wh.plot(xf, strain * xf + intercept, '--', color=col, alpha=0.7)
         self.lbl_micro_res.setText(res_text)
@@ -12365,6 +12370,12 @@ class XRDOriginPro(QMainWindow):
             f"broadening grows with angle. Instrument removed with U, V, W; {model}.</i>" +
             "".join(reading))
         self.lbl_micro_reading.show()
+        self._wh_report = {
+            "dataset": self.combo_micro_ds.currentText(),
+            "settings": (f"K = {K:.2f}, λ = {lam:.5f} Å; instrument U = {U:.6f}, "
+                         f"V = {V:.6f}, W = {W:.6f}; {model}"),
+            "phases": report_phases,
+        }
         self.ax_wh.set_xlabel(r'$4 \sin(\theta)$')
         self.ax_wh.set_ylabel(r'$\beta \cos(\theta)$')
         self.ax_wh.set_title(f"Williamson-Hall Plot ({'Anisotropic' if any_anisotropic else 'Isotropic'})")
@@ -14091,6 +14102,87 @@ class XRDOriginPro(QMainWindow):
             except Exception as e:
                 QMessageBox.warning(self, "Error", f"Export failed:\n{e}")
 
+    @staticmethod
+    def _html_to_plain(text):
+        """The rich text shown on screen as plain text for the PDF: the chi2
+        'red' subscript run on, any other written with an underscore, line
+        breaks kept, tags dropped, entities decoded."""
+        import html as _html
+        t = re.sub(r"<sub>(.*?)</sub>",
+                   lambda m: m.group(1) if m.group(1) == "red" else "_" + m.group(1), text)
+        t = re.sub(r"<br\s*/?>", "\n", t)
+        t = re.sub(r"<[^>]+>", "", t)
+        return _html.unescape(t)
+
+    def _pdf_wh_reading_pages(self, pdf, wh):
+        """Williamson-Hall results and their reading, as A4 text pages.
+
+        The report used to carry only the per-peak table, so the size and
+        strain themselves, and what the fit does and does not support, were
+        on screen but not in the document that leaves the lab. The reading
+        is the same text the Microstructure tab shows, one paragraph per
+        heading, wrapped and continued onto further pages as needed."""
+        import textwrap
+        width = 92
+        head = [("Microstructure (Williamson-Hall): results and reading", "title")]
+        head.append((f"Dataset: {wh.get('dataset', '')}", "small"))
+        for ln in textwrap.wrap(self._html_to_plain(wh.get("settings", "")), width):
+            head.append((ln, "small"))
+        head.append(("", "gap"))
+        intro = ("Each line is β·cosθ = Kλ/D + ε·4 sinθ: the intercept is set by the crystallite "
+                 "size D, which broadens every reflection alike in these coordinates, and the "
+                 "slope by the microstrain ε, whose broadening grows with angle. The reading "
+                 "below says, for each phase, what its line supports.")
+        for ln in textwrap.wrap(intro, width):
+            head.append((ln, "italic"))
+        # One block per phase, kept on one page when it fits on one.
+        blocks = [head]
+        for name, result, reading in wh["phases"]:
+            block = [("", "gap"), (name, "head")]
+            for ln in textwrap.wrap(self._html_to_plain(result), width):
+                block.append((ln, "result"))
+            for part in re.split(r"(?=<b>)", reading):
+                plain = self._html_to_plain(part).strip()
+                if not plain:
+                    continue
+                block.append(("", "pgap"))
+                for ln in textwrap.wrap(plain, width):
+                    block.append((ln, "body"))
+            blocks.append(block)
+        style = {"title": dict(fontsize=13, fontweight="bold"),
+                 "head": dict(fontsize=10.5, fontweight="bold"),
+                 "result": dict(fontsize=9.5, fontweight="bold", color="#333333"),
+                 "body": dict(fontsize=9),
+                 "small": dict(fontsize=8.5, color="#444444"),
+                 "italic": dict(fontsize=9, style="italic", color="#444444"),
+                 "gap": dict(fontsize=9), "pgap": dict(fontsize=9)}
+        step = {"title": 0.032, "head": 0.024, "gap": 0.010, "pgap": 0.004}
+        top, bottom = 0.95, 0.05
+        page = None
+        y = 0.0
+
+        def new_page():
+            nonlocal page, y
+            if page is not None:
+                pdf.savefig(page)
+                plt.close(page)
+            page = plt.figure(figsize=(8.27, 11.69))
+            y = top
+
+        for block in blocks:
+            height = sum(step.get(kind, 0.0175) for _, kind in block)
+            if page is None or (y - height < bottom and height <= top - bottom):
+                new_page()
+            for text, kind in block:
+                if y < bottom:
+                    new_page()
+                if text:
+                    page.text(0.08, y, text, ha="left", va="top", **style[kind])
+                y -= step.get(kind, 0.0175)
+        if page is not None:
+            pdf.savefig(page)
+            plt.close(page)
+
     def export_pdf_report(self):
         """Generate a full PDF report with all plots and tables."""
         if not self.datasets:
@@ -14131,6 +14223,9 @@ class XRDOriginPro(QMainWindow):
                     tab2.set_fontsize(9)
                 pdf.savefig(fig_tab)
                 plt.close(fig_tab)
+                wh = getattr(self, "_wh_report", None)
+                if wh and wh.get("phases") and self.table_micro.rowCount() > 0:
+                    self._pdf_wh_reading_pages(pdf, wh)
             QMessageBox.information(self, "Success", "PDF Report successfully generated!")
         except Exception as e:
             QMessageBox.warning(self, "Export Error", f"Failed to generate PDF:\n{e}")

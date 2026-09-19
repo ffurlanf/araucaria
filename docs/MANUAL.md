@@ -228,7 +228,7 @@ The same limitation still affects the **match score**, and is not something the 
 
 **Export actions**
 - **EXPORT GRAPHIC (600 DPI)** — saves the current main plot as PNG, PDF, or SVG at the dimensions set above.
-- **GENERATE FULL PDF REPORT** — a multi-page PDF with every populated plot (Main pattern, W-H, In-Situ map, Kinetics), the RIR table, and the microstructure table, with a date/radiation header.
+- **GENERATE FULL PDF REPORT** — a multi-page PDF with every populated plot (Main pattern, W-H, In-Situ map, Kinetics), the RIR table, and the microstructure table, with a header giving the date the report was made and the radiation. When a Williamson–Hall analysis has been run, it closes with the results and the **reading of the fit** for each phase, as shown in Tab 5 — size, strain and χ²ᵣₑ𝒹 with the paragraph on slope, intercept, division, leverage and scatter — together with the dataset, K, λ, U, V, W and subtraction model it was computed with, so the interpretation leaves the lab with the numbers. Each phase is kept on one page where it fits.
 
 ---
 
