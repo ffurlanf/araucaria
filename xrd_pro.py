@@ -10877,8 +10877,11 @@ class XRDOriginPro(QMainWindow):
                 for e in structure.composition.elements}
 
     @classmethod
-    def rir_from_cif(cls, cif_txt, wavelength="CuKa1"):
-        """(I/Ic numerator, 2theta of the strongest line) for one structure.
+    def rir_from_cif(cls, cif_txt, wavelength="CuKa1", with_lines=False):
+        """(I/Ic numerator, 2theta of the strongest line) for one structure,
+        and with_lines=True adds every calculated line as (2theta array,
+        weight-normalised intensity array) in the same units as the
+        numerator, for the multi-line intensity estimate.
 
         The reference intensity ratio of a phase is the intensity of its
         strongest line relative to corundum's in a 1:1 mixture by weight. For
@@ -10903,7 +10906,12 @@ class XRDOriginPro(QMainWindow):
         if mass <= 0 or st.volume <= 0:
             return None
         k = int(np.argmax(pattern.y))
-        return float(np.max(pattern.y)) / (st.volume * mass), float(pattern.x[k])
+        numer = float(np.max(pattern.y)) / (st.volume * mass)
+        if with_lines:
+            return (numer, float(pattern.x[k]),
+                    (np.asarray(pattern.x, dtype=float),
+                     np.asarray(pattern.y, dtype=float) / (st.volume * mass)))
+        return numer, float(pattern.x[k])
 
     def _fetch_cif_for_cod(self, cod_id):
         """The stored CIF text for a COD id, from any loaded database."""
@@ -10926,6 +10934,66 @@ class XRDOriginPro(QMainWindow):
             except Exception:
                 continue
         return None
+
+    # The measured intensity is taken from several lines, not one. I/Ic is
+    # defined on the strongest line, but a well-determined corundum has three
+    # lines within 4% of one another (57.48, 43.34 and 35.14 degrees), so
+    # which one is "strongest" is decided by fractions of a per cent, while
+    # the measured ratios between them in a real mixture depart from the
+    # calculated ones by several per cent (orientation, microabsorption,
+    # counting statistics). Read from one line, six sound COD entries of
+    # corundum put its weight fraction in the Al2O3/TiO2/NaCl mixture between
+    # 31.7% and 35.0%; read from several, between 35.8% and 36.3%. Summing the measured areas of the strongest clean lines and dividing by
+    # the sum of their calculated intensities averages over those departures
+    # instead of betting on one of them.
+    RIR_LINE_FRACTION = 0.25    # lines at least this share of the strongest
+    RIR_MAX_LINES = 6
+    RIR_OVERLAP_FRACTION = 0.02  # another phase's line this strong spoils a window
+
+    def _rir_line_groups(self, r, calc, half, x_data):
+        """[(centre 2theta, calculated intensity inside its window)] for the
+        lines of confirmed phase r that take part in its intensity estimate.
+
+        A line qualifies when it is at least RIR_LINE_FRACTION of the phase's
+        strongest, its whole window lies inside the data, no other confirmed
+        phase has a line inside that window of RIR_OVERLAP_FRACTION or more of
+        its own strongest -- the measured area would contain it -- and the
+        window does not overlap one already taken. Lines of the same phase
+        that share a window are counted together, since the measured area
+        contains all of them. If nothing qualifies, the strongest line alone
+        is used, as before this estimate existed."""
+        _numer, th2_strong, x_c, y_c = calc[r]
+        lo, hi = float(np.min(x_data)), float(np.max(x_data))
+
+        def inside(c):
+            win = (x_data >= c - half) & (x_data <= c + half)
+            return c - half >= lo and c + half <= hi and np.count_nonzero(win) >= 3
+
+        def clean(c):
+            for r2, (_n2, _t2, x2, y2) in calc.items():
+                if r2 == r or y2.size == 0:
+                    continue
+                near = np.abs(x2 - c) <= half
+                if np.any(y2[near] >= self.RIR_OVERLAP_FRACTION * float(np.max(y2))):
+                    return False
+            return True
+
+        def own(c):
+            return float(np.sum(y_c[np.abs(x_c - c) <= half]))
+
+        groups = []
+        y_max = float(np.max(y_c))
+        for k in np.argsort(y_c)[::-1]:
+            if y_c[k] < self.RIR_LINE_FRACTION * y_max or len(groups) >= self.RIR_MAX_LINES:
+                break
+            c = float(x_c[k])
+            if any(abs(c - g) <= 2.0 * half for g, _ in groups):
+                continue
+            if inside(c) and clean(c):
+                groups.append((c, own(c)))
+        if not groups and inside(th2_strong):
+            groups = [(th2_strong, own(th2_strong))]
+        return groups
 
     def compute_rir_from_structures(self):
         """Fill the RIR table from the phases' own crystal structures.
@@ -10982,7 +11050,10 @@ class XRDOriginPro(QMainWindow):
             x_raw = np.asarray(x_raw, dtype=float)
 
             done, skipped = [], []
-            self.table_rir.blockSignals(True)
+            # First pass: every phase's calculated lines, placed where they
+            # sit in THIS sample (cell scaling included), since deciding
+            # whether a line is clean needs the other phases' lines too.
+            calc = {}
             for r, phase in enumerate(self.confirmed_phases):
                 if r >= self.table_rir.rowCount():
                     break
@@ -10991,37 +11062,55 @@ class XRDOriginPro(QMainWindow):
                     skipped.append((phase["name"], "no CIF stored for this entry"))
                     continue
                 try:
-                    got = self.rir_from_cif(cif, wl)
+                    got = self.rir_from_cif(cif, wl, with_lines=True)
                 except Exception as exc:
                     skipped.append((phase["name"], str(exc)[:60]))
                     continue
                 if not got:
                     skipped.append((phase["name"], "no reflections calculated"))
                     continue
-                numer, th2_calc = got
-                rir = numer / ref
-                # Where the line actually sits in THIS sample, cell scaling
-                # included, so the integration window is on the real peak.
-                th2_obs = th2_calc
+                numer, th2_calc, (x_c, y_c) = got
                 scale = float(phase.get("d_scale") or 1.0)
                 if abs(scale - 1.0) > 1e-9:
+                    sin_s = np.clip(np.sin(np.radians(x_c / 2.0)) / scale, -1.0, 1.0)
+                    x_c = np.degrees(2.0 * np.arcsin(sin_s))
                     sin_s = np.clip(np.sin(np.radians(th2_calc / 2.0)) / scale, -1.0, 1.0)
-                    th2_obs = float(np.degrees(2.0 * np.arcsin(sin_s)))
-                half = max(3.0 * self.spin_2th_tol.value(), 0.3)
-                sel = (x_raw >= th2_obs - half) & (x_raw <= th2_obs + half)
-                if np.count_nonzero(sel) < 3:
+                    th2_calc = float(np.degrees(2.0 * np.arcsin(sin_s)))
+                calc[r] = (numer, th2_calc, x_c, y_c)
+
+            half = max(3.0 * self.spin_2th_tol.value(), 0.3)
+            self.table_rir.blockSignals(True)
+            for r, (numer, th2_obs, x_c, y_c) in calc.items():
+                phase = self.confirmed_phases[r]
+                rir = numer / ref
+                groups = self._rir_line_groups(r, calc, half, x_raw)
+                if not groups:
                     skipped.append((phase["name"], f"line at {th2_obs:.2f} deg is outside the data"))
                     continue
-                area = float(np.trapezoid(y_net[sel], x_raw[sel]))
-                it_i = QTableWidgetItem(f"{area:.1f}")
+                area_sum = calc_sum = 0.0
+                for centre, calc_i in groups:
+                    sel = (x_raw >= centre - half) & (x_raw <= centre + half)
+                    area_sum += float(np.trapezoid(y_net[sel], x_raw[sel]))
+                    calc_sum += calc_i
+                # The integrated intensity the strongest line would have,
+                # estimated from all the lines used: their measured areas in
+                # the proportion the structure predicts. I/Ic keeps its
+                # conventional one-line definition, so a value typed over it
+                # from a table still pairs with this column correctly.
+                equiv = area_sum * numer / calc_sum
+                it_i = QTableWidgetItem(f"{equiv:.1f}")
                 it_r = QTableWidgetItem(f"{rir:.3f}")
+                where = ", ".join(f"{c:.2f}" for c, _ in groups)
+                it_i.setToolTip(
+                    f"Integrated intensity of the strongest line ({th2_obs:.3f}° 2θ), "
+                    f"estimated from {len(groups)} line(s) at {where}° measured over "
+                    f"±{half:.2f}° each and scaled by their calculated share.")
                 it_r.setToolTip(
-                    f"Computed from the deposited structure. Strongest line at "
-                    f"{th2_obs:.3f}° 2θ; the intensity beside it is that line's "
-                    f"integrated area over ±{half:.2f}°.")
+                    f"Computed from the deposited structure: the strongest line, at "
+                    f"{th2_obs:.3f}° 2θ, relative to corundum's.")
                 self.table_rir.setItem(r, 1, it_i)
                 self.table_rir.setItem(r, 2, it_r)
-                done.append((phase["name"], rir, th2_obs, area))
+                done.append((phase["name"], rir, th2_obs, equiv, len(groups)))
             self.table_rir.blockSignals(False)
             self.calculate_rir()
         finally:
@@ -11032,10 +11121,12 @@ class XRDOriginPro(QMainWindow):
                 self, "Nothing Computed",
                 "No phase could be handled:\n\n" +
                 "\n".join(f"• {n}: {why}" for n, why in skipped))
-        msg = ("I/Ic computed from each phase's own structure, paired with that "
-               "line's integrated intensity:\n\n")
-        for n, rir, t2, area in done:
-            msg += f"    {n[:34]:<34}  I/Ic = {rir:.3f}   at {t2:.3f}°   I = {area:.1f}\n"
+        msg = ("I/Ic computed from each phase's own structure, paired with the "
+               "integrated intensity of its strongest line, estimated from its "
+               "strongest clean lines together:\n\n")
+        for n, rir, t2, area, n_lines in done:
+            msg += (f"    {n[:34]:<34}  I/Ic = {rir:.3f}   at {t2:.3f}°   "
+                    f"I = {area:.1f}  ({n_lines} line{'s' if n_lines != 1 else ''})\n")
         msg += ("\nCorundum is 1.000 by definition and sets the scale. These are "
                 "calculated for an ideal randomly oriented powder: preferred "
                 "orientation, microabsorption and a poor background estimate all "
