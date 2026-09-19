@@ -6005,8 +6005,10 @@ class XRDOriginPro(QMainWindow):
             "removing it, so a residue diffracts and puts a satellite of every\n"
             "strong reflection at lower angle. Those satellites belong to no\n"
             "phase, so they are reported as unexplained and can never be\n"
-            "identified. Only peaks close to a predicted Kβ position AND much\n"
-            "weaker than their parent are skipped; you can still add one by hand."
+            "identified. Only peaks close to a predicted Kβ position AND no\n"
+            "stronger, relative to their parent, than the Kβ residue measured\n"
+            "under this pattern's strongest reflections are skipped; you can\n"
+            "still add one by hand."
         )
         self.check_filter_kbeta.stateChanged.connect(self.auto_find_peaks)
 
@@ -8982,8 +8984,43 @@ class XRDOriginPro(QMainWindow):
                     echoes.add(p2)
         return echoes
 
+    @staticmethod
+    def _kbeta_residue(pos, hts, profile_x, profile_y, ratio, tol_deg=0.10, n_parents=5):
+        """Upper bound on this pattern's Kbeta/Kalpha height ratio, or None.
+
+        The surviving Kbeta fraction is a property of the tube and its filter
+        or monochromator, common to every reflection, so it can be read off the
+        pattern itself where it is easiest to see: under the strongest
+        reflections. For each of the n_parents strongest detected peaks, the
+        profile's maximum within tol_deg of the predicted satellite position,
+        divided by the parent's height, bounds the residue from above -- a
+        satellite contributes to that maximum, and so may noise, a reflection
+        tail, or another reflection that happens to fall there. The smallest of
+        those bounds is the estimate: one parent whose satellite position is
+        clear is enough, and a coincidence at another can only raise its own
+        bound, never lower the minimum."""
+        x = np.asarray(profile_x, dtype=float)
+        y = np.asarray(profile_y, dtype=float)
+        if x.size < 3 or x.size != y.size:
+            return None
+        bounds = []
+        for k in np.argsort(hts)[::-1][:n_parents]:
+            if hts[k] <= 0:
+                continue
+            sin_b = ratio * math.sin(math.radians(pos[k] / 2.0))
+            if not (0.0 < sin_b <= 1.0):
+                continue
+            predicted = math.degrees(2.0 * math.asin(sin_b))
+            if predicted - tol_deg < x[0] or predicted + tol_deg > x[-1]:
+                continue
+            window = (x >= predicted - tol_deg) & (x <= predicted + tol_deg)
+            if window.any():
+                bounds.append(max(float(np.max(y[window])), 0.0) / float(hts[k]))
+        return min(bounds) if bounds else None
+
     def _kbeta_echo_positions(self, peak_positions, peak_heights, lam_alpha, lam_beta,
-                              tol_deg=0.10, max_relative_height=0.20):
+                              tol_deg=0.10, max_relative_height=0.20,
+                              profile_x=None, profile_y=None, residue_margin=3.0):
         """Detected 2theta positions that are the Kbeta satellite of a stronger
         reflection rather than a reflection of their own.
 
@@ -8994,13 +9031,24 @@ class XRDOriginPro(QMainWindow):
 
         Two conditions, because position alone is not enough to tell a satellite
         from a genuine reflection that happens to fall there. The candidate must
-        be within tol_deg of the predicted position AND be no more than
-        max_relative_height of its parent's height: surviving Kbeta is a small
-        fraction of Kalpha, so a peak comparable to its supposed parent is a
-        reflection in its own right. 20% is deliberately generous against the
-        few tenths of a percent seen after a working filter, so an instrument
-        with poor Kbeta suppression is still handled, while a real reflection of
-        similar strength is never taken for a satellite.
+        be within tol_deg of the predicted position AND no stronger, relative to
+        its parent, than surviving Kbeta can make it. max_relative_height (20%)
+        is the ceiling when nothing better is known -- generous against the few
+        tenths of a percent seen after a working filter, so an instrument with
+        poor Kbeta suppression is still handled.
+
+        When the profile is supplied, the ceiling is tightened to
+        residue_margin times the residue measured on this pattern (see
+        _kbeta_residue). A fixed 20% alone was measured to remove genuine
+        reflections: a weak line at the satellite position of a weak parent
+        passes it easily, although the satellite that parent could actually
+        produce is far below detection. On the Y2O3 round-robin pattern the
+        strongest reflection bounds the residue at 0.20%; the one peak there
+        at that ratio is the only one of the three the fixed ceiling removed
+        that the phase does not explain, while the other two, at 1.7% and 4.0%
+        of their supposed parents, are Y2O3 reflections. The margin allows for
+        satellite and parent differing in width, and so in height for the same
+        integrated intensity.
 
         Like the Kalpha2 filter, this only skips peaks during automatic
         detection; ds["peak_x_vals"] remains a plain set the user can add to by
@@ -9013,6 +9061,10 @@ class XRDOriginPro(QMainWindow):
         order = np.argsort(pos)
         pos, hts = pos[order], hts[order]
         ratio = float(lam_beta) / float(lam_alpha)
+        if profile_x is not None and profile_y is not None:
+            residue = self._kbeta_residue(pos, hts, profile_x, profile_y, ratio, tol_deg)
+            if residue is not None:
+                max_relative_height = min(max_relative_height, residue_margin * residue)
         echoes = set()
         for k in range(pos.size):
             sin_b = ratio * math.sin(math.radians(pos[k] / 2.0))
@@ -9105,7 +9157,8 @@ class XRDOriginPro(QMainWindow):
                     lam_alpha = self._ds_lambda(ds)
                     kb_echoes = self._kbeta_echo_positions(
                         pos_list, heights, lam_alpha,
-                        self.KBETA_WAVELENGTHS[kbeta_element])
+                        self.KBETA_WAVELENGTHS[kbeta_element],
+                        profile_x=x_search, profile_y=y_search)
                     if kb_echoes:
                         peak_positions = [p for p in pos_list if p not in kb_echoes]
             ds["peak_x_vals"] = set(peak_positions)
