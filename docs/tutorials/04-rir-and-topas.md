@@ -1,7 +1,7 @@
 # 4. Semi-quantitative analysis and Rietveld handover
 
 **Starting point.** The end of [tutorial 1](01-phase-identification.md): the
-1:1:1 Al₂O₃ / TiO₂ / NaCl mixture with all three phases confirmed and all 55
+1:1:1 Al₂O₃ / TiO₂ / NaCl mixture with all three phases confirmed and all 63
 peaks explained.
 
 **Data.** [`data/mixture-al2o3-tio2-nacl/X.xy`](data/mixture-al2o3-tio2-nacl/X.xy),
@@ -43,41 +43,54 @@ areas**. That is not a refinement, it is a correction: I/Ic is defined on
 integrated intensities, and pairing a computed ratio with a peak height is
 wrong in a way that gets worse the more a phase is broadened. On this mixture
 the halite is hand-ground and carries microstrain, so the same area arrives as
-a lower peak; using heights puts the composition 5.8 points from nominal where
-areas land within 1.9.
+a lower peak; using heights puts the composition 7.6 points from nominal where
+areas land within 2.8.
+
+And the intensity is read from **several lines**, not one. I/Ic is defined on a
+phase's strongest line, but corundum has three lines within 4% of one another,
+so which one is "strongest" is a matter of fractions of a per cent, while the
+measured ratios between them never match the calculated ones that closely.
+The program therefore measures each phase's strongest clean lines — up to six,
+each at least a quarter of the strongest, none sharing its integration window
+with a line of another confirmed phase — and scales their summed area by the
+strongest line's calculated share. Hover an intensity to see which lines went
+into it. Rutile shows why the overlap test matters: its strongest line, at
+27.44°, sits 0.07° from halite's 111, so only its lines at 54.28° and 36.05°
+are used.
 
 The table then reads:
 
 | phase | intensity | RIR | weight |
 |---|---|---|---|
-| Al₂O₃ | 715.5 | **0.994** | 34.87% |
-| Rutile — TiO₂ | 2325.3 | 3.589 | 31.39% |
-| Halite — NaCl | 3335.4 | 4.790 | 33.74% |
+| Al₂O₃ | 667.8 | **1.012** | 35.90% |
+| Rutile — TiO₂ | 2027.4 | 3.616 | 30.50% |
+| Halite — NaCl | 2958.5 | 4.789 | 33.61% |
 
 against 33.3% each by preparation.
 
 ### Step 3 — Use the built-in check
 
-**Corundum comes out at 0.994.** By definition it is 1.000: the scale is set
+**Corundum comes out at 1.012.** By definition it is 1.000: the scale is set
 by a corundum standard built into the program — cell, coordinates and
 displacement parameters of α-Al₂O₃ at room temperature — so that the same
-phase gives the same I/Ic whatever database it was matched against. The 0.994
+phase gives the same I/Ic whatever database it was matched against. The 1.012
 is the corundum *entry you confirmed* measured against that standard, and it
-agreeing to within half a percent is a free check that the whole calculation —
+agreeing to about a percent is a free check that the whole calculation —
 structure factors, multiplicities, Lorentz-polarisation, cell volumes — is
 behaving.
 
-A few per cent is normal here and tells you something specific: this COD entry
-reports no atomic displacement parameters, so the calculation falls back to a
-generic value instead of the entry's own. An entry that does report them lands
-closer. What would be worth stopping for is a gross deviation — 0.8, or 1.3 —
+A percent or two is normal here and tells you something specific: the entry
+and the standard are different determinations of the same structure, and this
+one's displacement parameters (anisotropic, reduced to their isotropic
+equivalent) are somewhat smaller than the standard's, which makes its lines a
+little stronger. What would be worth stopping for is a gross deviation — 0.8, or 1.3 —
 which means the structure being read is not the one you think it is. Note that
 this row does not affect the composition at all: the standard divides every
 phase's I/Ic alike, so it cancels in the normalisation.
 
 ### Step 4 — Know what you have
 
-Three phases within 2 points of a 1:1:1 preparation is a good semi-quantitative
+Three phases within 3 points of a 1:1:1 preparation is a good semi-quantitative
 result, and it took two clicks. But it is semi-quantitative, and the reasons
 are worth stating:
 
@@ -105,6 +118,12 @@ answer is to that choice. The weights recalculate as you type.
 Tab 4, **EXPORT TO TOPAS (.inp)**. Choose a folder. The program gathers each
 confirmed phase's CIF, converts it, and writes a refinement input named after
 your data file — here `X_Rietveld.inp`, 109 lines.
+
+The file and the refinement shown below were made before the program began
+confirming the best-determined entry of each phase, when rutile and halite
+came from COD 9007432 and 9008678; an export made now names 9004141 and
+9003308 instead. To reproduce the steps below exactly, untick **Confirm the
+best-determined entry of that phase** before confirming.
 
 A message confirms it, and says something worth reading:
 
@@ -244,13 +263,13 @@ Now the comparison is worth making:
 
 | phase | prepared | RIR (Part A) | Rietveld (gof 1.25) |
 |---|---|---|---|
-| Al₂O₃ | 33.3% | 35.25% | 35.93 ± 0.18% |
-| TiO₂ | 33.3% | 31.00% | 31.79 ± 0.19% |
-| NaCl | 33.3% | 33.74% | 32.28 ± 0.25% |
+| Al₂O₃ | 33.3% | 35.90% | 35.93 ± 0.18% |
+| TiO₂ | 33.3% | 30.50% | 31.79 ± 0.19% |
+| NaCl | 33.3% | 33.61% | 32.28 ± 0.25% |
 
-**The two-click RIR estimate agrees with the finished refinement to within 1.5
-points on every phase, and gets the direction of every deviation right.** Both
-say there is more corundum and less rutile than the 1:1:1 preparation implies.
+**The two-click RIR estimate agrees with the finished refinement to within 1.4
+points on every phase, and on corundum to 0.03.** Both say there is more
+corundum and less rutile than the 1:1:1 preparation implies.
 Two independent methods agreeing on the same departure from nominal is a
 stronger statement than either alone: it points at the specimen — preparation,
 microabsorption between a light and a heavy phase — rather than at the

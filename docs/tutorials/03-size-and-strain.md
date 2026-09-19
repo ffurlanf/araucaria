@@ -21,18 +21,21 @@ which reflection belongs to what. Run the identification of
 [tutorial 1](01-phase-identification.md) on this pattern: load, SNIP, find
 peaks, extract, search, confirm.
 
-Y₂O₃ comes first at 73.6%, and after confirming it:
+Y₂O₃ comes first at 73.5%, and after confirming it:
 
-> Success! All 74 extracted peaks have been explained by the confirmed phases.
+> Success! All 76 extracted peaks have been explained by the confirmed phases.
 
-**Note the peak count.** Detection finds 77 maxima and reports 74. The three
-skipped are Kβ satellites, at 26.34°, 43.63° and 51.67°. Neither a filter nor a
+**Note the peak count.** Detection finds 77 maxima and reports 76. The one
+skipped, at 26.34°, is the Kβ satellite of the strongest reflection. Neither a filter nor a
 monochromator — this pattern was collected through a diffracted-beam graphite
 monochromator — removes Kβ entirely, so a residue of a few tenths of a percent
 still diffracts and places a satellite of every strong reflection at lower
 angle. Those satellites belong to no phase and would be reported as
 unexplained for ever. **Skip Kβ satellites** in Tab 2 is on by default; untick
-it and re-detect if you want to see them.
+it and re-detect if you want to see them. It skips only what the residue can
+explain: this satellite stands at 0.20% of its parent, and the program measures
+that residue under the strongest reflections, so a weak Y₂O₃ reflection that
+merely sits where the satellite of some weaker line would fall is kept.
 
 ## Step 2 — Set the instrument function
 

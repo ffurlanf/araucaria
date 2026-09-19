@@ -49,21 +49,28 @@ the peaks, not through them.
 
 ## Step 3 — Find the peaks
 
-Tab 2, **Find Peaks Automatically**. With the default sensitivity of 100 this
-pattern yields **55 peaks**.
+Nothing to click: applying SNIP also finds the peaks. This pattern yields
+**63 peaks**. **Find Peaks Automatically** in Tab 2 repeats the detection
+whenever you change its settings.
 
-Sensitivity is a prominence threshold in counts, so it is absolute, not
-relative. That has a consequence worth knowing now rather than later: at low
-angle, where the pattern is intense, counting noise alone can exceed a low
-threshold and produce spurious peaks; at high angle, where intensities are
-small, real weak reflections can fall below it. If you drag the slider you will
-see both ends move. Somewhere between "obviously too many" and "obviously too
-few" there is a wide plateau where the answer does not change, and anywhere in
-that plateau is fine.
+The threshold is set in units of counting noise, not in counts. A peak is kept
+only if it rises above the base it stands on by five standard deviations
+(**Threshold: Noise-based**, 5σ), and for detector counts the standard
+deviation of a count is its square root, so the program knows how noisy each
+point is without being told. That matters because a fixed number of counts
+means different things across one pattern: where the background is high, noise
+alone can clear it; where it is low, genuine weak reflections fall short of it.
+Measured in units of the noise, the same setting suits the intense low-angle
+end and the weak high-angle end at once. Here every one of the 63 peaks turns
+out to belong to one of the three phases.
+
+Lower the σ and weaker peaks appear, but so does noise: at 3σ this pattern
+gives 77 peaks, three of them belonging to no phase. A reflection too weak for
+5σ that you can see is real is better added by hand with **Manual Peak Edit**.
 
 ## Step 4 — Search
 
-Tab 3. Click **Extract Peaks** to pull the 55 peaks into the table, then
+Tab 3. Click **Extract Peaks** to pull the 63 peaks into the table, then
 **Run Search (All Peaks)**. It takes about two seconds against a
 529,000-entry database.
 
@@ -71,13 +78,17 @@ The top of the list reads:
 
 | rank | phase | score | cell |
 |---|---|---|---|
-| 1 | Rutile — TiO₂ | 48.2% | +0.05% |
-| 2 | Al₂O₃ | 47.8% | +0.03% |
-| 3 | Ba₂FeReO₆ | 39.8% | −0.65% |
-| 4 | Halite — NaCl | 39.7% | +0.05% |
+| 1 | Al₂O₃ | 45.9% | +0.05% |
+| 2 | Rutile — TiO₂ | 45.7% | +0.05% |
+| 3 | Ba₂FeReO₆ | 39.2% | −0.65% |
+| 4 | EuNbO₃ | 38.2% | −0.72% |
+| 5 | SrSnO₃ | 38.2% | −0.92% |
+| … | | | |
+| 10 | Halite — NaCl | 36.1% | +0.05% |
 
-Two of the three phases are first and second, the third is fourth, and one
-stranger sits between them. That is a normal, good result — not a failure.
+Two of the three phases are first and second, and the third is tenth, behind
+seven strangers. That is a normal result, not a failure, and the next two
+steps show why it does not matter.
 
 **Where those two numbers come from.** They are the second and third columns of
 the Possible Matches table, and neither is explained anywhere on screen, so:
@@ -94,21 +105,22 @@ pattern at a 0.10° tolerance — which would otherwise flatter a high-symmetry
 phase with few lines.
 
 Two things follow from that, and both matter more than the number itself.
-**It is a ranking device, not a probability**: 48.2% does not mean 48% certain,
+**It is a ranking device, not a probability**: 45.9% does not mean 46% certain,
 and a correct identification routinely scores in the forties. And **scores are
 not comparable between runs**: extract more peaks and every score falls, since
 each phase then accounts for a smaller share of the pattern. Here, widening the
-peak range from 44 peaks to 55 took corundum from 55.0% to 47.8% without
+peak range from 46 peaks to 63 took corundum from 54.5% to 45.9% without
 changing a thing about the identification. Compare candidates within one list;
 never across two.
 
 **Read the Cell column as well as the score.** It is how much the entry's unit
 cell had to be stretched or squeezed to fit your data — the search refines one
 uniform scaling per candidate, and reports it as a percentage. The three real
-phases need +0.03% to +0.05%, all the same sign and size, which is the
-signature of a small shared instrumental offset rather than anything about the
-phases. The interloper needs −0.65%, twenty times more. A candidate that only
-fits after a large adjustment is weaker evidence than its score alone suggests.
+phases all need +0.05%, the same sign and size, which is the signature of a
+small shared instrumental offset rather than anything about the phases. The
+three strangers after them need −0.65% to −0.92%, more than ten times as much.
+A candidate that only fits after a large adjustment is weaker evidence than its
+score alone suggests.
 
 ## Step 5 — Confirm, one phase at a time
 
@@ -117,7 +129,18 @@ reflections appear as tick marks under the pattern, the peaks it explains turn
 grey in the Extracted Peaks table, and a message reports how much of the
 pattern is now accounted for.
 
-> 24 of 55 peaks explained
+> 29 of 63 peaks explained
+
+The status bar also says the phase was confirmed as **Al₂O₃ [ID 1000032]**
+rather than the row you selected, ID 1010951. That is deliberate. COD holds
+corundum dozens of times over, and the search, ranking on peak positions,
+cannot tell those entries apart; the one it put first is a 1928 determination
+with no displacement parameters, while 1000032 is a 1990 refinement. The peaks
+do not care which you confirm, but what is computed later from the structure —
+the I/Ic values in [tutorial 4](04-rir-and-topas.md), the weak reflections, the
+TOPAS export — does. The same happens to rutile and halite below. Untick
+**Confirm the best-determined entry of that phase**, under the buttons, to
+confirm exactly the row you select.
 
 A moment passes before that verdict appears. The program is computing the
 phase's complete reflection list from its crystal structure, including
@@ -125,18 +148,33 @@ reflections far too weak to be stored in the reference database, and it waits
 for that rather than answering from the stored subset.
 
 Now click **Run Search (All Peaks)** again. The search is not repeated on the
-whole pattern: only the peaks Al₂O₃ does not explain are searched. This is what
-lets a mixture be taken apart one phase at a time, and it matters — searching
-all peaks at once favours chemically complex candidates that clip a few
-reflections from every phase over the simple phases actually present.
+whole pattern: only the 34 peaks Al₂O₃ does not explain are searched. This is
+what lets a mixture be taken apart one phase at a time, and it matters —
+searching all peaks at once favours chemically complex candidates that clip a
+few reflections from every phase over the simple phases actually present.
+Halite, tenth a moment ago, is now third:
 
-Confirm **rutile** from the new list:
+| rank | phase | score | cell |
+|---|---|---|---|
+| 1 | Rutile — TiO₂ | 44.5% | +0.05% |
+| 2 | Ba₂FeReO₆ | 44.1% | −0.65% |
+| 3 | Halite — NaCl | 42.4% | +0.08% |
 
-> 45 of 55 peaks explained
+Select rutile and watch the strip under the pattern: its row reads *explains
+20 of 34 unexplained*. Confirm it:
 
-Search once more and confirm **halite**:
+> 52 of 63 peaks explained
 
-> Success! All 55 extracted peaks have been explained by the confirmed phases.
+Then confirm **halite** from the same list — no need to search again:
+
+> Success! All 63 extracted peaks have been explained by the confirmed phases.
+
+Why not search a third time? Try it: with only halite's eleven peaks left,
+halite comes fourteenth, behind perovskites such as LaFeO₃ at +0.59% and
+LaMnO₃ at +1.11% — cell adjustments that say they were fitted to the peaks
+rather than found in them. Eleven peaks carry little information, and a list
+scored on them is mostly a list of cells that can be made to fit. Confirm from the list in which the phase first stood out,
+and use the Cell column to tell it from the strangers.
 
 That message is the finish line. Nothing is left over, so there is no evidence
 of a fourth phase.
@@ -167,8 +205,9 @@ intensity is part of the score.
 The limit, not your data, chose the answer. Raise **Max cell scaling** and see
 whether the value settles somewhere inside the new range.
 
-**Far too many peaks, many of them noise.** Raise the sensitivity. You do not
-need every peak; you need the ones that are real.
+**Far too many peaks, many of them noise.** Raise the σ. You do not need every
+peak; you need the ones that are real. (With **Noise-based** unticked the
+threshold is a fixed number of counts instead, set by **Sensitivity**.)
 
 ---
 

@@ -65,7 +65,7 @@ each tutorial says what the common causes are.</p>
 <tr>
 <td>2</td>
 <td><a href="#t02">When a phase refuses to surface</a></td>
-<td>Iterative search, composition filters, why a real phase can rank tenth</td>
+<td>Iterative search, composition filters, why a real phase can rank seventh</td>
 <td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/cpd-1e">CPD-1e round robin</a></td>
 </tr>
 <tr>
@@ -145,18 +145,24 @@ halo. The default is a reasonable start for a crystalline powder.</p>
 <p>Look at the estimated curve on the plot before moving on. It should pass under
 the peaks, not through them.</p>
 <h2>Step 3 — Find the peaks</h2>
-<p>Tab 2, <strong>Find Peaks Automatically</strong>. With the default sensitivity of 100 this
-pattern yields <strong>55 peaks</strong>.</p>
-<p>Sensitivity is a prominence threshold in counts, so it is absolute, not
-relative. That has a consequence worth knowing now rather than later: at low
-angle, where the pattern is intense, counting noise alone can exceed a low
-threshold and produce spurious peaks; at high angle, where intensities are
-small, real weak reflections can fall below it. If you drag the slider you will
-see both ends move. Somewhere between &ldquo;obviously too many&rdquo; and &ldquo;obviously too
-few&rdquo; there is a wide plateau where the answer does not change, and anywhere in
-that plateau is fine.</p>
+<p>Nothing to click: applying SNIP also finds the peaks. This pattern yields
+<strong>63 peaks</strong>. <strong>Find Peaks Automatically</strong> in Tab 2 repeats the detection
+whenever you change its settings.</p>
+<p>The threshold is set in units of counting noise, not in counts. A peak is kept
+only if it rises above the base it stands on by five standard deviations
+(<strong>Threshold: Noise-based</strong>, 5σ), and for detector counts the standard
+deviation of a count is its square root, so the program knows how noisy each
+point is without being told. That matters because a fixed number of counts
+means different things across one pattern: where the background is high, noise
+alone can clear it; where it is low, genuine weak reflections fall short of it.
+Measured in units of the noise, the same setting suits the intense low-angle
+end and the weak high-angle end at once. Here every one of the 63 peaks turns
+out to belong to one of the three phases.</p>
+<p>Lower the σ and weaker peaks appear, but so does noise: at 3σ this pattern
+gives 77 peaks, three of them belonging to no phase. A reflection too weak for
+5σ that you can see is real is better added by hand with <strong>Manual Peak Edit</strong>.</p>
 <h2>Step 4 — Search</h2>
-<p>Tab 3. Click <strong>Extract Peaks</strong> to pull the 55 peaks into the table, then
+<p>Tab 3. Click <strong>Extract Peaks</strong> to pull the 63 peaks into the table, then
 <strong>Run Search (All Peaks)</strong>. It takes about two seconds against a
 529,000-entry database.</p>
 <p>The top of the list reads:</p>
@@ -172,32 +178,51 @@ that plateau is fine.</p>
 <tbody>
 <tr>
 <td>1</td>
-<td>Rutile — TiO₂</td>
-<td>48.2%</td>
+<td>Al₂O₃</td>
+<td>45.9%</td>
 <td>+0.05%</td>
 </tr>
 <tr>
 <td>2</td>
-<td>Al₂O₃</td>
-<td>47.8%</td>
-<td>+0.03%</td>
+<td>Rutile — TiO₂</td>
+<td>45.7%</td>
+<td>+0.05%</td>
 </tr>
 <tr>
 <td>3</td>
 <td>Ba₂FeReO₆</td>
-<td>39.8%</td>
+<td>39.2%</td>
 <td>−0.65%</td>
 </tr>
 <tr>
 <td>4</td>
+<td>EuNbO₃</td>
+<td>38.2%</td>
+<td>−0.72%</td>
+</tr>
+<tr>
+<td>5</td>
+<td>SrSnO₃</td>
+<td>38.2%</td>
+<td>−0.92%</td>
+</tr>
+<tr>
+<td>…</td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>10</td>
 <td>Halite — NaCl</td>
-<td>39.7%</td>
+<td>36.1%</td>
 <td>+0.05%</td>
 </tr>
 </tbody>
 </table>
-<p>Two of the three phases are first and second, the third is fourth, and one
-stranger sits between them. That is a normal, good result — not a failure.</p>
+<p>Two of the three phases are first and second, and the third is tenth, behind
+seven strangers. That is a normal result, not a failure, and the next two
+steps show why it does not matter.</p>
 <p><strong>Where those two numbers come from.</strong> They are the second and third columns of
 the Possible Matches table, and neither is explained anywhere on screen, so:</p>
 <p>The <strong>score</strong> is one percentage combining five quantities: how closely the
@@ -211,45 +236,94 @@ lands inside some matching window by chance — 28% of them, for a 145-peak
 pattern at a 0.10° tolerance — which would otherwise flatter a high-symmetry
 phase with few lines.</p>
 <p>Two things follow from that, and both matter more than the number itself.
-<strong>It is a ranking device, not a probability</strong>: 48.2% does not mean 48% certain,
+<strong>It is a ranking device, not a probability</strong>: 45.9% does not mean 46% certain,
 and a correct identification routinely scores in the forties. And <strong>scores are
 not comparable between runs</strong>: extract more peaks and every score falls, since
 each phase then accounts for a smaller share of the pattern. Here, widening the
-peak range from 44 peaks to 55 took corundum from 55.0% to 47.8% without
+peak range from 46 peaks to 63 took corundum from 54.5% to 45.9% without
 changing a thing about the identification. Compare candidates within one list;
 never across two.</p>
 <p><strong>Read the Cell column as well as the score.</strong> It is how much the entry&rsquo;s unit
 cell had to be stretched or squeezed to fit your data — the search refines one
 uniform scaling per candidate, and reports it as a percentage. The three real
-phases need +0.03% to +0.05%, all the same sign and size, which is the
-signature of a small shared instrumental offset rather than anything about the
-phases. The interloper needs −0.65%, twenty times more. A candidate that only
-fits after a large adjustment is weaker evidence than its score alone suggests.</p>
+phases all need +0.05%, the same sign and size, which is the signature of a
+small shared instrumental offset rather than anything about the phases. The
+three strangers after them need −0.65% to −0.92%, more than ten times as much.
+A candidate that only fits after a large adjustment is weaker evidence than its
+score alone suggests.</p>
 <h2>Step 5 — Confirm, one phase at a time</h2>
 <p>Select <strong>Al₂O₃</strong> and click <strong>Confirm Phase</strong>. Three things happen: its
 reflections appear as tick marks under the pattern, the peaks it explains turn
 grey in the Extracted Peaks table, and a message reports how much of the
 pattern is now accounted for.</p>
 <blockquote>
-<p>24 of 55 peaks explained</p>
+<p>29 of 63 peaks explained</p>
 </blockquote>
+<p>The status bar also says the phase was confirmed as <strong>Al₂O₃ [ID 1000032]</strong>
+rather than the row you selected, ID 1010951. That is deliberate. COD holds
+corundum dozens of times over, and the search, ranking on peak positions,
+cannot tell those entries apart; the one it put first is a 1928 determination
+with no displacement parameters, while 1000032 is a 1990 refinement. The peaks
+do not care which you confirm, but what is computed later from the structure —
+the I/Ic values in <a href="#t04">tutorial 4</a>, the weak reflections, the
+TOPAS export — does. The same happens to rutile and halite below. Untick
+<strong>Confirm the best-determined entry of that phase</strong>, under the buttons, to
+confirm exactly the row you select.</p>
 <p>A moment passes before that verdict appears. The program is computing the
 phase&rsquo;s complete reflection list from its crystal structure, including
 reflections far too weak to be stored in the reference database, and it waits
 for that rather than answering from the stored subset.</p>
 <p>Now click <strong>Run Search (All Peaks)</strong> again. The search is not repeated on the
-whole pattern: only the peaks Al₂O₃ does not explain are searched. This is what
-lets a mixture be taken apart one phase at a time, and it matters — searching
-all peaks at once favours chemically complex candidates that clip a few
-reflections from every phase over the simple phases actually present.</p>
-<p>Confirm <strong>rutile</strong> from the new list:</p>
+whole pattern: only the 34 peaks Al₂O₃ does not explain are searched. This is
+what lets a mixture be taken apart one phase at a time, and it matters —
+searching all peaks at once favours chemically complex candidates that clip a
+few reflections from every phase over the simple phases actually present.
+Halite, tenth a moment ago, is now third:</p>
+<table>
+<thead>
+<tr>
+<th>rank</th>
+<th>phase</th>
+<th>score</th>
+<th>cell</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Rutile — TiO₂</td>
+<td>44.5%</td>
+<td>+0.05%</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Ba₂FeReO₆</td>
+<td>44.1%</td>
+<td>−0.65%</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Halite — NaCl</td>
+<td>42.4%</td>
+<td>+0.08%</td>
+</tr>
+</tbody>
+</table>
+<p>Select rutile and watch the strip under the pattern: its row reads <em>explains
+20 of 34 unexplained</em>. Confirm it:</p>
 <blockquote>
-<p>45 of 55 peaks explained</p>
+<p>52 of 63 peaks explained</p>
 </blockquote>
-<p>Search once more and confirm <strong>halite</strong>:</p>
+<p>Then confirm <strong>halite</strong> from the same list — no need to search again:</p>
 <blockquote>
-<p>Success! All 55 extracted peaks have been explained by the confirmed phases.</p>
+<p>Success! All 63 extracted peaks have been explained by the confirmed phases.</p>
 </blockquote>
+<p>Why not search a third time? Try it: with only halite&rsquo;s eleven peaks left,
+halite comes fourteenth, behind perovskites such as LaFeO₃ at +0.59% and
+LaMnO₃ at +1.11% — cell adjustments that say they were fitted to the peaks
+rather than found in them. Eleven peaks carry little information, and a list
+scored on them is mostly a list of cells that can be made to fit. Confirm from the list in which the phase first stood out,
+and use the Cell column to tell it from the strangers.</p>
 <p>That message is the finish line. Nothing is left over, so there is no evidence
 of a fourth phase.</p>
 <h2>Step 6 — Look at the plot</h2>
@@ -270,8 +344,9 @@ intensity is part of the score.</p>
 <p><strong>The right phase is there but the cell column reads close to the maximum.</strong>
 The limit, not your data, chose the answer. Raise <strong>Max cell scaling</strong> and see
 whether the value settles somewhere inside the new range.</p>
-<p><strong>Far too many peaks, many of them noise.</strong> Raise the sensitivity. You do not
-need every peak; you need the ones that are real.</p>
+<p><strong>Far too many peaks, many of them noise.</strong> Raise the σ. You do not need every
+peak; you need the ones that are real. (With <strong>Noise-based</strong> unticked the
+threshold is a fixed number of counts instead, set by <strong>Sensitivity</strong>.)</p>
 <hr>
 <p>Next: <a href="#t04">semi-quantitative analysis on this same mixture</a>,
 which continues from here with the three phases confirmed.</p>
@@ -284,13 +359,14 @@ quantitative-analysis round-robin mixtures: 55.12% α-Al₂O₃, 29.62% CaF₂ a
 <p><strong>Data.</strong> <a href="https://github.com/ffurlanf/xrd-pro/blob/main/docs/tutorials/data/cpd-1e/CPD-1E.RAW"><code>data/cpd-1e/CPD-1E.RAW</code></a></p>
 <p><strong>The problem.</strong> Two of the three phases come out at the top immediately. The
 third does not, and no amount of re-running the same search will change that.</p>
-<p><strong>What you learn.</strong> Why a genuinely present phase can rank tenth, and the three
+<p><strong>What you learn.</strong> Why a genuinely present phase can rank seventh, and the three
 things that fix it.</p>
 <hr>
 <h2>The starting point</h2>
-<p>Load, subtract the background, find peaks (<strong>47</strong> at the default sensitivity),
-extract, and search, exactly as in <a href="#t01">tutorial 1</a>.
-The search takes about five seconds and returns 89 candidates:</p>
+<p>Load, subtract the background (which also finds the peaks — <strong>60</strong> at the
+default 5σ), extract, and search, exactly as in
+<a href="#t01">tutorial 1</a>. The search takes about five seconds
+and returns 97 candidates:</p>
 <table>
 <thead>
 <tr>
@@ -304,74 +380,56 @@ The search takes about five seconds and returns 89 candidates:</p>
 <tr>
 <td>1</td>
 <td>ZnO</td>
-<td>47.3%</td>
+<td>47.8%</td>
 <td>+0.11%</td>
 </tr>
 <tr>
 <td>2</td>
 <td>Corundum — Al₂O₃</td>
-<td>43.6%</td>
-<td>+0.01%</td>
+<td>45.3%</td>
+<td>+0.03%</td>
 </tr>
 <tr>
 <td>3</td>
 <td>NiMo</td>
-<td>42.7%</td>
+<td>44.3%</td>
 <td>+0.13%</td>
 </tr>
 <tr>
 <td>4</td>
-<td>Eskebornite — FeCuSe₂</td>
-<td>40.8%</td>
-<td>−1.02%</td>
+<td>ZnS</td>
+<td>43.6%</td>
+<td>−0.04%</td>
 </tr>
 <tr>
 <td>5</td>
 <td>NaYF₄</td>
-<td>40.3%</td>
+<td>42.9%</td>
 <td>+0.05%</td>
 </tr>
 <tr>
 <td>6</td>
 <td>Si</td>
-<td>39.0%</td>
+<td>40.8%</td>
 <td>+0.07%</td>
 </tr>
 <tr>
-<td>7</td>
-<td>ZnS</td>
-<td>39.0%</td>
-<td>−0.04%</td>
-</tr>
-<tr>
-<td>8</td>
-<td>CuCl</td>
-<td>37.8%</td>
-<td>−0.51%</td>
-</tr>
-<tr>
-<td>9</td>
-<td>Zr₃O</td>
-<td>37.7%</td>
-<td>+0.19%</td>
-</tr>
-<tr>
-<td><strong>10</strong></td>
+<td><strong>7</strong></td>
 <td><strong>Fluorite — CaF₂</strong></td>
-<td><strong>37.6%</strong></td>
+<td><strong>40.3%</strong></td>
 <td>+0.18%</td>
 </tr>
 </tbody>
 </table>
-<p>Fluorite is there. It is tenth, behind seven phases that are not in the sample.</p>
+<p>Fluorite is there. It is seventh, behind four phases that are not in the sample.</p>
 <p>Note what it is not: a trace. Fluorite is 29.62% of this specimen by mass, the
 second most abundant phase in it, and it still ranks below NiMo. A phase can be
 plentiful and still be hard to identify — how much of it is present and how
 distinctive its pattern is are two different questions.</p>
 <h2>Why this happens</h2>
-<p>Look at what outranks it: NiMo, FeCuSe₂, NaYF₄, Si, ZnS, CuCl, Zr₃O. They are
-all cubic, and several are fluorite- or sphalerite-structured — NaYF₄ in its
-cubic form <em>is</em> a fluorite-type structure.</p>
+<p>Look at what outranks it: NiMo, ZnS, NaYF₄, Si. They are all cubic, and
+several are fluorite- or sphalerite-structured — NaYF₄ in its cubic form <em>is</em> a
+fluorite-type structure.</p>
 <p>Fluorite contributes few reflections, and for a high-symmetry phase with few
 lines the cell parameter carries most of the identifying information. The
 search is allowed to scale each candidate&rsquo;s cell by up to 1.5% to absorb the
@@ -387,20 +445,20 @@ information the pattern alone does not carry.</p>
 <p>Confirm ZnO, then search again. Only the peaks ZnO does not explain are
 searched.</p>
 <blockquote>
-<p>19 of 47 peaks explained · fluorite now rank 8, score 41.1%</p>
+<p>23 of 60 peaks explained · fluorite now rank 6, score 44.0%</p>
 </blockquote>
 <p>Confirm Al₂O₃ from the new list and search once more.</p>
 <blockquote>
-<p>37 of 47 peaks explained · fluorite now rank 5, score 51.6%</p>
+<p>49 of 60 peaks explained · fluorite now rank 4, score 54.9%</p>
 </blockquote>
 <p>Better each round, and this costs nothing but two clicks. But fluorite is still
-fifth, behind Cu₂SnS₃, FeCuSe₂, NaYF₄ and ZnS, which fit the ten remaining
-peaks about as well as it does. Iteration alone is not enough here.</p>
+fourth, behind Cu₂SnS₃, FeCuSe₂ and NaYF₄, which fit the eleven remaining peaks
+about as well as it does. Iteration alone is not enough here.</p>
 <p><strong>A warning about iterating.</strong> Confirm only phases you actually believe. If you
 confirm whatever sits at the top each round, a wrong phase absorbs peaks that
 belonged to a real one, and the search never recovers. On this sample,
 confirming the top candidate blindly in round two takes Cu₂SnS₃ — a phase
-containing no element of the sample — and it explains 33 of 47 peaks
+containing no element of the sample — and it explains 41 of 60 peaks
 convincingly enough to look right.</p>
 <h2>Fix 2 — Tell the search what the sample contains</h2>
 <p>This is the strongest lever, and it is one line of typing. In <strong>Include
@@ -426,30 +484,30 @@ Type <code>Al|Zn|Ca</code> and search again:</p>
 <tr>
 <td>1</td>
 <td>ZnO</td>
-<td>47.3%</td>
+<td>47.8%</td>
 </tr>
 <tr>
 <td>2</td>
 <td>Corundum — Al₂O₃</td>
-<td>43.6%</td>
+<td>45.3%</td>
 </tr>
 <tr>
 <td>3</td>
 <td>ZnS</td>
-<td>39.0%</td>
+<td>43.6%</td>
 </tr>
 <tr>
 <td><strong>4</strong></td>
 <td><strong>Fluorite — CaF₂</strong></td>
-<td><strong>37.6%</strong></td>
+<td><strong>40.3%</strong></td>
 </tr>
 </tbody>
 </table>
-<p>Tenth to fourth, with the three real phases in the top four, from one line of
+<p>Seventh to fourth, with the three real phases in the top four, from one line of
 input.</p>
 <p>If you are confident about the phase you are hunting, name its elements alone.
-<code>Ca, F</code> returns seven candidates, every one of them a CaF₂ entry, with fluorite
-first.</p>
+<code>Ca, F</code> returns seven candidates with fluorite first; all but one, NaCaYCdF₈,
+are CaF₂ entries.</p>
 <p>This filter does more than trim the list afterwards. It restricts which entries
 are retrieved from the search index in the first place, so the whole retrieval
 budget is spent on entries that can be accepted. Naming elements makes a minor
@@ -458,16 +516,22 @@ phase <em>more</em> likely to be found, not less.</p>
 <p><strong>Max cell scaling</strong> defaults to 1.5%. If your specimen was measured at room
 temperature against room-temperature references, it does not need that much.
 Set it to 0.3% and the candidates that only fit after a large adjustment
-disappear: FeCuSe₂ at −1.02% and Cu₂SnS₃ at +0.71% both go, and fluorite moves
-from tenth to eighth.</p>
-<p>That is a smaller gain than the element filter, and it is not free — if the
-sample really is far from the reference conditions, tightening this loses the
-phase entirely. Use it when you know the cells should agree.</p>
+disappear.</p>
+<p>On the first search that changes nothing here: fluorite stays seventh, because
+the cubic phases above it need no large adjustment — NiMo +0.13%, ZnS −0.04%,
+NaYF₄ +0.05%, Si +0.07%. It pays off combined with Fix 1. In the third round,
+the two phases ahead of fluorite were Cu₂SnS₃ at +0.71% and FeCuSe₂ at −1.01%;
+at 0.3% both go, and fluorite moves from fourth to second, behind only NaYF₄ —
+itself a fluorite-type structure.</p>
+<p>It is not free — if the sample really is far from the reference conditions,
+tightening this loses the phase entirely. Use it when you know the cells should
+agree.</p>
 <hr>
 <h2>What to take away</h2>
 <p>A phase ranking low is not the same as a phase being absent. Before concluding
 anything, check whether it is in the list at all and where.</p>
-<p>The three levers, in order of how much they gave on this sample:</p>
+<p>The three levers, and the one combination worth knowing, by how much they gave
+on this sample:</p>
 <table>
 <thead>
 <tr>
@@ -478,19 +542,23 @@ anything, check whether it is in the list at all and where.</p>
 <tbody>
 <tr>
 <td>nothing</td>
-<td>10</td>
+<td>7</td>
 </tr>
 <tr>
-<td>tighter cell scaling</td>
-<td>8</td>
+<td>tighter cell scaling alone</td>
+<td>7</td>
 </tr>
 <tr>
 <td>confirm the other two phases first</td>
-<td>5</td>
+<td>4</td>
 </tr>
 <tr>
 <td>element filter <code>Al\|Zn\|Ca</code></td>
 <td>4</td>
+</tr>
+<tr>
+<td>confirm the other two <em>and</em> tighter scaling</td>
+<td>2</td>
 </tr>
 <tr>
 <td>element filter <code>Ca, F</code></td>
@@ -518,18 +586,21 @@ unstripped Kα₂ does to the answer if it is not handled.</p>
 which reflection belongs to what. Run the identification of
 <a href="#t01">tutorial 1</a> on this pattern: load, SNIP, find
 peaks, extract, search, confirm.</p>
-<p>Y₂O₃ comes first at 73.6%, and after confirming it:</p>
+<p>Y₂O₃ comes first at 73.5%, and after confirming it:</p>
 <blockquote>
-<p>Success! All 74 extracted peaks have been explained by the confirmed phases.</p>
+<p>Success! All 76 extracted peaks have been explained by the confirmed phases.</p>
 </blockquote>
-<p><strong>Note the peak count.</strong> Detection finds 77 maxima and reports 74. The three
-skipped are Kβ satellites, at 26.34°, 43.63° and 51.67°. Neither a filter nor a
+<p><strong>Note the peak count.</strong> Detection finds 77 maxima and reports 76. The one
+skipped, at 26.34°, is the Kβ satellite of the strongest reflection. Neither a filter nor a
 monochromator — this pattern was collected through a diffracted-beam graphite
 monochromator — removes Kβ entirely, so a residue of a few tenths of a percent
 still diffracts and places a satellite of every strong reflection at lower
 angle. Those satellites belong to no phase and would be reported as
 unexplained for ever. <strong>Skip Kβ satellites</strong> in Tab 2 is on by default; untick
-it and re-detect if you want to see them.</p>
+it and re-detect if you want to see them. It skips only what the residue can
+explain: this satellite stands at 0.20% of its parent, and the program measures
+that residue under the strongest reflections, so a weak Y₂O₃ reflection that
+merely sits where the satellite of some weaker line would fall is kept.</p>
 <h2>Step 2 — Set the instrument function</h2>
 <p>Tab 5, section 3. The three Caglioti coefficients describe how wide a peak your
 diffractometer produces for a specimen with no size or strain broadening at
@@ -691,7 +762,7 @@ obvious once you look.</p>
 <section id="t04">
 <h1>4. Semi-quantitative analysis and Rietveld handover</h1>
 <p><strong>Starting point.</strong> The end of <a href="#t01">tutorial 1</a>: the
-1:1:1 Al₂O₃ / TiO₂ / NaCl mixture with all three phases confirmed and all 55
+1:1:1 Al₂O₃ / TiO₂ / NaCl mixture with all three phases confirmed and all 63
 peaks explained.</p>
 <p><strong>Data.</strong> <a href="https://github.com/ffurlanf/xrd-pro/blob/main/docs/tutorials/data/mixture-al2o3-tio2-nacl/X.xy"><code>data/mixture-al2o3-tio2-nacl/X.xy</code></a>,
 the same file as tutorial 1.</p>
@@ -722,8 +793,19 @@ areas</strong>. That is not a refinement, it is a correction: I/Ic is defined on
 integrated intensities, and pairing a computed ratio with a peak height is
 wrong in a way that gets worse the more a phase is broadened. On this mixture
 the halite is hand-ground and carries microstrain, so the same area arrives as
-a lower peak; using heights puts the composition 5.8 points from nominal where
-areas land within 1.9.</p>
+a lower peak; using heights puts the composition 7.6 points from nominal where
+areas land within 2.8.</p>
+<p>And the intensity is read from <strong>several lines</strong>, not one. I/Ic is defined on a
+phase&rsquo;s strongest line, but corundum has three lines within 4% of one another,
+so which one is &ldquo;strongest&rdquo; is a matter of fractions of a per cent, while the
+measured ratios between them never match the calculated ones that closely.
+The program therefore measures each phase&rsquo;s strongest clean lines — up to six,
+each at least a quarter of the strongest, none sharing its integration window
+with a line of another confirmed phase — and scales their summed area by the
+strongest line&rsquo;s calculated share. Hover an intensity to see which lines went
+into it. Rutile shows why the overlap test matters: its strongest line, at
+27.44°, sits 0.07° from halite&rsquo;s 111, so only its lines at 54.28° and 36.05°
+are used.</p>
 <p>The table then reads:</p>
 <table>
 <thead>
@@ -737,43 +819,44 @@ areas land within 1.9.</p>
 <tbody>
 <tr>
 <td>Al₂O₃</td>
-<td>715.5</td>
-<td><strong>0.994</strong></td>
-<td>34.87%</td>
+<td>667.8</td>
+<td><strong>1.012</strong></td>
+<td>35.90%</td>
 </tr>
 <tr>
 <td>Rutile — TiO₂</td>
-<td>2325.3</td>
-<td>3.589</td>
-<td>31.39%</td>
+<td>2027.4</td>
+<td>3.616</td>
+<td>30.50%</td>
 </tr>
 <tr>
 <td>Halite — NaCl</td>
-<td>3335.4</td>
-<td>4.790</td>
-<td>33.74%</td>
+<td>2958.5</td>
+<td>4.789</td>
+<td>33.61%</td>
 </tr>
 </tbody>
 </table>
 <p>against 33.3% each by preparation.</p>
 <h3>Step 3 — Use the built-in check</h3>
-<p><strong>Corundum comes out at 0.994.</strong> By definition it is 1.000: the scale is set
+<p><strong>Corundum comes out at 1.012.</strong> By definition it is 1.000: the scale is set
 by a corundum standard built into the program — cell, coordinates and
 displacement parameters of α-Al₂O₃ at room temperature — so that the same
-phase gives the same I/Ic whatever database it was matched against. The 0.994
+phase gives the same I/Ic whatever database it was matched against. The 1.012
 is the corundum <em>entry you confirmed</em> measured against that standard, and it
-agreeing to within half a percent is a free check that the whole calculation —
+agreeing to about a percent is a free check that the whole calculation —
 structure factors, multiplicities, Lorentz-polarisation, cell volumes — is
 behaving.</p>
-<p>A few per cent is normal here and tells you something specific: this COD entry
-reports no atomic displacement parameters, so the calculation falls back to a
-generic value instead of the entry&rsquo;s own. An entry that does report them lands
-closer. What would be worth stopping for is a gross deviation — 0.8, or 1.3 —
+<p>A percent or two is normal here and tells you something specific: the entry
+and the standard are different determinations of the same structure, and this
+one&rsquo;s displacement parameters (anisotropic, reduced to their isotropic
+equivalent) are somewhat smaller than the standard&rsquo;s, which makes its lines a
+little stronger. What would be worth stopping for is a gross deviation — 0.8, or 1.3 —
 which means the structure being read is not the one you think it is. Note that
 this row does not affect the composition at all: the standard divides every
 phase&rsquo;s I/Ic alike, so it cancels in the normalisation.</p>
 <h3>Step 4 — Know what you have</h3>
-<p>Three phases within 2 points of a 1:1:1 preparation is a good semi-quantitative
+<p>Three phases within 3 points of a 1:1:1 preparation is a good semi-quantitative
 result, and it took two clicks. But it is semi-quantitative, and the reasons
 are worth stating:</p>
 <ul>
@@ -796,6 +879,11 @@ answer is to that choice. The weights recalculate as you type.</p>
 <p>Tab 4, <strong>EXPORT TO TOPAS (.inp)</strong>. Choose a folder. The program gathers each
 confirmed phase&rsquo;s CIF, converts it, and writes a refinement input named after
 your data file — here <code>X_Rietveld.inp</code>, 109 lines.</p>
+<p>The file and the refinement shown below were made before the program began
+confirming the best-determined entry of each phase, when rutile and halite
+came from COD 9007432 and 9008678; an export made now names 9004141 and
+9003308 instead. To reproduce the steps below exactly, untick <strong>Confirm the
+best-determined entry of that phase</strong> before confirming.</p>
 <p>A message confirms it, and says something worth reading:</p>
 <blockquote>
 <p>The original data file was NOT modified. The CIF file will be generated by
@@ -952,26 +1040,26 @@ search-match cell column had already hinted at back in
 <tr>
 <td>Al₂O₃</td>
 <td>33.3%</td>
-<td>35.25%</td>
+<td>35.90%</td>
 <td>35.93 ± 0.18%</td>
 </tr>
 <tr>
 <td>TiO₂</td>
 <td>33.3%</td>
-<td>31.00%</td>
+<td>30.50%</td>
 <td>31.79 ± 0.19%</td>
 </tr>
 <tr>
 <td>NaCl</td>
 <td>33.3%</td>
-<td>33.74%</td>
+<td>33.61%</td>
 <td>32.28 ± 0.25%</td>
 </tr>
 </tbody>
 </table>
-<p><strong>The two-click RIR estimate agrees with the finished refinement to within 1.5
-points on every phase, and gets the direction of every deviation right.</strong> Both
-say there is more corundum and less rutile than the 1:1:1 preparation implies.
+<p><strong>The two-click RIR estimate agrees with the finished refinement to within 1.4
+points on every phase, and on corundum to 0.03.</strong> Both say there is more
+corundum and less rutile than the 1:1:1 preparation implies.
 Two independent methods agreeing on the same departure from nominal is a
 stronger statement than either alone: it points at the specimen — preparation,
 microabsorption between a light and a heavy phase — rather than at the
