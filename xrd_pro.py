@@ -6861,6 +6861,21 @@ class XRDOriginPro(QMainWindow):
         self.lbl_micro_res.setStyleSheet(
             "font-size: 14px; background-color: #f9f9f9; padding: 10px; border: 1px solid #ccc;")
 
+        # The numbers above say what the line is; this says what it means, in
+        # the terms the fit itself supports -- whether the slope is resolved at
+        # all, whether the intercept is, how the broadening divides between
+        # the two over the measured range, and whether the reflections span
+        # enough angle to tell them apart. Every sentence is conditional on
+        # the fit's own numbers, so a result that cannot carry an
+        # interpretation is not given one.
+        self.lbl_micro_reading = QLabel("")
+        self.lbl_micro_reading.setWordWrap(True)
+        self.lbl_micro_reading.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_micro_reading.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_micro_reading.setStyleSheet(
+            "font-size: 12px; background-color: #fcfcf7; padding: 10px; border: 1px solid #ddd;")
+        self.lbl_micro_reading.hide()
+
         self.table_micro = QTableWidget(0, 5)
         self.table_micro.setHorizontalHeaderLabels(["Phase", "2θ", "FWHM (Corr)", "β*cos(θ)", "4*sin(θ)"])
         self.table_micro.horizontalHeader().setStretchLastSection(True)
@@ -6872,6 +6887,7 @@ class XRDOriginPro(QMainWindow):
         sl_m.addWidget(fit_g)
         sl_m.addWidget(mic_g)
         sl_m.addWidget(self.lbl_micro_res)
+        sl_m.addWidget(self.lbl_micro_reading)
         sl_m.addWidget(QLabel("<b>Individual Peak Data:</b>"))
         sl_m.addWidget(self.table_micro)
         sl_m.addWidget(self.btn_export_wh)
@@ -12010,6 +12026,126 @@ class XRDOriginPro(QMainWindow):
         d = max(0, -int(_m.floor(_m.log10(sigma))))
         return f"{value:.{d}f} ± {sigma:.{d}f}{unit}"
 
+    @staticmethod
+    def _wh_reading(data, fit, K, lam, U, V, W):
+        """A few sentences saying what one phase's Williamson-Hall line means.
+
+        `data` holds the phase's points (x = 4 sin th, y = beta cos th, th2,
+        sy); `fit` is (slope, intercept, s_slope, s_intercept, chi2_red,
+        weighted) from weighted_line_fit. Only what the fit supports is
+        said: a slope or intercept within two standard errors of zero is
+        reported as not resolved, with the bound it does set, rather than
+        read as a value; the division between size and strain is given only
+        when both terms are resolved and positive.
+        """
+        slope, icpt, s_slope, s_icpt, chi2_red, weighted = fit
+        x = np.asarray(data["x"], dtype=float)
+        th2 = np.asarray(data["th2"], dtype=float)
+        n = x.size
+        lo, hi = int(np.argmin(x)), int(np.argmax(x))
+        errors = np.isfinite(s_slope) and np.isfinite(s_icpt)
+        out = []
+
+        # Lever arm: how well the reflections separate slope from intercept.
+        # Their correlation depends on the angles alone, r = -sum(w x) /
+        # sqrt(sum(w) sum(w x^2)), and near -1 the line can pivot about the
+        # points, so an unresolved slope is then no evidence of zero strain.
+        sy = np.asarray(data.get("sy", []), dtype=float)
+        w = 1.0 / sy ** 2 if (weighted and sy.size == n and np.all(np.isfinite(sy))
+                              and np.all(sy > 0)) else np.ones(n)
+        denom = np.sqrt(np.sum(w) * np.sum(w * x * x))
+        r = -float(np.sum(w * x)) / float(denom) if (errors and denom > 0) else 0.0
+        pivots = abs(r) > 0.95
+
+        # Slope: microstrain.
+        if not errors:
+            out.append("With two reflections the line passes through both exactly, so "
+                       "neither slope nor intercept can be tested against zero.")
+        elif slope > 2.0 * s_slope:
+            out.append(f"<b>Slope.</b> The broadening grows with angle faster than size "
+                       f"alone allows: the positive slope is microstrain, a spread of "
+                       f"lattice spacings Δd/d of about {slope * 100:.3f}%.")
+        elif slope < -2.0 * s_slope:
+            out.append("<b>Slope.</b> Negative beyond its uncertainty, which no physical "
+                       "strain produces: the corrected widths shrink with angle. The usual "
+                       "causes are an instrumental function that removes too much width at "
+                       "high angle (fit U, V, W from a standard measured on this instrument), "
+                       "a reflection assigned to the wrong phase, or anisotropic broadening "
+                       "folded into one line (set an hkl direction per peak). Neither size "
+                       "nor strain from this line should be quoted.")
+        else:
+            bound = (abs(slope) + 2.0 * s_slope) * 100.0
+            if pivots:
+                out.append(f"<b>Slope.</b> Zero within its uncertainty, but that is weak "
+                           f"evidence here (see leverage): strain up to about {bound:.3f}% "
+                           f"would go unnoticed over this angular range.")
+            else:
+                out.append(f"<b>Slope.</b> Zero within its uncertainty: the widths do not "
+                           f"grow with angle beyond what their error bars allow, so no "
+                           f"microstrain is resolved (below about {bound:.3f}%), and the "
+                           f"broadening is read as size alone.")
+
+        # Intercept: size.
+        if errors and not slope < -2.0 * s_slope:
+            if icpt <= 2.0 * s_icpt:
+                upper = icpt + 2.0 * s_icpt
+                bound = f", at least about {K * lam / upper / 10.0:.0f} nm" if upper > 0 else ""
+                rest = (" What broadening there is, is strain." if slope > 2.0 * s_slope else
+                        " With the slope unresolved too, these peaks are no broader than "
+                        "the instrument within their uncertainties.")
+                out.append(f"<b>Intercept.</b> Zero within its uncertainty: the crystallites "
+                           f"are too large for their size to broaden these peaks measurably"
+                           f"{bound}.{rest}")
+            else:
+                d_nm = K * lam / icpt / 10.0
+                th_mid = np.radians(float(np.median(th2)) / 2.0)
+                beta_size = np.degrees(icpt / np.cos(th_mid))
+                tan_mid = np.tan(th_mid)
+                inst = U * tan_mid ** 2 + V * tan_mid + W
+                text = (f"<b>Intercept.</b> The angle-independent part gives a crystallite "
+                        f"size of {d_nm:.0f} nm, the volume-weighted column length along the "
+                        f"diffraction vector for K = {K:.2f}.")
+                if inst > 0:
+                    ratio = beta_size / np.sqrt(inst)
+                    if ratio < 0.25:
+                        text += (f" The size broadening is only {ratio * 100:.0f}% of the "
+                                 f"instrumental width at {np.median(th2):.0f}° 2θ, near the "
+                                 f"limit of what subtracting the instrument can resolve: small "
+                                 f"changes in U, V, W move this size a lot.")
+                out.append(text)
+
+        # How the physical broadening divides between the two terms.
+        if errors and slope > 2.0 * s_slope and icpt > 2.0 * s_icpt and n >= 2:
+            f_lo = icpt / (icpt + slope * x[lo]) * 100.0
+            f_hi = icpt / (icpt + slope * x[hi]) * 100.0
+            out.append(f"<b>Division.</b> Size accounts for {f_lo:.0f}% of the physical "
+                       f"broadening at {th2[lo]:.1f}° 2θ and {f_hi:.0f}% at {th2[hi]:.1f}°; "
+                       f"strain takes the rest, and more of it the higher the angle.")
+
+        if pivots:
+            out.append(f"<b>Leverage.</b> Size and strain are strongly correlated "
+                       f"(r = {r:.2f}): the {n} reflections span only {th2[lo]:.1f}–"
+                       f"{th2[hi]:.1f}° 2θ, so the line can pivot about them, trading one "
+                       f"for the other. A reflection at higher angle would separate them.")
+
+        # Scatter about the line.
+        if weighted and np.isfinite(chi2_red):
+            if chi2_red > 2.0:
+                out.append(f"<b>Scatter.</b> The points lie {np.sqrt(chi2_red):.1f} times "
+                           f"further from the line than their error bars predict "
+                           f"(χ²<sub>red</sub> = {chi2_red:.1f}): a straight line does not "
+                           f"describe them fully — anisotropic broadening, an overlapped or "
+                           f"misassigned peak — and the quoted errors were widened to match.")
+            elif chi2_red < 0.3:
+                out.append(f"<b>Scatter.</b> The points lie closer to the line than their "
+                           f"error bars predict (χ²<sub>red</sub> = {chi2_red:.2f}); the peak "
+                           f"uncertainties are generous, and the quoted errors are kept at "
+                           f"their propagated size rather than shrunk.")
+            else:
+                out.append(f"<b>Scatter.</b> The points scatter about the line as their "
+                           f"error bars predict (χ²<sub>red</sub> = {chi2_red:.2f}).")
+        return " ".join(out)
+
     def calculate_microstructure(self):
         """Calculate microstructure using Williamson-Hall method."""
         idx = self.combo_micro_ds.currentIndex()
@@ -12140,6 +12276,7 @@ class XRDOriginPro(QMainWindow):
             return QMessageBox.warning(self, "Error", "No valid peaks for W-H.")
         colors = ['blue', 'red', 'green', 'purple', 'orange', 'cyan', 'magenta']
         res_text = "<b>Results W-H:</b><br>"
+        reading = []
         color_idx = 0
         for g_key, data in phase_groups.items():
             if not data["x"]:
@@ -12180,6 +12317,11 @@ class XRDOriginPro(QMainWindow):
                 res_text += (f"<font color='{col}'><b>{g_key}:</b></font> "
                              f"Size: {D/10.0:.1f}{sD} nm | Strain: N/A "
                              f"<i>(one reflection: no strain separable)</i><br>")
+                one_line = ("One reflection, so this is a Scherrer size: all of its broadening "
+                            "is attributed to size, none to strain. If the phase carries any "
+                            "strain the true size is larger. Fit two or more reflections of it "
+                            "for a line.")
+                reading.append(f"<p><font color='{col}'><b>{g_key}</b></font> — {one_line}</p>")
             else:
                 SY = np.array(data["sy"], dtype=float)
                 strain, intercept, s_strain, s_int, chi2_red, weighted = \
@@ -12208,9 +12350,21 @@ class XRDOriginPro(QMainWindow):
                     note = f" <i>(&chi;&sup2;<sub>red</sub> = {chi_txt})</i>"
                 res_text += (f"<font color='{col}'><b>{g_key}:</b></font> "
                              f"Size: {size_txt} | Strain: {strain_txt}{note}<br>")
+                phase_reading = self._wh_reading(
+                    data, (strain, intercept, s_strain, s_int, chi2_red, weighted), K, lam, U, V, W)
+                reading.append(f"<p><font color='{col}'><b>{g_key}</b></font> — {phase_reading}</p>")
                 xf = np.linspace(0, max(X_wh) * 1.1, 100)
                 self.ax_wh.plot(xf, strain * xf + intercept, '--', color=col, alpha=0.7)
         self.lbl_micro_res.setText(res_text)
+        model = ("Lorentzian: β = FWHM − FWHM<sub>inst</sub>" if not is_gauss else
+                 "Gaussian: β² = FWHM² − FWHM<sub>inst</sub>²")
+        self.lbl_micro_reading.setText(
+            "<b>Reading the fit</b><br><i>Each line is β cosθ = Kλ/D + ε·4 sinθ: the "
+            "intercept is set by the crystallite size D, which broadens every reflection "
+            "alike in these coordinates, and the slope by the microstrain ε, whose "
+            f"broadening grows with angle. Instrument removed with U, V, W; {model}.</i>" +
+            "".join(reading))
+        self.lbl_micro_reading.show()
         self.ax_wh.set_xlabel(r'$4 \sin(\theta)$')
         self.ax_wh.set_ylabel(r'$\beta \cos(\theta)$')
         self.ax_wh.set_title(f"Williamson-Hall Plot ({'Anisotropic' if any_anisotropic else 'Isotropic'})")

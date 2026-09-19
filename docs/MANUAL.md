@@ -274,6 +274,15 @@ Peak profile fitting and Williamson-Hall crystallite size/strain analysis.
 
   Peaks fitted before this existed carry no uncertainties; the fit then falls back to an unweighted one and says so in the results.
 
+  **Reading the fit.** Under the results, a short paragraph per phase says what its line means, using only what the fit supports. The line is β·cos θ = Kλ/D + ε·4 sin θ: size broadens every reflection alike in these coordinates and sets the intercept, strain grows with angle and sets the slope, so the paragraph takes them in turn.
+  - *Slope.* Positive by more than two standard errors, it is read as microstrain, a spread of lattice spacings Δd/d. Within two standard errors of zero, no strain is resolved and the bound is given (below about |ε| + 2σ). Negative beyond its error, it is flagged as unphysical, with its usual causes — an instrument function removing too much width at high angle, a misassigned reflection, anisotropic broadening folded into one line — and neither number is offered as a result.
+  - *Intercept.* Resolved, it gives the size, with a warning when the size broadening is under a quarter of the instrumental width at the median angle, where small changes in U, V, W move the size a lot. Within two standard errors of zero, the crystallites are too large to broaden the peaks measurably, and only a lower bound is given.
+  - *Division.* When both terms are resolved, how the physical broadening divides between size and strain at the lowest and highest angle measured — for synthetic widths of a 60 nm, 0.15% specimen measured from 20° to 118°, size is 68% of it at the low end and 31% at the high end.
+  - *Leverage.* The correlation between slope and intercept, which depends on the angles alone. Above 0.95 in magnitude the line can pivot about the points, trading size for strain, and an unresolved slope is then called weak evidence rather than zero strain. On synthetic widths for a 60 nm, 0.10% specimen, four reflections between 28° and 35° gave r = −0.996 and 0.10 ± 0.07% (60 ± 19 nm), a strain lost in its error bar, while seven from 20° to 118°, equally uncertain, gave r = −0.88 and 0.100 ± 0.006% (60 ± 3 nm).
+  - *Scatter.* The reduced χ² in words: as expected, several times the error bars (the straight line is incomplete, and the errors were widened), or closer than the error bars (they are generous, and the errors are not shrunk).
+
+  A single reflection is described as a Scherrer size, all broadening attributed to size, so that any strain would make the true size larger; two reflections as a line with nothing left to test either term against.
+
   Each fitted peak is assigned to a phase through the combo in its row of the fits table, and that assignment is what the results, the plot legend and the per-peak table are labelled by. Renaming a phase in the Confirmed Phases list (Tab 3) carries through to those combos, so the microstructure results follow the names you chose rather than the original search-match strings.
 - **Export Microstructure Data (.csv)** — saves the underlying per-peak W-H table (Phase, 2θ, corrected FWHM, β·cos θ, 4·sin θ).
 
