@@ -69,6 +69,7 @@ setup_error_logging()
 import heapq
 import math
 import re
+import shlex
 import struct
 import xml.etree.ElementTree as ET
 import shutil
@@ -6406,6 +6407,23 @@ class XRDOriginPro(QMainWindow):
         self.btn_skip_phase.clicked.connect(self.skip_phase)
         btn_layout.addWidget(self.btn_skip_phase)
 
+        self.check_prefer_best_entry = QCheckBox("Confirm the best-determined entry of that phase")
+        self.check_prefer_best_entry.setChecked(True)
+        self.check_prefer_best_entry.setToolTip(
+            "COD holds most phases many times over, and the search ranks those\n"
+            "entries on peak positions, where they are all alike. Anything computed\n"
+            "from the structure is not: RIR, the weak reflections, the TOPAS export.\n"
+            "When ticked, confirming a candidate takes the entry of the same phase\n"
+            "(same elements and space group) from this result list whose\n"
+            "structure is best determined -- displacement parameters first, then\n"
+            "the lowest reported R, then the most recent -- among those measured at\n"
+            "ambient conditions and needing no larger cell adjustment. An entry\n"
+            "whose structure is not in the local database gives way to one whose\n"
+            "is, since RIR needs it. The swap is\n"
+            "reported on the status bar and on the confirmed phase's tooltip.\n"
+            "Untick to confirm exactly the row you selected.")
+        btn_layout.addWidget(self.check_prefer_best_entry)
+
         v3.addWidget(QLabel("<b>Possible Matches:</b>"))
         v3.addWidget(self.table_matches)
         v3.addWidget(self.lbl_phase_preview)
@@ -10015,12 +10033,25 @@ class XRDOriginPro(QMainWindow):
         if phase_name not in self.search_results_memory:
             return
 
-        db_d, db_i, cod_id = self.search_results_memory[phase_name]
-
         # Check if already confirmed
         for phase in self.confirmed_phases:
             if phase["name"] == phase_name:
                 return
+
+        # The row picked is the entry that fitted the peaks best; another
+        # entry of the same phase may carry a better-determined structure,
+        # and everything computed from the structure after this point (RIR,
+        # the complete reflection list, the TOPAS export) inherits it.
+        swapped = None
+        if self.check_prefer_best_entry.isChecked():
+            better = self._best_determined_duplicate(phase_name)
+            if better is not None:
+                new_name, new_row, old_q, new_q = better
+                swapped = (phase_name, old_q, new_q)
+                phase_name, row_idx = new_name, new_row
+                score_text = self.table_matches.item(row_idx, 1).text()
+
+        db_d, db_i, cod_id = self.search_results_memory[phase_name]
 
         # Tagging with the dataset that was actually searched (rather than
         # applying confirmed phases to every loaded dataset indiscriminately)
@@ -10045,6 +10076,19 @@ class XRDOriginPro(QMainWindow):
         list_item = QListWidgetItem(phase_name)
         list_item.setData(Qt.ItemDataRole.UserRole, phase_name)
         list_item.setFlags(list_item.flags() | Qt.ItemFlag.ItemIsEditable)
+        swap_note = ""
+        if swapped is not None:
+            old_name, old_q, new_q = swapped
+            if old_q is None:
+                swap_note = (f"Confirmed as {phase_name} ({self._describe_structure_quality(new_q)}) "
+                             f"rather than the selected {old_name}, whose structure is not in the "
+                             "local database: same phase, and RIR and the complete reflection list "
+                             "need the structure.")
+            else:
+                swap_note = (f"Confirmed as {phase_name} ({self._describe_structure_quality(new_q)}) "
+                             f"rather than the selected {old_name} ({self._describe_structure_quality(old_q)}): "
+                             "same phase, better-determined structure.")
+            list_item.setToolTip(swap_note + "\nDouble-click to edit the label shown on the plot.")
         self.list_confirmed.addItem(list_item)
 
         # Clear overlay
@@ -10053,8 +10097,14 @@ class XRDOriginPro(QMainWindow):
         # Remove the confirmed phase and similar phases from results
         self._remove_similar_phases_from_results(phase_name)
 
-        # Move confirmed phase to top with green background
-        self.table_matches.removeRow(row_idx)
+        # Move confirmed phase to top with green background. Found again by
+        # name: the rows just removed may have sat above it, which shifts its
+        # index -- and after a best-entry swap the selected row is one of them.
+        row_idx = next((r for r in range(self.table_matches.rowCount())
+                        if self.table_matches.item(r, 0) is not None
+                        and self.table_matches.item(r, 0).text() == phase_name), None)
+        if row_idx is not None:
+            self.table_matches.removeRow(row_idx)
         self.table_matches.insertRow(0)
         item_name = QTableWidgetItem(phase_name)
         item_score = QTableWidgetItem(score_text)
@@ -10089,6 +10139,10 @@ class XRDOriginPro(QMainWindow):
             self._show_status(
                 "Confirmed. Checking which peaks it accounts for, including its "
                 "weak reflections...", 4000)
+        if swap_note:
+            # Shown after the messages above so that it is the one left on
+            # screen: the substitution is what the user did not ask for.
+            self._show_status(swap_note, 12000)
 
     def rename_confirmed_phase_label(self, item):
         """User double-clicked a confirmed-phase entry to edit its on-plot label.
@@ -10297,22 +10351,226 @@ class XRDOriginPro(QMainWindow):
         if getattr(self, '_current_preview_cod_id', None) == str(cod_id):
             self.lbl_phase_preview.setText(f"Could not load structure preview for COD {cod_id}: {message}")
 
+    @staticmethod
+    def _result_base_formula(name):
+        """The formula part of a search-result name: no database prefix like
+        "[STA] ", no " [ID 9008081]" suffix, no mineral name, no parentheses."""
+        base = re.sub(r'^\[[A-Z]+\]\s*', '', name)
+        base = re.sub(r'\s*\[ID\s+\d+\]', '', base)
+        if " - " in base:
+            base = base.split(" - ")[-1]
+        base = re.sub(r'\s*\([^)]*\)', '', base)
+        return base.strip()
+
+    @staticmethod
+    def _cif_loop_column(cif_txt, tag):
+        """Every value of one looped CIF item, as strings ([] if absent).
+
+        Deliberately small: enough for the atom-site loops of COD entries,
+        which is all it is used for. Quoted values are kept whole; a
+        semicolon text field counts as one value."""
+        tag = tag.lower()
+        lines = cif_txt.splitlines()
+        i = 0
+        while i < len(lines):
+            if lines[i].strip().lower() != "loop_":
+                i += 1
+                continue
+            tags, j = [], i + 1
+            while j < len(lines) and lines[j].strip().startswith("_"):
+                tags.append(lines[j].strip().split()[0].lower())
+                j += 1
+            values = []
+            while j < len(lines):
+                s = lines[j].strip()
+                if s.startswith(";"):
+                    j += 1
+                    while j < len(lines) and not lines[j].startswith(";"):
+                        j += 1
+                    values.append("?")
+                    j += 1
+                    continue
+                if not s or s.startswith("#"):
+                    j += 1
+                    continue
+                if s.startswith("_") or s.lower().startswith(("loop_", "data_")):
+                    break
+                try:
+                    values.extend(shlex.split(s, posix=True))
+                except ValueError:
+                    values.extend(s.split())
+                j += 1
+            if tag in tags:
+                return values[tags.index(tag)::len(tags)]
+            i = j
+        return []
+
+    @classmethod
+    def _cif_structure_quality(cls, cif_txt):
+        """What a CIF says about how well its structure was determined, and
+        under what conditions: displacement parameters present, reported R
+        factor, publication year, and whether it was measured at ambient
+        pressure and temperature. Missing information counts as unknown, not
+        as bad -- except for displacement parameters, whose absence is itself
+        the information."""
+        def number(v):
+            try:
+                return float(re.sub(r'\(.*?\)', '', str(v)))
+            except ValueError:
+                return None
+
+        def item(tag):
+            m = re.search(r'^\s*' + re.escape(tag) + r'\s+(\S+)', cif_txt, re.I | re.M)
+            return number(m.group(1).strip("'\"")) if m else None
+
+        # Displacement parameters count only if they are usable, the same
+        # test _cif_debye_waller applies: every site with a positive
+        # isotropic value or a positive-definite anisotropic tensor.
+        col = lambda tag: cls._cif_loop_column(cif_txt, tag)
+        sites = col("_atom_site_label")
+        iso = col("_atom_site_U_iso_or_equiv") or col("_atom_site_B_iso_or_equiv")
+        usable = {lab for lab, v in zip(sites, iso) if (number(v) or 0.0) > 0.0}
+        kind = "U" if col("_atom_site_aniso_U_11") else ("B" if col("_atom_site_aniso_B_11") else None)
+        if kind:
+            comps = [col(f"_atom_site_aniso_{kind}_{ij}") for ij in ("11", "22", "33", "12", "13", "23")]
+            for k, lab in enumerate(col("_atom_site_aniso_label")):
+                try:
+                    u11, u22, u33, u12, u13, u23 = (number(c[k]) for c in comps)
+                    tensor = np.array([[u11, u12, u13], [u12, u22, u23], [u13, u23, u33]], dtype=float)
+                    if np.all(np.linalg.eigvalsh(tensor) > 0.0):
+                        usable.add(lab)
+                except (IndexError, TypeError, ValueError, np.linalg.LinAlgError):
+                    continue
+        adp = bool(sites) and all(lab in usable for lab in sites)
+        r = item("_refine_ls_R_factor_gt")
+        if r is None:
+            r = item("_refine_ls_R_factor_all")
+        if r is not None and r > 1.0:      # occasionally given in per cent
+            r /= 100.0
+        year = item("_journal_year")
+        pressure = item("_diffrn_ambient_pressure")          # kPa
+        temperature = item("_diffrn_ambient_temperature")    # K
+        if temperature is None:
+            temperature = item("_cell_measurement_temperature")
+        ambient = ((pressure is None or pressure <= 1000.0)
+                   and (temperature is None or 250.0 <= temperature <= 320.0))
+        m = re.search(r'^\s*(?:_space_group_IT_number|_symmetry_Int_Tables_number)\s+(\d+)',
+                      cif_txt, re.I | re.M)
+        if m:
+            sg = m.group(1)
+        else:
+            m = re.search(r'^\s*(?:_space_group_name_H-M_alt|_symmetry_space_group_name_H-M)\s+(.+)$',
+                          cif_txt, re.I | re.M)
+            # The setting suffix (":R" vs ":H", origin choice) names the same group.
+            sg = re.sub(r'[\s\'"]', '', m.group(1).split(":")[0]).lower() if m else None
+        return {"adp": adp, "r": r, "year": int(year) if year else None,
+                "ambient": ambient, "space_group": sg}
+
+    @staticmethod
+    def _structure_rank(q):
+        """Sort key, higher is better: displacement parameters first, then a
+        reported R factor (lower is better), then the more recent work."""
+        if q is None:
+            return (False, False, 0.0, 0)
+        return (q["adp"], q["r"] is not None, -(q["r"] or 0.0), q["year"] or 0)
+
+    def _best_determined_duplicate(self, phase_name):
+        """Another entry of the same phase in the current results whose
+        structure is better determined than the selected one, or None.
+
+        COD holds most compounds many times over, from a 1920s powder study
+        to a modern Rietveld or single-crystal refinement, and the search
+        ranks them on peak positions, where they are all alike. Anything
+        computed from the structure is not alike: on the Al2O3/TiO2/NaCl
+        mixture the top corundum entry is a 1928 determination with no
+        displacement parameters, whose calculated strongest line is 7% more
+        intense than that of any of the modern ones (which agree with one
+        another to 0.2%), and taking it moved corundum's RIR weight fraction
+        by four percentage points. The same phase means the same element set,
+        the same space group and a cell needing no larger adjustment to fit
+        these peaks than the selected entry's, so an isostructural compound
+        (Ho2O3 beside Y2O3) is never substituted. Pattern similarity is
+        deliberately not the test while the selected entry's structure can be
+        read (it is the fallback when it cannot): it weighs intensities, and differing
+        calculated intensities are exactly what makes one entry worse than
+        another -- the 1928 corundum fails it against every modern one.
+        Entries measured away from ambient conditions are not considered
+        either: a high-pressure ruby is the same phase and the wrong
+        structure."""
+        entry = self.search_results_memory.get(phase_name)
+        if entry is None:
+            return None
+        elements = set(re.findall(r'[A-Z][a-z]*', self._result_base_formula(phase_name)))
+        if not elements:
+            return None
+        scales = getattr(self, "_phase_cell_scale", {})
+        allowed = abs(scales.get(phase_name, 1.0) - 1.0) + 0.0005
+        confirmed_names = {p["name"] for p in self.confirmed_phases}
+
+        def quality(cod_id):
+            cif = load_cif_from_local_dbs(self.db_paths, cod_id)
+            return self._cif_structure_quality(cif) if cif else None
+
+        selected_q = quality(entry[2])
+        selected_sg = selected_q["space_group"] if selected_q else None
+        ref_lines = None
+        if selected_sg is None:
+            # No structure to read a space group from -- typically an entry
+            # whose CIF is not in the local database, which is also the case
+            # where a substitute helps most. Identity then falls back on the
+            # calculated pattern, as the dedup below judges it.
+            search_idx = self.combo_search_ds.currentIndex()
+            lam = self._ds_lambda(self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None)
+            ref_lines = _cluster_top_lines(entry[0], entry[1], lam)
+            if ref_lines is None:
+                return None
+        best_q = selected_q
+        best = None
+        checked = 0
+        for r in range(self.table_matches.rowCount()):
+            it = self.table_matches.item(r, 0)
+            if it is None:
+                continue
+            name = it.text()
+            if name == phase_name or name in confirmed_names:
+                continue
+            if set(re.findall(r'[A-Z][a-z]*', self._result_base_formula(name))) != elements:
+                continue
+            other = self.search_results_memory.get(name)
+            if other is None or abs(scales.get(name, 1.0) - 1.0) > allowed:
+                continue
+            checked += 1
+            if checked > 60:
+                break
+            q = quality(other[2])
+            if q is None or not q["ambient"]:
+                continue
+            if selected_sg is not None:
+                if q["space_group"] != selected_sg:
+                    continue
+            else:
+                lines = _cluster_top_lines(other[0], other[1], lam)
+                if lines is None or _pattern_similarity(ref_lines, lines) < CLUSTER_SIMILARITY_THRESHOLD:
+                    continue
+            if self._structure_rank(q) > self._structure_rank(best_q):
+                best, best_q = (name, r, q), q
+        if best is None:
+            return None
+        return best[0], best[1], selected_q, best[2]
+
+    @staticmethod
+    def _describe_structure_quality(q):
+        if q is None:
+            return "no local CIF"
+        parts = [str(q["year"]) if q["year"] else "year not given",
+                 "with displacement parameters" if q["adp"] else "no displacement parameters"]
+        if q["r"] is not None:
+            parts.append(f"R = {q['r']:.3f}")
+        return ", ".join(parts)
+
     def _remove_similar_phases_from_results(self, phase_name):
         """Remove similar phases from search results to avoid duplicates."""
-        # Extract the base phase name (remove database prefix and ID)
-        base_name = phase_name
-        # Remove database prefix like "[STA] "
-        base_name = re.sub(r'^\[[A-Z]+\]\s*', '', base_name)
-        # Remove ID suffix like " [ID 9008081]"
-        base_name = re.sub(r'\s*\[ID\s+\d+\]', '', base_name)
-
-        # Extract the chemical formula or mineral name
-        if " - " in base_name:
-            base_name = base_name.split(" - ")[-1]
-
-        # Remove trailing numbers or special characters
-        base_name = re.sub(r'\s*\([^)]*\)', '', base_name)
-        base_name = base_name.strip()
+        base_name = self._result_base_formula(phase_name)
 
         # Get list of confirmed phase names to avoid removing them
         confirmed_names = [phase["name"] for phase in self.confirmed_phases]
@@ -10345,13 +10603,7 @@ class XRDOriginPro(QMainWindow):
                 continue
 
             # Check if this is a similar phase
-            current_base = current_name
-            current_base = re.sub(r'^\[[A-Z]+\]\s*', '', current_base)
-            current_base = re.sub(r'\s*\[ID\s+\d+\]', '', current_base)
-            if " - " in current_base:
-                current_base = current_base.split(" - ")[-1]
-            current_base = re.sub(r'\s*\([^)]*\)', '', current_base)
-            current_base = current_base.strip()
+            current_base = self._result_base_formula(current_name)
 
             # Only remove if the base names are identical
             if current_base.lower() == base_name.lower():
