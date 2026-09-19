@@ -5923,6 +5923,36 @@ class XRDOriginPro(QMainWindow):
         hl_prom.addWidget(self.spin_peak_prom)
         hl_prom.addWidget(self.slider_peak_prom, 1)
 
+        # A fixed prominence in counts cannot suit every pattern: 100 counts
+        # is eleven standard deviations of counting noise over a background
+        # of 80, and under two over a background of 2900. So the threshold is
+        # stated in units of the noise itself by default, which is what makes
+        # one setting work across instruments and exposures.
+        self.check_noise_threshold = QCheckBox("Noise-based threshold")
+        self.check_noise_threshold.setChecked(True)
+        self.check_noise_threshold.setToolTip(
+            "A peak is kept only if it rises above the base it stands on by the\n"
+            "given number of standard deviations of counting noise, computed\n"
+            "point by point from the counts themselves. The same setting then\n"
+            "works on a weak pattern and a strong one, on a low background and\n"
+            "a high one. Very weak reflections can fall below it; add those by\n"
+            "hand with Manual Peak Edit.\n\n"
+            "Untick to use a fixed prominence in counts instead.")
+        self.check_noise_threshold.stateChanged.connect(self._sync_threshold_mode)
+        self.check_noise_threshold.stateChanged.connect(self.auto_find_peaks)
+        self.spin_peak_sigma = QDoubleSpinBox()
+        self.spin_peak_sigma.setRange(1.0, 50.0)
+        self.spin_peak_sigma.setDecimals(1)
+        self.spin_peak_sigma.setSingleStep(0.5)
+        self.spin_peak_sigma.setValue(self.DEFAULT_PEAK_SIGMA)
+        self.spin_peak_sigma.setSuffix(" σ")
+        self.spin_peak_sigma.setToolTip(self.check_noise_threshold.toolTip())
+        self.spin_peak_sigma.valueChanged.connect(self.auto_find_peaks)
+        hl_sigma = QHBoxLayout()
+        hl_sigma.addWidget(self.check_noise_threshold)
+        hl_sigma.addWidget(self.spin_peak_sigma)
+        hl_sigma.addStretch(1)
+
         self.spin_peak_min = QDoubleSpinBox()
         self.spin_peak_min.setRange(0.0, 180.0)
         self.spin_peak_min.setValue(0.0)
@@ -5980,7 +6010,9 @@ class XRDOriginPro(QMainWindow):
         )
         self.check_filter_kbeta.stateChanged.connect(self.auto_find_peaks)
 
+        pf.addRow("Threshold:", hl_sigma)
         pf.addRow("Sensitivity:", hl_prom)
+        self._sync_threshold_mode()
         pf.addRow("Range (2θ):", hl2)
         pf.addRow("Show on Plot:", hl_toggles)
         pf.addRow("", self.check_filter_kbeta)
@@ -8814,6 +8846,13 @@ class XRDOriginPro(QMainWindow):
         self.combo_bg_method.setCurrentText("Cubic Spline")
         self._keep_zoom = False
         self.update_plot()
+        # Peaks follow straight away, as search-match programs such as
+        # Crystallographica and QualX do: a background is subtracted in order to
+        # find reflections, and with the threshold stated in units of the noise
+        # the same default is sensible for any pattern, so there is no reason
+        # to make it a separate step. update_plot has already produced the
+        # background line the detection subtracts.
+        self.auto_find_peaks()
         self.toolbar.update()
 
     def calculate_crystallinity(self):
@@ -9038,7 +9077,12 @@ class XRDOriginPro(QMainWindow):
                 y_val = np.maximum(y_val - ds["current_bg_line"], 0)
             range_mask = (x_raw >= search_min) & (x_raw <= search_max)
             x_search, y_search = x_raw[range_mask], y_val[range_mask]
-            peaks_idx, _ = find_peaks(y_search, prominence=prom)
+            if self.check_noise_threshold.isChecked():
+                raw_search = np.asarray(ds["y"][base_mask], dtype=float)[range_mask]
+                peaks_idx = self._significant_peaks(
+                    y_search, raw_search, self.spin_peak_sigma.value(), ds)
+            else:
+                peaks_idx, _ = find_peaks(y_search, prominence=prom)
             peak_positions = x_search[peaks_idx]
             if kalpha_element is not None:
                 # A "weighted avg" radiation means this data was NOT
@@ -9066,6 +9110,79 @@ class XRDOriginPro(QMainWindow):
                         peak_positions = [p for p in pos_list if p not in kb_echoes]
             ds["peak_x_vals"] = set(peak_positions)
         self.update_plot_keep_zoom()
+
+    DEFAULT_PEAK_SIGMA = 5.0
+
+    def _sync_threshold_mode(self, *_):
+        """Enable the control that the current threshold mode actually reads."""
+        noise = self.check_noise_threshold.isChecked()
+        self.spin_peak_sigma.setEnabled(noise)
+        self.spin_peak_prom.setEnabled(not noise)
+        self.slider_peak_prom.setEnabled(not noise)
+
+    @staticmethod
+    def noise_scale(raw):
+        """Factor c in sigma = c * sqrt(y) for this pattern's noise.
+
+        For raw detector counts the answer is 1: counting noise is Poisson,
+        and the standard deviation of a count is its square root. It is kept
+        at 1 even though measured scatter can be smaller -- 0.65 to 0.93 on
+        six laboratory and round-robin patterns, the Mythen data at the low
+        end -- because that shortfall comes from rebinning, which correlates
+        neighbouring points: the scatter from one point to the next shrinks,
+        but the slow bumps that imitate a peak keep close to the full
+        amplitude, and those are what the threshold has to reject.
+
+        Data that are not counts (normalised, averaged, rescaled) have no
+        square root with a meaning of its own, so c is estimated from the
+        pattern: the high-frequency residual after a Savitzky-Golay smooth,
+        median-scaled so that peaks do not inflate it, and corrected for the
+        part of the noise the smooth itself removes."""
+        raw = np.asarray(raw, dtype=float)
+        finite = raw[np.isfinite(raw)]
+        if finite.size and np.all(finite >= 0) and np.allclose(finite, np.round(finite)):
+            return 1.0
+        if raw.size < 25:
+            return 1.0
+        from scipy.signal import savgol_coeffs, savgol_filter
+        h0 = float(savgol_coeffs(11, 3)[5])
+        resid = raw - savgol_filter(raw, 11, 3)
+        scale = np.sqrt(np.maximum(np.abs(raw), 1e-12))
+        ratio = np.abs(resid) / scale
+        c = 1.4826 * float(np.median(ratio[np.isfinite(ratio)])) / np.sqrt(max(1.0 - h0, 1e-6))
+        return c if np.isfinite(c) and c > 0 else 1.0
+
+    def _significant_peaks(self, net, raw, k_sigma, ds=None):
+        """Indices of maxima whose prominence clears k standard deviations.
+
+        Prominence is measured from the base a peak rises out of, so the noise
+        that matters is that of the difference between top and base: for
+        counts, sqrt(top + base), both in raw (background-included) counts. A
+        fixed prominence in counts -- the older mode -- set the same bar for
+        every pattern, which on a background of 1900 counts (MAPbI3 with Mo
+        radiation) was barely two standard deviations and let the noise past
+        169 times, and on a background of 80 was eleven and could hold back
+        genuine weak reflections."""
+        net = np.asarray(net, dtype=float)
+        raw = np.asarray(raw, dtype=float)
+        if net.size < 3:
+            return np.array([], dtype=int)
+        idx, props = find_peaks(net, prominence=0.0)
+        if idx.size == 0:
+            return idx
+        prom = props["prominences"]
+        top = raw[idx]
+        base = np.maximum(top - prom, 0.0)
+        c = self.noise_scale(raw)
+        sigma = c * np.sqrt(np.maximum(top + base, 1e-12))
+        keep = prom >= k_sigma * sigma
+        if ds is not None:
+            # What the threshold amounts to in counts, over this pattern's
+            # typical background, so the number on screen is interpretable.
+            typical = float(np.median(np.maximum(raw - net, 0.0))) if raw.size else 0.0
+            ds["_noise_threshold_info"] = (k_sigma, c, typical,
+                                           k_sigma * c * np.sqrt(max(2.0 * typical, 1e-12)))
+        return idx[keep]
 
     def clear_all_peaks(self):
         """Clear all detected peaks."""
