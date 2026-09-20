@@ -12456,12 +12456,29 @@ class XRDOriginPro(QMainWindow):
         X, Y = np.meshgrid(common_x, Y_indices)
         if "3D" in plot_type:
             ax = self.figure_insitu.add_subplot(111, projection='3d')
+            # axlim_clip: unlike a 2D axes, a 3D one does not clip its data to
+            # the axis limits. Narrowing the 2-theta range from the toolbar's
+            # axis editor moved the ticks and left every curve drawn at full
+            # length, running out of the box and across the scan axis. With
+            # the flag, whatever lies outside the current limits is hidden
+            # at draw time, so it follows any later change of limits too.
             if "Surface" in plot_type:
-                surf = ax.plot_surface(X, Y, Z, cmap=cmap, edgecolor='none')
+                # plot_surface decimates to 50 x 50 samples unless told
+                # otherwise: a 3780-point scan was drawn from 50 points along
+                # 2-theta, so most narrow reflections vanished or showed at the
+                # wrong height, and colours, averaged over faces that wide,
+                # topped out at 0.13 of a normalised maximum of 1. Every scan
+                # and every point is drawn now (0.2 s a redraw for 16 scans),
+                # thinned along 2-theta only past about 300 000 faces.
+                n_rows, n_cols = Z.shape
+                cols = min(n_cols, max(50, 300000 // max(n_rows, 1)))
+                surf = ax.plot_surface(X, Y, Z, cmap=cmap, edgecolor='none', axlim_clip=True,
+                                       rcount=n_rows, ccount=cols)
                 self.figure_insitu.colorbar(surf, ax=ax, shrink=0.6, aspect=20)
             else:
                 for idx in range(len(Y_indices)):
-                    ax.plot(X[idx], Z[idx], zs=Y_indices[idx], zdir='y', color=row_colors[idx])
+                    ax.plot(X[idx], Z[idx], zs=Y_indices[idx], zdir='y', color=row_colors[idx],
+                            axlim_clip=True)
             ax.set_zlabel('Intensity' + (' (Norm)' if normalize else ''))
             ax.set_ylabel('Scan / Temp')
             ax.set_xlabel('2θ / d-spacing')

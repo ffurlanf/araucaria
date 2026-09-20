@@ -297,7 +297,7 @@ Peak profile fitting and Williamson-Hall crystallite size/strain analysis.
 For series of scans collected over time or temperature (e.g. in-situ heating experiments).
 
 **Map Controls**
-- **Plot Type** — 2D Color Map, 3D Waterfall, or 3D Surface.
+- **Plot Type** — 2D Color Map, 3D Waterfall, or 3D Surface. Narrowing an axis from the plot toolbar's *Edit axis, curve and image parameters* hides what falls outside it in every type; in the two 3D views it used to move only the ticks, leaving the curves at full length across the scan axis, since a 3D plot does not clip its data by default. The surface is drawn from every scan and every point (thinned along 2θ only past about 300 000 faces); it used to be sampled at 50 points along 2θ, which lost most narrow reflections and kept the colour scale of a normalised map below 0.13.
 - **Color Map** — viridis, plasma, inferno, jet, or turbo.
 - **Normalize Intensity** — scales each scan to its own maximum before mapping, so relative peak intensities are easier to compare across scans of very different absolute intensity.
 - **Plot Map** — stacks every visible dataset into the chosen map type, ordered by the temperature or time read from each filename (`..._300K...`, `..._25C...`, `..._30min...`) and falling back to scan index when none is present. Scans are sorted along that axis before plotting, so a series loaded out of order still maps correctly.
