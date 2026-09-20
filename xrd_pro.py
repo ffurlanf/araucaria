@@ -96,7 +96,7 @@ from PyQt6.QtWidgets import (
     QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QProgressDialog, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
-    QStatusBar, QTabWidget, QTableWidget, QTableWidgetItem, QTextBrowser,
+    QStatusBar, QStyledItemDelegate, QTabWidget, QTableWidget, QTableWidgetItem, QTextBrowser,
     QToolTip, QVBoxLayout, QWidget,
 )
 
@@ -1449,6 +1449,50 @@ def _blob_to_peak_arrays(blob):
     if arr.size == 0 or arr.shape[1] != 3:
         return None
     return arr[:, 0], arr[:, 1], arr[:, 2]
+
+
+_SUBSCRIPT_DIGITS = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
+
+
+def formula_with_subscripts(text):
+    """A formula written the way it is written on paper: Al2O3 -> Al₂O₃.
+
+    For display only -- the plain text stays the phase's identity, which keys
+    the search results, the duplicate removal and the TOPAS export, and which
+    a refinement file must carry in ASCII.
+
+    A digit is a subscript only where a formula puts one: directly after an
+    element symbol or a closing bracket, and after the decimal point of a
+    fractional one. Digits anywhere else keep their size, which leaves COD
+    identifiers ("[ID 9008678]"), hydrate multipliers ("·2H2O" -> "·2H₂O")
+    and names like CPD-1e alone.
+    """
+    if not text:
+        return text
+    out, i = [], 0
+    while i < len(text):
+        ch = text[i]
+        if ch.isdigit() and out and (out[-1].isalpha() or out[-1] in ")]}" or out[-1] in "₀₁₂₃₄₅₆₇₈₉"
+                                     or (out[-1] == "." and len(out) > 1 and out[-2] in "₀₁₂₃₄₅₆₇₈₉")):
+            out.append(ch.translate(_SUBSCRIPT_DIGITS))
+        elif ch == "." and out and out[-1] in "₀₁₂₃₄₅₆₇₈₉" and i + 1 < len(text) and text[i + 1].isdigit():
+            out.append(ch)
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class FormulaDelegate(QStyledItemDelegate):
+    """Draws a cell's formula with subscripts, leaving its text as it is.
+
+    Only the painted string changes: the item still holds the plain name, so
+    everything that reads the cell -- confirming a phase, removing duplicates,
+    renaming, exporting -- goes on seeing what it always saw."""
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        option.text = formula_with_subscripts(option.text)
 
 
 def _cif_declared_composition(cif_txt):
@@ -6387,6 +6431,8 @@ class XRDOriginPro(QMainWindow):
         self.table_quick_results = QTableWidget(0, 5)
         self.table_quick_results.setHorizontalHeaderLabels(
             ["Formula", "Name", "Space group", "Cell a, b, c (Å)", "COD ID"])
+        for _col in (0, 1):
+            self.table_quick_results.setItemDelegateForColumn(_col, FormulaDelegate(self.table_quick_results))
         # The cell column carries three numbers and is the one that gains most
         # from extra room, so it takes the remainder; the COD ID is a
         # fixed-length integer and is capped. The fixed widths these replace
@@ -6638,6 +6684,9 @@ class XRDOriginPro(QMainWindow):
             "common instrumental offset. A large value means the entry only fits "
             "after a substantial adjustment, which is weaker evidence than the "
             "score alone suggests.")
+        # Formulas are drawn as they are written, Al2O3 as Al₂O₃; the item
+        # text stays plain, since it identifies the phase everywhere else.
+        self.table_matches.setItemDelegateForColumn(0, FormulaDelegate(self.table_matches))
         self.table_matches.setAutoScroll(False)
         self.follow_current_row(self.table_matches)
         self.table_matches.itemSelectionChanged.connect(self.plot_selected_phase)
@@ -6694,6 +6743,7 @@ class XRDOriginPro(QMainWindow):
         self.list_confirmed.setEditTriggers(
             QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
         self.list_confirmed.setToolTip("Double-click a phase to edit the label shown on the plot.")
+        self.list_confirmed.setItemDelegate(FormulaDelegate(self.list_confirmed))
         self.list_confirmed.itemChanged.connect(self.rename_confirmed_phase_label)
 
         self.btn_clear_confirmed = QPushButton("Clear Confirmed Phases")
@@ -6723,6 +6773,7 @@ class XRDOriginPro(QMainWindow):
 
         self.table_rir = QTableWidget(0, 4)
         self.table_rir.setHorizontalHeaderLabels(["Phase Name", "Exp. Intensity (I)", "RIR Value", "Weight (Wt%)"])
+        self.table_rir.setItemDelegateForColumn(0, FormulaDelegate(self.table_rir))
         self.table_rir.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table_rir.cellChanged.connect(self.calculate_rir)
 
@@ -7138,6 +7189,7 @@ class XRDOriginPro(QMainWindow):
 
         self.table_micro = QTableWidget(0, 5)
         self.table_micro.setHorizontalHeaderLabels(["Phase", "2θ", "FWHM (Corr)", "β*cos(θ)", "4*sin(θ)"])
+        self.table_micro.setItemDelegateForColumn(0, FormulaDelegate(self.table_micro))
         self.table_micro.horizontalHeader().setStretchLastSection(True)
 
         self.btn_export_wh = QPushButton("Export Microstructure Data (.csv)")
@@ -12574,11 +12626,12 @@ class XRDOriginPro(QMainWindow):
                 self.ax_wh.errorbar(X_wh, Y_wh,
                                     yerr=SY_plot,
                                     xerr=np.where(np.isfinite(SX_plot), SX_plot, 0.0),
-                                    fmt='o', color=col, label=g_key[:28],
+                                    fmt='o', color=col, label=formula_with_subscripts(g_key[:28]),
                                     markersize=7, capsize=3, elinewidth=1.0,
                                     ecolor=col, alpha=0.9)
             else:
-                self.ax_wh.plot(X_wh, Y_wh, 'o', color=col, label=g_key[:28], markersize=8)
+                self.ax_wh.plot(X_wh, Y_wh, 'o', color=col, label=formula_with_subscripts(g_key[:28]),
+                                markersize=8)
             if len(X_wh) == 1:
                 th_rad = np.radians(data["th2"][0] / 2.0)
                 beta_rad = np.radians(data["beta"][0])
@@ -12595,14 +12648,15 @@ class XRDOriginPro(QMainWindow):
                 y0 = data["y"][0]
                 if np.isfinite(sy0) and y0 > 0 and np.isfinite(D):
                     sD = f" ± {D / 10.0 * (sy0 / y0):.1f}"
-                res_text += (f"<font color='{col}'><b>{g_key}:</b></font> "
+                res_text += (f"<font color='{col}'><b>{formula_with_subscripts(g_key)}:</b></font> "
                              f"Size: {D/10.0:.1f}{sD} nm | Strain: N/A "
                              f"<i>(one reflection: no strain separable)</i><br>")
                 one_line = ("One reflection, so this is a Scherrer size: all of its broadening "
                             "is attributed to size, none to strain. If the phase carries any "
                             "strain the true size is larger. Fit two or more reflections of it "
                             "for a line.")
-                reading.append(f"<p><font color='{col}'><b>{g_key}</b></font> — {one_line}</p>")
+                reading.append(f"<p><font color='{col}'><b>{formula_with_subscripts(g_key)}</b></font> — "
+                               f"{one_line}</p>")
                 report_phases.append((g_key, f"Size: {D/10.0:.1f}{sD} nm | Strain: N/A "
                                              f"(one reflection)", one_line))
             else:
@@ -12631,11 +12685,12 @@ class XRDOriginPro(QMainWindow):
                 else:
                     chi_txt = f"{chi2_red:.2f}" if chi2_red >= 0.01 else f"{chi2_red:.1e}"
                     note = f" <i>(&chi;&sup2;<sub>red</sub> = {chi_txt})</i>"
-                res_text += (f"<font color='{col}'><b>{g_key}:</b></font> "
+                res_text += (f"<font color='{col}'><b>{formula_with_subscripts(g_key)}:</b></font> "
                              f"Size: {size_txt} | Strain: {strain_txt}{note}<br>")
                 phase_reading = self._wh_reading(
                     data, (strain, intercept, s_strain, s_int, chi2_red, weighted), K, lam, U, V, W)
-                reading.append(f"<p><font color='{col}'><b>{g_key}</b></font> — {phase_reading}</p>")
+                reading.append(f"<p><font color='{col}'><b>{formula_with_subscripts(g_key)}</b></font> — "
+                               f"{phase_reading}</p>")
                 report_phases.append((g_key, f"Size: {size_txt} | Strain: {strain_txt}{note}",
                                       phase_reading))
                 xf = np.linspace(0, max(X_wh) * 1.1, 100)
@@ -14208,7 +14263,7 @@ class XRDOriginPro(QMainWindow):
                     if plot_x:
                         self.ax.vlines(x=plot_x, ymin=y_base, ymax=y_base + tick_height, color=color, linewidth=1.5)
                         label_text = phase.get("display_label") or phase["name"]
-                        row_label(f"{label_text[:25]}", y_base, color)
+                        row_label(formula_with_subscripts(label_text[:25]), y_base, color)
                         self._phase_tick_regions.append((y_base, y_base + tick_height, phase))
 
                 # --- the candidate under the cursor, graded by coincidence ---
@@ -14258,6 +14313,7 @@ class XRDOriginPro(QMainWindow):
                     # what pushed the count off the end of the label.
                     short = re.sub(r'\s*\[ID\s+\d+\]', '', preview_name)
                     short = short if len(short) <= 30 else short[:29] + "…"
+                    short = formula_with_subscripts(short)
                     row_label(f"▸ {short}{tag}", y_base, candidate_color)
                     # The stick pattern stays over the data as well, lighter, for
                     # the intensity comparison the strip cannot show.
