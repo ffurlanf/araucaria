@@ -6429,7 +6429,8 @@ class XRDOriginPro(QMainWindow):
         smf.addRow(self.btn_run_search)
 
         self.combo_search_ds = QComboBox()
-        self.combo_search_ds.currentIndexChanged.connect(self.populate_peak_table)
+        self.combo_search_ds.currentIndexChanged.connect(
+            lambda *_: self.populate_peak_table(quiet=True))
 
         self.spin_2th_tol = QDoubleSpinBox()
         self.spin_2th_tol.setRange(0.01, 1.0)
@@ -9620,8 +9621,16 @@ class XRDOriginPro(QMainWindow):
         """Indices of the loaded datasets that currently hold detected peaks."""
         return [i for i, d in enumerate(self.datasets) if d.get("peak_x_vals")]
 
-    def populate_peak_table(self):
-        """Populate the peak table with extracted peaks."""
+    def populate_peak_table(self, *args, quiet=False):
+        """Populate the peak table with extracted peaks.
+
+        quiet=True suppresses the dialogs and reports on the status bar
+        instead. Everything that calls this as a side effect passes it: the
+        Target Dataset combo re-points itself whenever a single scan is left
+        visible, and a modal dialog raised from that signal cannot be got rid
+        of -- dismissing it lets the next checkbox or index change raise it
+        again, with the tab unusable in between. A dialog here is for someone
+        who has just asked for the peaks by pressing Extract Peaks."""
         idx = self.combo_search_ds.currentIndex()
         if idx < 0 or idx >= len(self.datasets):
             return
@@ -9647,6 +9656,11 @@ class XRDOriginPro(QMainWindow):
             elif with_peaks:
                 names = "\n".join(f"    • {self.combo_search_ds.itemText(i)}"
                                    for i in with_peaks)
+                if quiet:
+                    return self._show_status(
+                        f"\"{self.combo_search_ds.itemText(idx)}\" has no detected peaks; "
+                        f"{len(with_peaks)} other dataset(s) do. Set Target Dataset to one of them.",
+                        8000)
                 return QMessageBox.information(
                     self, "No Peaks on This Dataset",
                     f"\"{self.combo_search_ds.itemText(idx)}\" has no detected peaks.\n\n"
@@ -9655,6 +9669,10 @@ class XRDOriginPro(QMainWindow):
                     f"Peak detection in the Analysis tab works on the datasets that are "
                     f"visible, which need not be the one selected here.")
             else:
+                if quiet:
+                    return self._show_status(
+                        "No detected peaks yet — use Find Peaks Automatically, or Manual "
+                        "Peak Edit, in the Analysis tab.", 8000)
                 return QMessageBox.information(
                     self, "No Peaks",
                     "No loaded dataset has any detected peaks yet.\n\n"
@@ -9662,6 +9680,8 @@ class XRDOriginPro(QMainWindow):
                     "Analysis tab first.")
         peaks_data = self._get_search_match_peaks(ds)
         if not peaks_data:
+            if quiet:
+                return self._show_status("Peak extraction did not produce valid search peaks.", 8000)
             return QMessageBox.information(self, "No Peaks", "Peak extraction did not produce valid search peaks.")
         ds["extracted_d_spacings"] = []
         self.table_extracted_peaks.setRowCount(0)
@@ -10403,7 +10423,7 @@ class XRDOriginPro(QMainWindow):
         # Refresh the explained/unexplained shading in the Extracted Peaks
         # table now that a new phase was just confirmed.
         if self.table_extracted_peaks.rowCount() > 0:
-            self.populate_peak_table()
+            self.populate_peak_table(quiet=True)
 
         # Check if all peaks are explained. Skipped here when the complete
         # reflection list is still being computed; it runs as soon as that
@@ -10526,7 +10546,7 @@ class XRDOriginPro(QMainWindow):
             return
         pending.discard(str(cod_id))
         if self.table_extracted_peaks.rowCount() > 0:
-            self.populate_peak_table()
+            self.populate_peak_table(quiet=True)
         self._check_all_peaks_explained()
 
     def _on_hkl_lookup_finished(self, cod_id, results):
