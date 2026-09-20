@@ -1369,6 +1369,13 @@ PATTERN_TWO_THETA_RANGE = (0, 150)
 # updater acts on.
 SYNC_MAX_RETRY_ATTEMPTS = 5
 
+# Bumped whenever the program learns to read a CIF it could not read before.
+# Entries already given up on are then offered one more attempt each (not a
+# fresh budget of five: they are thousands, and one pass is enough to find out
+# whether the new reading helps).
+COMPILE_RULES_VERSION = 2
+
+
 def _cod_hold_until(cif_txt):
     """Release date of a COD entry published on hold, or None.
 
@@ -4793,6 +4800,36 @@ class CODIncrementalUpdaterWorker(QThread):
         except Exception:
             pass
 
+    def _requeue_after_reader_change(self, conn):
+        """Give entries skipped for good one more attempt when the CIF reader
+        has changed since they were skipped.
+
+        Without this, a record set aside because its CIF could not be read is
+        never offered again, however much better the reader becomes -- which
+        is how three entries merely held by COD, and some two thirds of the
+        skipped set that do carry coordinates, would have stayed out of the
+        database permanently."""
+        self.requeued = 0
+        try:
+            cur = conn.cursor()
+            cur.execute("CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT)")
+            cur.execute("SELECT value FROM sync_state WHERE key = 'compile_rules_version'")
+            row = cur.fetchone()
+            stored = int(row[0]) if row and str(row[0]).isdigit() else 1
+            if stored >= COMPILE_RULES_VERSION:
+                return
+            cur.execute(
+                "UPDATE sync_failed SET attempts = ? WHERE attempts >= ? AND reason != 'download_failed'",
+                (max(0, self.max_retry_attempts - 1), self.max_retry_attempts))
+            self.requeued = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            cur.execute("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('compile_rules_version', ?)",
+                        (str(COMPILE_RULES_VERSION),))
+            conn.commit()
+            if self.requeued:
+                print(f"DEBUG: {self.requeued:,} previously skipped entries re-queued: the CIF reader changed.")
+        except Exception as exc:
+            print(f"DEBUG: could not re-queue skipped entries ({exc}).")
+
     def _load_retryable_failed_ids(self, conn, max_attempts=SYNC_MAX_RETRY_ATTEMPTS):
         try:
             cur = conn.cursor()
@@ -5023,6 +5060,7 @@ class CODIncrementalUpdaterWorker(QThread):
                 # "new" -- since it is never added to existing_ids either -- and get
                 # retried forever, its attempts counter climbing past max_retry_attempts
                 # on every single future run instead of stopping there.
+                self._requeue_after_reader_change(conn)
                 retryable_failed_ids = self._load_retryable_failed_ids(conn, self.max_retry_attempts)
                 if retryable_failed_ids:
                     print(f"DEBUG: {len(retryable_failed_ids):,} previously failed entries are eligible for retry.")
@@ -5380,6 +5418,9 @@ class CODIncrementalUpdaterWorker(QThread):
             if held:
                 msg += (f"\n{held:,} entries are on hold at COD (coordinates withheld until "
                         f"publication) and will be fetched again once released.")
+            if getattr(self, "requeued", 0):
+                msg += (f"\n{self.requeued:,} entries skipped by earlier runs were tried again "
+                        f"because the CIF reader has changed since.")
             if balance:
                 msg += "\n\n" + balance
             self.finished_update.emit(added, failed, msg)
