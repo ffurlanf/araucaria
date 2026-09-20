@@ -1444,6 +1444,137 @@ def _blob_to_peak_arrays(blob):
     return arr[:, 0], arr[:, 1], arr[:, 2]
 
 
+def _cif_declared_composition(cif_txt):
+    """The cell contents the CIF itself declares, _chemical_formula_sum times
+    Z, or None. Used to check a structure recovered from a CIF that the
+    ordinary reader rejects: a repair that changes what the entry contains is
+    worse than no entry at all, since the pattern would be searched against."""
+    from pymatgen.core import Composition
+    z = re.search(r"_cell_formula_units_Z\s+(\d+)", cif_txt)
+    fs = re.search(r"_chemical_formula_sum\s+'?([^'\n]+)", cif_txt)
+    if not fs:
+        return None
+    try:
+        return Composition(fs.group(1).strip()) * (int(z.group(1)) if z else 1)
+    except Exception:
+        return None
+
+
+def _compositions_agree(structure, declared, rtol=0.03):
+    """Whether a structure holds what the CIF says it holds, hydrogen aside.
+
+    Hydrogen is left out of the comparison: it scatters X-rays negligibly and
+    is the part of a deposition most often omitted, idealised or given a
+    partial occupancy, so requiring it to match would reject sound structures
+    without protecting the pattern."""
+    from pymatgen.core import Composition
+    if structure is None or declared is None:
+        return False
+    def heavy(comp):
+        d = {el: n for el, n in comp.get_el_amt_dict().items() if el not in ("H", "D")}
+        return Composition(d) if d else None
+    a, b = heavy(structure.composition), heavy(declared)
+    if a is None or b is None:
+        return structure.composition.almost_equals(declared, rtol=rtol)
+    return a.almost_equals(b, rtol=rtol)
+
+
+def _structure_from_repaired_cif(cif_txt):
+    """(Structure, how) for a CIF pymatgen's own reader cannot read, or
+    (None, why).
+
+    Two thirds of the COD records this program gives up on do carry atomic
+    coordinates; they are lost to the reader, not to the deposition. gemmi
+    reads the file -- it survives loops, quoting and text fields pymatgen's
+    reader does not -- and the cell is then built in three ways, because a
+    deposition may list the asymmetric unit or the whole cell and says which
+    only by implication: symmetry applied by gemmi, symmetry applied by
+    pymatgen (which merges the duplicates a special position produces), and
+    the sites exactly as deposited. Each is checked against the formula the
+    CIF declares, and the first that agrees is returned. Nothing that
+    disagrees is accepted: the point of the repair is to recover entries, not
+    to invent them."""
+    from pymatgen.core import Lattice, Structure
+    import gemmi
+
+    declared = _cif_declared_composition(cif_txt)
+    if declared is None:
+        return None, "no declared formula to check a repair against"
+    doc = gemmi.cif.read_string(cif_txt)
+    block = doc.sole_block() if len(doc) == 1 else doc[0]
+    small = gemmi.make_small_structure_from_block(block)
+    cell = small.cell
+    if not cell or cell.a <= 0 or cell.b <= 0 or cell.c <= 0:
+        return None, "no unit cell"
+    latt = Lattice.from_parameters(cell.a, cell.b, cell.c, cell.alpha, cell.beta, cell.gamma)
+
+    def build(sites):
+        species, coords = [], []
+        for site in sites:
+            el = site.element.name
+            if el in ("X", "Xx"):
+                continue
+            species.append("H" if el == "D" else el)
+            coords.append([site.fract.x, site.fract.y, site.fract.z])
+        if not species:
+            return None
+        try:
+            return Structure(latt, species, coords)
+        except Exception:
+            return None
+
+    deposited = build(small.sites)
+    if deposited is None:
+        return None, "no atomic sites"
+    small.setup_cell_images()
+    by_gemmi = build(small.get_all_unit_cell_sites())
+    by_pymatgen = None
+    hm = (small.spacegroup_hm or "").strip()
+    if hm:
+        try:
+            by_pymatgen = Structure.from_spacegroup(
+                hm, latt, [str(site.specie) for site in deposited],
+                [site.frac_coords for site in deposited])
+        except Exception:
+            by_pymatgen = None
+    for how, candidate in (("symmetry applied", by_gemmi),
+                           ("symmetry applied by pymatgen", by_pymatgen),
+                           ("sites as deposited", deposited)):
+        if not _compositions_agree(candidate, declared):
+            continue
+        # A last sanity check on the cell itself: a structure whose density is
+        # outside anything a crystal can have means the cell and the contents
+        # do not belong together, whatever the formula check said.
+        try:
+            density = float(candidate.density)
+        except Exception:
+            density = 0.0
+        if not (0.3 <= density <= 25.0):
+            continue
+        return candidate, how
+    return None, "no reading agrees with the declared formula"
+
+
+def structure_from_cif(cif_txt, occupancy_tolerance=1.1):
+    """(Structure, how) for a COD CIF: the ordinary reader first, the repair
+    of _structure_from_repaired_cif after it. (None, why) if neither works."""
+    from pymatgen.core import Structure
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return Structure.from_str(cif_txt, fmt="cif",
+                                      occupancy_tolerance=occupancy_tolerance), "as read"
+    except Exception as exc:
+        first_error = str(exc)[:120]
+    try:
+        structure, how = _structure_from_repaired_cif(cif_txt)
+    except Exception as exc:
+        return None, f"{first_error}; repair failed: {str(exc)[:80]}"
+    if structure is None:
+        return None, f"{first_error}; {how}"
+    return structure, how
+
+
 def _compile_pattern_job(args):
     """Compile a CIF into normalized XRPD peak strings and metadata."""
     cif_txt, wavelength = args
@@ -1457,7 +1588,6 @@ def _compile_pattern_job(args):
 
         # Imported lazily: see the note at the top of the file for why.
         from pymatgen.analysis.diffraction.xrd import XRDCalculator
-        from pymatgen.core import Structure
 
         # Parse with pymatgen. occupancy_tolerance=1.1 (default is 1.0):
         # real refined site occupancies routinely come out marginally above
@@ -1471,13 +1601,12 @@ def _compile_pattern_job(args):
         # and compile successfully once accepted. 1.1 still rejects genuinely
         # wrong data (grossly over-full sites), it only forgives the small
         # overshoot expected from real experimental refinement.
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                s = Structure.from_str(cif_txt, fmt="cif", occupancy_tolerance=1.1)
-        except Exception as e:
-            print(f"CIF parse error: {e}")
+        s, how = structure_from_cif(cif_txt)
+        if s is None:
+            print(f"CIF parse error: {how}")
             return False, None, None, 0, None
+        if how != "as read":
+            print(f"DEBUG: CIF read after repair ({how}).")
 
         # Calculate the diffraction pattern.
         calc = XRDCalculator(wavelength=wavelength)
@@ -3578,13 +3707,14 @@ class HklLookupWorker(QThread):
                 return
 
             from pymatgen.analysis.diffraction.xrd import XRDCalculator
-            from pymatgen.core import Structure
 
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                # occupancy_tolerance=1.1: see _compile_pattern_job's comment --
-                # real refined occupancies routinely come out marginally over 1.0.
-                s = Structure.from_str(cif_txt, fmt="cif", occupancy_tolerance=1.1)
+            # Same reading as the database compilation, so an entry stored
+            # after a repair can also have its complete reflection list,
+            # preview, RIR and export computed instead of failing here.
+            s, _how = structure_from_cif(cif_txt)
+            if s is None:
+                self._safe_emit(self.error, self.cod_id, f"CIF could not be read: {_how}")
+                return
 
             calc = XRDCalculator(wavelength=self.wavelength)
             patt = calc.get_pattern(s, two_theta_range=PATTERN_TWO_THETA_RANGE)
@@ -3658,11 +3788,11 @@ class PhasePreviewWorker(QThread):
                 self._safe_emit(self.error, self.cod_id, "CIF not found for structure preview.")
                 return
 
-            from pymatgen.core import Structure
 
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                s = Structure.from_str(cif_txt, fmt="cif", occupancy_tolerance=1.1)
+            s, _how = structure_from_cif(cif_txt)
+            if s is None:
+                self._safe_emit(self.error, self.cod_id, f"CIF could not be read: {_how}")
+                return
 
             comp = s.composition
             # .symbol (not str(el)) strips any oxidation state pymatgen
@@ -10998,9 +11128,10 @@ class XRDOriginPro(QMainWindow):
         constant cancelling. Returns the numerator; the caller divides by the
         corundum value.
         """
-        from pymatgen.core import Structure as _Structure
         from pymatgen.analysis.diffraction.xrd import XRDCalculator as _XRD
-        st = _Structure.from_str(cif_txt, fmt="cif")
+        st, _how = structure_from_cif(cif_txt)
+        if st is None:
+            raise ValueError(_how)
         dw = cls._cif_debye_waller(cif_txt, st)
         pattern = _XRD(wavelength=wavelength, debye_waller_factors=dw).get_pattern(
             st, scaled=False, two_theta_range=(5, 90))
