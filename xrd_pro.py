@@ -1369,6 +1369,36 @@ PATTERN_TWO_THETA_RANGE = (0, 150)
 # updater acts on.
 SYNC_MAX_RETRY_ATTEMPTS = 5
 
+def _cod_hold_until(cif_txt):
+    """Release date of a COD entry published on hold, or None.
+
+    COD publishes prepublication deposits as placeholders: cell, space group
+    and authors, but the coordinates withheld ("? ? ? ?") until the date in
+    _cod_hold_until_date. Such an entry cannot compile into a pattern yet,
+    and may once it is released, so while the date lies ahead it must not be
+    counted as a failure: COD 3000652-3000654 (held until 2027-09-14) reached
+    the five-failure limit and were skipped permanently, which would have kept
+    them out of the database for good. A date already past is not the same:
+    COD keeps the placeholder of a deposit whose paper never appeared (3000057,
+    due 2017-05-30, is still "to be published"), so the caller treats that as
+    an ordinary failure."""
+    if not cif_txt:
+        return None
+    m = re.search(r"^\s*_cod_hold_until_date\s+'?(\d{4}-\d{2}-\d{2})", cif_txt, re.M)
+    return m.group(1) if m else None
+
+
+def _held_id_count(conn, today=None):
+    """Number of COD IDs currently on hold (see _cod_hold_until)."""
+    today = today or dt.now().strftime('%Y-%m-%d')
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM sync_failed WHERE reason LIKE 'on_hold:%' "
+                    "AND substr(reason, 9) > ?", (today,))
+        return int(cur.fetchone()[0])
+    except Exception:
+        return 0
+
 
 def _quarantined_id_count(conn, max_attempts=SYNC_MAX_RETRY_ATTEMPTS):
     """Number of COD IDs that have exhausted their retry budget in this
@@ -4612,6 +4642,21 @@ class CODIncrementalUpdaterWorker(QThread):
         except Exception:
             pass
 
+    def _record_held(self, conn, cod_id, until):
+        """A placeholder published on hold: not a failure. Its attempt count
+        is reset, so an entry that had been counting towards the retry limit
+        before holds were recognised is no longer on its way to being skipped
+        for good, and the release date is kept so it is fetched again then."""
+        try:
+            now = dt.now().strftime('%Y-%m-%d %H:%M:%S')
+            conn.cursor().execute(
+                "INSERT INTO sync_failed (id, attempts, last_attempt, reason) VALUES (?, 0, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET attempts = 0, last_attempt = excluded.last_attempt, "
+                "reason = excluded.reason",
+                (cod_id, now, f"on_hold:{until}"))
+        except Exception:
+            pass
+
     def _clear_failed(self, conn, cod_id):
         try:
             conn.cursor().execute("DELETE FROM sync_failed WHERE id = ?", (cod_id,))
@@ -4647,15 +4692,19 @@ class CODIncrementalUpdaterWorker(QThread):
         except Exception:
             local_total = 0
         quarantined = _quarantined_id_count(conn, self.max_retry_attempts)
+        held = _held_id_count(conn)
         lines.append(f"Entries in the local database: {local_total:,}")
         if quarantined:
             lines.append(
                 f"COD IDs skipped permanently: {quarantined:,} "
-                f"(failed {self.max_retry_attempts} times; most are COD records "
-                f"with no atomic coordinates, so no pattern can be computed)")
+                f"(failed {self.max_retry_attempts} times: no pattern could be computed "
+                f"from the CIF COD serves)")
+        if held:
+            lines.append(f"COD IDs on hold until publication: {held:,} "
+                         f"(coordinates withheld by COD; fetched again once released)")
         if self._live_total:
             lines.append(f"IDs currently published by COD: {self._live_total:,}")
-            unaccounted = self._live_total - local_total - quarantined
+            unaccounted = self._live_total - local_total - quarantined - held
             if unaccounted > 0:
                 lines.append(f"Still pending: {unaccounted:,}")
         return "\n".join(lines)
@@ -4871,8 +4920,15 @@ class CODIncrementalUpdaterWorker(QThread):
                 # straight to the newest COD id after the very first limited run, causing
                 # every later run to report "100% synchronized" while the entire older
                 # backlog was never downloaded.
-                new_ids = [cid for cid in all_cloud_ids if cid not in existing_ids and cid not in exhausted_ids]
-                retry_ids = [cid for cid in retryable_failed_ids if cid not in existing_ids]
+                # Entries on hold are left alone until their release date,
+                # then offered again like any other.
+                cur.execute("SELECT id FROM sync_failed WHERE reason LIKE 'on_hold:%' "
+                            "AND substr(reason, 9) > ?", (dt.now().strftime('%Y-%m-%d'),))
+                held_ids = {row[0] for row in cur.fetchall()}
+                new_ids = [cid for cid in all_cloud_ids
+                           if cid not in existing_ids and cid not in exhausted_ids and cid not in held_ids]
+                retry_ids = [cid for cid in retryable_failed_ids
+                             if cid not in existing_ids and cid not in held_ids]
                 new_ids = sorted(set(new_ids) | set(retry_ids))
 
                 total_pending = len(new_ids)
@@ -4903,6 +4959,8 @@ class CODIncrementalUpdaterWorker(QThread):
                 total = len(new_ids)
                 added = 0
                 failed = 0
+                held = 0
+                run_started = dt.now().strftime('%Y-%m-%d %H:%M:%S')
                 processed_count = 0
                 max_id_processed = last_processed_id
 
@@ -5072,8 +5130,18 @@ class CODIncrementalUpdaterWorker(QThread):
                                 failed += 1
                                 self._record_failed(conn, cod_id, "download_failed")
                             elif not result or not result[0] or not result[1] or not result[2] or result[3] < 3:
-                                failed += 1
-                                self._record_failed(conn, cod_id, "pattern_compile_failed")
+                                held_until = _cod_hold_until(cif_txt)
+                                if held_until and held_until > dt.now().strftime('%Y-%m-%d'):
+                                    held += 1
+                                    self._record_held(conn, cod_id, held_until)
+                                else:
+                                    # A hold date already past with the
+                                    # coordinates still withheld is not a
+                                    # release to wait for: 3000057 was due in
+                                    # 2017 and is still "to be published".
+                                    failed += 1
+                                    self._record_failed(conn, cod_id, "coordinates_withheld"
+                                                        if held_until else "pattern_compile_failed")
                             else:
                                 _, d_str, i_str, npts, formula = result
                                 mineral = self._extract_mineral_name(cif_txt)
@@ -5154,6 +5222,12 @@ class CODIncrementalUpdaterWorker(QThread):
                 # run has just added entries and may have pushed more IDs over
                 # the retry limit, so the pre-run numbers would no longer add up.
                 balance = self._sync_balance_text(conn)
+                try:
+                    exhausted_now = int(conn.execute(
+                        "SELECT COUNT(*) FROM sync_failed WHERE attempts >= ? AND last_attempt >= ?",
+                        (self.max_retry_attempts, run_started)).fetchone()[0])
+                except Exception:
+                    exhausted_now = 0
             finally:
                 conn.close()
 
@@ -5161,7 +5235,21 @@ class CODIncrementalUpdaterWorker(QThread):
 
             msg = f"Synchronization Completed!\n\nSuccessfully added {added:,} new structures."
             if failed:
-                msg += f"\n{failed:,} entries failed this run and will be retried."
+                # Split by what happens next. All failures used to be reported
+                # as "will be retried", including those that had just failed
+                # for the last time: three entries were announced as retried
+                # in the same message that counted them among the permanently
+                # skipped.
+                exhausted_now = min(exhausted_now, failed)
+                retried = failed - exhausted_now
+                if retried:
+                    msg += f"\n{retried:,} entries failed this run and will be retried."
+                if exhausted_now:
+                    msg += (f"\n{exhausted_now:,} entries failed for the "
+                            f"{self.max_retry_attempts}th time and are now skipped permanently.")
+            if held:
+                msg += (f"\n{held:,} entries are on hold at COD (coordinates withheld until "
+                        f"publication) and will be fetched again once released.")
             if balance:
                 msg += "\n\n" + balance
             self.finished_update.emit(added, failed, msg)
