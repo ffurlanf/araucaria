@@ -226,8 +226,8 @@ Controls for how the plot looks when displayed and when exported, plus the two e
 
 **Phase Labels** — controls the names printed beside the confirmed-phase tick rows. Each name shares its row with that phase's own reflections, so wherever it sits some ticks may run underneath it; these settings let you decide the trade rather than living with one compromise.
 
-- **Position X** — where the name sits horizontally, as a fraction of the plot width (0 = left edge, 1 = right edge, default 0.98). The text aligns itself away from whichever edge it is nearest, so it stays inside the plot at either extreme.
-- **Opaque Background** — fills the area behind the name (default on), hiding the few ticks that fall under it. Those reflections are still reported by the hover tooltip and are unaffected in exported data. Turn it off to keep every tick visible at the cost of legibility.
+- **Position X** — where the name sits horizontally, as a fraction of the plot width (0 = left edge, 1 = right edge, default 0.98). At either extreme — 0.97 and above, or 0.03 and below — the names are drawn in the margin, outside the plot, and the plot area shrinks to make room; that is the default, and there the name cannot cover a reflection. Between the extremes they are drawn over the data, aligned away from the nearer edge. (They used to be drawn inside at every position, so on an opaque background the default put them over the high-angle end of the reference strip, hiding the ticks they name.)
+- **Opaque Background** — fills the area behind the name (default on). At the default label position the names sit in the margin, outside the plot, so the backing hides nothing; moved over the data, it hides the few ticks that fall under it. Those reflections are still reported by the hover tooltip and are unaffected in exported data. Turn it off to keep every tick visible at the cost of legibility.
 - **Border** — draws a thin outline around the name in that phase's own tick colour (default off).
 - **Background Color...** — the fill colour, defaulting to white to match the plot background. The button itself shows the current choice.
 

@@ -6957,8 +6957,10 @@ class XRDOriginPro(QMainWindow):
         self.spin_phase_label_x.setToolTip(
             "Horizontal position of the phase names, as a fraction of the plot "
             "width (0 = left edge, 1 = right edge).\n"
-            "The text aligns itself away from whichever edge it is nearest, so "
-            "it never runs off the plot.")
+            "At either extreme (0.97 and above, 0.03 and below) the names are "
+            "placed in the margin, outside the plot, where they cannot cover a "
+            "reflection; that is where they start. Anywhere in between they sit "
+            "over the data, aligned away from the nearer edge.")
         self.spin_phase_label_x.valueChanged.connect(self.update_plot_keep_zoom)
 
         self.check_phase_label_bg = QCheckBox("Opaque Background")
@@ -14193,9 +14195,14 @@ class XRDOriginPro(QMainWindow):
                 label_ha = 'right' if label_x > 0.6 else ('left' if label_x < 0.4 else 'center')
 
                 def row_label(text, y_base, color):
-                    # The label shares its row with that row's ticks, so some
-                    # reflections may run under it; position and backing are
-                    # the user's to choose (see the label controls).
+                    # At either extreme the label is placed just outside the
+                    # axes, in the margin, rather than over the row's own
+                    # ticks: on an opaque background it was hiding the very
+                    # reflections it names, at the high-angle end above all,
+                    # where the default position sits. The layout engine sees
+                    # the text (clip_on False, in_layout True) and reserves
+                    # the room. Anywhere between the extremes the label is
+                    # where the user asked for it, over the data.
                     bbox_cfg = None
                     if self.check_phase_label_bg.isChecked() or self.check_phase_label_border.isChecked():
                         bbox_cfg = dict(
@@ -14203,9 +14210,12 @@ class XRDOriginPro(QMainWindow):
                                        if self.check_phase_label_bg.isChecked() else 'none'),
                             edgecolor=(color if self.check_phase_label_border.isChecked() else 'none'),
                             linewidth=0.8, pad=4.0)
-                    self.ax.text(label_x, y_base + tick_height / 2, text, color=color, va='center',
-                                 ha=label_ha, fontsize=9, transform=trans_blended, zorder=5,
-                                 bbox=bbox_cfg)
+                    outside = label_x >= 0.97 or label_x <= 0.03
+                    x_pos = (1.01 if label_x >= 0.97 else -0.01) if outside else label_x
+                    ha = ('left' if label_x >= 0.97 else 'right') if outside else label_ha
+                    self.ax.text(x_pos, y_base + tick_height / 2, text, color=color, va='center',
+                                 ha=ha, fontsize=9, transform=trans_blended, zorder=5,
+                                 bbox=bbox_cfg, clip_on=False)
 
                 row = 0
                 # --- row 0: the extracted peaks, coloured by owner ------------
