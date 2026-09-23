@@ -8126,18 +8126,28 @@ class XRDOriginPro(QMainWindow):
         # extension: both STOE and Bruker write ".raw". A STOE beam is
         # normally monochromated, leaving no Kalpha2 to strip, while a Bruker
         # laboratory instrument normally has both components present.
-        magics = []
+        magics, raw1_ratio = [], None
         for f in sorted_files:
             try:
                 with open(f, 'rb') as fh:
-                    magics.append(fh.read(8))
+                    head = fh.read(self.RAW1_OFF_KA2_RATIO + 8)
             except OSError:
                 continue
+            magics.append(head[:8])
+            # RAW1.01 records the ratio its instrument works with, so it is
+            # read rather than assumed.
+            if head.startswith(self.BRUKER_RAW1_MAGIC) and len(head) >= self.RAW1_OFF_KA2_RATIO + 8:
+                try:
+                    r = struct.unpack_from('<d', head, self.RAW1_OFF_KA2_RATIO)[0]
+                except struct.error:
+                    r = None
+                if r is not None and math.isfinite(r) and 0.0 <= r <= 1.0:
+                    raw1_ratio = float(r)
         if any(m.startswith(self.STOE_MAGIC) for m in magics):
             self.spin_ka2_ratio.setValue(0.0)
         elif any(m.startswith(self.BRUKER_RAW4_MAGIC) or m.startswith(self.BRUKER_RAW2_MAGIC)
-                 for m in magics):
-            self.spin_ka2_ratio.setValue(0.5)
+                 or m.startswith(self.BRUKER_RAW1_MAGIC) for m in magics):
+            self.spin_ka2_ratio.setValue(raw1_ratio if raw1_ratio is not None else 0.5)
 
         # Whether anything was already loaded decides whether the
         # peak-detection range may be narrowed afterwards or only widened.
@@ -8568,6 +8578,12 @@ class XRDOriginPro(QMainWindow):
                     kind = "weighted"
                 except struct.error:
                     val = None
+            elif head.startswith(cls.BRUKER_RAW1_MAGIC) and len(head) > cls.RAW1_OFF_LAMBDA_AVG + 8:
+                try:
+                    val = struct.unpack_from('<d', head, cls.RAW1_OFF_LAMBDA_AVG)[0]
+                    kind = "weighted"
+                except struct.error:
+                    val = None
             elif head.startswith(cls.BRUKER_RAW2_MAGIC) and len(head) > cls.RAW2_OFF_LAMBDA2 + 4:
                 try:
                     l1 = struct.unpack_from('<f', head, cls.RAW2_OFF_LAMBDA1)[0]
@@ -8673,6 +8689,23 @@ class XRDOriginPro(QMainWindow):
     # programmes.
     BRUKER_RAW2_MAGIC = b"RAW2"
     BRUKER_RAW4_MAGIC = b"RAW4.00"
+    # RAW1.01 is older than either, written by DIFFRAC-AT: a 712-byte file
+    # header, then one range header per scan whose own length is its first
+    # field, then float32 counts. Decoded from an instrument file of 2003
+    # (d5_05005-2.raw): header length 304 and 4001 steps from 10 degrees in
+    # 0.02, which accounts for the file to the byte (712 + 304 + 4001 x 4 =
+    # 17020), and the wavelengths in the file header read 1.5418, 1.54056,
+    # 1.54439 and 1.39222 -- the Cu average, Kalpha1, Kalpha2 and Kbeta.
+    BRUKER_RAW1_MAGIC = b"RAW1.01"
+    RAW1_FILE_HEADER = 712
+    RAW1_OFF_RANGE_COUNT = 0x0C   # uint32
+    RAW1_OFF_LAMBDA_AVG = 0x0268  # float64
+    RAW1_OFF_LAMBDA1 = 0x0270     # float64
+    RAW1_OFF_LAMBDA2 = 0x0278     # float64
+    RAW1_OFF_KA2_RATIO = 0x0288   # float64, Kalpha2/Kalpha1
+    RAW1_REL_STEPS = 4            # uint32, within the range header
+    RAW1_REL_START_2TH = 16       # float64
+    RAW1_REL_STEP = 176           # float64
     # RAW2: a 256-byte file header, then a range header whose own length is
     # its first field, then float32 counts.
     RAW2_OFF_LAMBDA1 = 0x00BE    # float32
@@ -8731,12 +8764,45 @@ class XRDOriginPro(QMainWindow):
 
     @classmethod
     def read_bruker_raw(cls, filepath):
-        """Read a Bruker DIFFRAC .raw file (RAW2 or RAW4.00)."""
+        """Read a Bruker DIFFRAC .raw file (RAW1.01, RAW2 or RAW4.00)."""
         with open(filepath, 'rb') as fh:
             b = fh.read()
         meta = {"series_value": None, "series_unit": None}
 
-        if b.startswith(cls.BRUKER_RAW4_MAGIC):
+        if b.startswith(cls.BRUKER_RAW1_MAGIC):
+            base = cls.RAW1_FILE_HEADER
+            if len(b) < base + 32:
+                raise ValueError("Bruker RAW1.01 file: truncated header.")
+            hdr_len = struct.unpack_from('<I', b, base)[0]
+            count = struct.unpack_from('<I', b, base + cls.RAW1_REL_STEPS)[0]
+            start = struct.unpack_from('<d', b, base + cls.RAW1_REL_START_2TH)[0]
+            step = struct.unpack_from('<d', b, base + cls.RAW1_REL_STEP)[0]
+            off = base + hdr_len
+            if (not 0 < count <= 10_000_000 or not (0.0 <= start < 180.0)
+                    or not (1e-5 < step < 10.0) or off + 4 * count > len(b)):
+                raise ValueError("Bruker RAW1.01 file: header values are not usable.")
+            counts = np.frombuffer(b, dtype='<f4', count=count, offset=off).astype(float)
+            two_theta = start + np.arange(count, dtype=float) * step
+            for key, o in (("lambda_avg", cls.RAW1_OFF_LAMBDA_AVG),
+                           ("lambda1", cls.RAW1_OFF_LAMBDA1),
+                           ("lambda2", cls.RAW1_OFF_LAMBDA2)):
+                if o + 8 <= len(b):
+                    v = struct.unpack_from('<d', b, o)[0]
+                    if math.isfinite(v) and 0.3 < v < 3.0:
+                        meta[key] = float(v)
+            if cls.RAW1_OFF_KA2_RATIO + 8 <= len(b):
+                r = struct.unpack_from('<d', b, cls.RAW1_OFF_KA2_RATIO)[0]
+                if math.isfinite(r) and 0.0 <= r <= 1.0:
+                    meta["ka2_ratio"] = float(r)
+            date = b[0x10:0x1A].split(b'\x00')[0].decode('latin-1', 'replace').strip()
+            n_ranges = struct.unpack_from('<I', b, cls.RAW1_OFF_RANGE_COUNT)[0]
+            meta.update({"format": "Bruker RAW1.01", "start": float(start),
+                         "end": float(two_theta[-1]), "step": float(step),
+                         "n_points": int(count), "date": date,
+                         "continuous_scan": False})
+            if n_ranges > 1:
+                meta["note"] = f"{n_ranges} ranges in the file; the first was read."
+        elif b.startswith(cls.BRUKER_RAW4_MAGIC):
             block = cls._find_raw4_data_block(b)
             if block is None:
                 raise ValueError("Bruker RAW4 file: could not locate the data block.")
@@ -8956,7 +9022,8 @@ class XRDOriginPro(QMainWindow):
             meta.setdefault("lambda_hint", meta.get("lambda1"))
             self._last_file_meta = meta
             return data
-        if magic.startswith(self.BRUKER_RAW4_MAGIC) or magic.startswith(self.BRUKER_RAW2_MAGIC):
+        if (magic.startswith(self.BRUKER_RAW4_MAGIC) or magic.startswith(self.BRUKER_RAW2_MAGIC)
+                or magic.startswith(self.BRUKER_RAW1_MAGIC)):
             data, meta = self.read_bruker_raw(filepath)
             self._last_file_meta = meta
             return data
