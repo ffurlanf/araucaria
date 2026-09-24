@@ -25,7 +25,8 @@ database.
 ## Before you start
 
 You need a reference database. Either download the pre-built one linked from
-the [README](../../README.md) and point the program at it with **Add Database**
+the [README](../../README.md) — it comes as a single zip archive; unzip it
+first — and point the program at the `.sqlite` file with **Add Database**
 in the Phase ID tab, or build your own with **Incremental Update from COD**,
 which takes hours. Tutorials 1, 2 and 4 cannot be done without one; tutorial 5
 can, since it never searches.
