@@ -57,6 +57,13 @@ hiddenimports = [
     'PyQt6.sip',
     'matplotlib.backends.backend_qtagg',
     'matplotlib.backends.backend_qt5agg',
+    # gemmi is imported lazily, inside the CIF repair fallback
+    # (_structure_from_repaired_cif), and its compiled core is loaded by a
+    # relative import from gemmi/__init__.py. Listed explicitly so the bundle
+    # never ships without it: without gemmi every CIF pymatgen rejects is
+    # simply lost instead of repaired.
+    'gemmi',
+    'gemmi.gemmi_ext',
 ]
 
 # pymatgen ships reference data (periodic_table.json, ionic radii, Bond

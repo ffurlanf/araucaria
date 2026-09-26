@@ -89,6 +89,7 @@ For anything reproducible, an [issue](../../issues) is better than an e-mail: it
 
 - **[Crystallography Open Database (COD)](https://www.crystallography.net/)** — the primary structural data source, including entries mirrored from the **American Mineralogist Crystal Structure Database (AMCSD)**. COD is an open-access project; please cite it in publications that used data retrieved through this tool (see the [COD citation guidelines](https://wiki.crystallography.net/howtocite/)).
 - **[pymatgen](https://pymatgen.org/)** — used to compute simulated XRPD patterns from CIF structures.
+- **[gemmi](https://gemmi.readthedocs.io/)** (Marcin Wojdyr) — reads the CIFs pymatgen's own parser rejects, so those entries can be repaired instead of discarded (Wojdyr, *J. Open Source Softw.* **7**, 4200, 2022).
 - **[TOPAS-Academic](http://www.topas-academic.net/)** (Alan Coelho) — the `.inp` export format targets TOPAS-Academic's Rietveld refinement engine; TOPAS itself is separate, independently licensed software and is not bundled with or required to build XRD Pro.
 
 ## License
