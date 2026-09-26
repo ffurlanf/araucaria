@@ -1259,12 +1259,21 @@ except Exception:
                 site_lines = []
 
                 for atom in atoms:
-                    pos_key = (round(atom['x'], 4), round(atom['y'], 4), round(atom['z'], 4))
+                    # The species is part of the key. Two rows at the same
+                    # position are a duplicate listing only when they hold
+                    # the same element; different elements there are a
+                    # shared (mixed-occupancy) site -- Mg and Fe on the olivine
+                    # M sites, say -- and keeping only the first exported the
+                    # site under-occupied and the phase with the wrong
+                    # composition.
+                    pos_key = (round(atom['x'], 4), round(atom['y'], 4), round(atom['z'], 4),
+                               extract_element_charge(atom['type'])[0])
                     if pos_key in seen_positions:
                         continue
                     seen_positions.add(pos_key)
                     unique_atoms.append(atom)
 
+                shared_fields = {}
                 for atom in unique_atoms:
                     element, charge = extract_element_charge(atom['type'])
                     if not element:
@@ -1288,7 +1297,16 @@ except Exception:
                     # after the CIF's own label: the two need not agree, and a
                     # reader matching "xO1_1" to "site O1" should not have to
                     # know that.
-                    x_str, y_str, z_str = coordinate_fields(atom, label)
+                    #
+                    # Species sharing a site share its coordinates: the second
+                    # one reuses the first one's fields, so a refinement moves
+                    # them together instead of pulling them apart.
+                    site_key = (round(atom['x'], 4), round(atom['y'], 4), round(atom['z'], 4))
+                    if site_key in shared_fields:
+                        x_str, y_str, z_str = shared_fields[site_key]
+                    else:
+                        x_str, y_str, z_str = coordinate_fields(atom, label)
+                        shared_fields[site_key] = (x_str, y_str, z_str)
 
                     site_lines.append(
                         f"    site {label:<8} num_posns 0  x {x_str:<14} y {y_str:<14} z {z_str:<14} occ {type_symbol} {atom['occ']:.4f} beq 1"
@@ -2004,7 +2022,7 @@ def _is_doped_formula(name):
     integer subscripts. No chemistry knowledge of the sample is needed for
     this check, only the candidate's own formula string."""
     formula = name.split(" - ")[-1] if " - " in name else name
-    formula = re.sub(r'\s*\[ID\s+\d+\]', '', formula)
+    formula = re.sub(r'\s*\[ID\s+\d+[^\]]*\]', '', formula)
     return bool(re.search(r'\d*\.\d+', formula))
 
 
@@ -2044,8 +2062,13 @@ def ensure_line_index_schema(cur):
     cur.execute("CREATE INDEX IF NOT EXISTS idx_line_index_dkey ON line_index(d_key)")
 
 
-def index_entry_lines(cur, entry_id, d_vals, i_vals):
-    """Add (or refresh) one entry's strongest lines in the search index."""
+def index_entry_lines(cur, entry_id, d_vals, i_vals, replace=True):
+    """Add (or refresh) one entry's strongest lines in the search index.
+
+    replace=False skips removing the entry's previous lines, for callers that
+    know it has none (a new entry, or one that had no pattern until now).
+    line_index is indexed on d_key only, so that DELETE is a scan of the
+    whole table -- over six million rows for COD -- paid once per entry."""
     try:
         d = np.asarray(d_vals, dtype=float)
         i = np.asarray(i_vals, dtype=float)
@@ -2061,7 +2084,8 @@ def index_entry_lines(cur, entry_id, d_vals, i_vals):
             d, i = d[keep], i[keep]
         keys = np.rint(d * LINE_INDEX_D_SCALE).astype(int).tolist()
         rel = np.rint(i / i_max * 1000.0).astype(int).tolist()
-        cur.execute("DELETE FROM line_index WHERE entry_id = ?", (int(entry_id),))
+        if replace:
+            cur.execute("DELETE FROM line_index WHERE entry_id = ?", (int(entry_id),))
         cur.executemany(
             "INSERT INTO line_index (d_key, entry_id, rel_i) VALUES (?, ?, ?)",
             [(k, int(entry_id), r) for k, r in zip(keys, rel)],
@@ -3150,7 +3174,6 @@ class SearchMatchWorker(QThread):
 
     def _fast_search_blob(self, conn, db_pfx, exp_peaks):
         shortlist = self._new_shortlists()
-        used_names = set()
         cur = conn.cursor()
         schema = self._resolve_schema(conn, db_pfx)
         id_expr = schema['id']
@@ -3266,10 +3289,7 @@ class SearchMatchWorker(QThread):
             final_score, d_scale = self._final_score(th2_eval, i_eval, return_scale=True)
             if final_score is None or final_score < 12.0:
                 continue
-            unique_name = display_name
-            if unique_name in used_names:
-                unique_name = f"{display_name} [ID {cod_id}]"
-            used_names.add(unique_name)
+            unique_name = self._unique_result_name(display_name, cod_id, db_pfx)
             results.append((unique_name, final_score, cod_id, db_d, db_i, d_scale))
         return results
 
@@ -3320,7 +3340,6 @@ class SearchMatchWorker(QThread):
             return []
         total_shortlisted = len(shortlisted)
         results = []
-        used_names = set()
         for idx, (_, _, display_name, cod_id, db_d, db_i, th2_eval, i_eval) in enumerate(shortlisted, start=1):
             if idx % 50 == 0:
                 self.progress.emit(f"Legacy refine {db_pfx}: {idx}/{total_shortlisted}")
@@ -3330,18 +3349,34 @@ class SearchMatchWorker(QThread):
             final_score, d_scale = self._final_score(th2_eval, i_eval, return_scale=True)
             if final_score is None or final_score < 12.0:
                 continue
-            unique_name = display_name
-            if unique_name in used_names:
-                unique_name = f"{display_name} [ID {cod_id}]"
-            used_names.add(unique_name)
+            unique_name = self._unique_result_name(display_name, cod_id, db_pfx)
             results.append((unique_name, final_score, cod_id, db_d, db_i, d_scale))
         return results
+
+    def _unique_result_name(self, display_name, cod_id, db_pfx):
+        """A result name no other result of this search already carries.
+
+        The name is the key the results table, the preview and confirmation
+        use to find an entry's pattern and ID, so two results sharing one
+        silently resolve to whichever was stored last. The set is kept for
+        the whole search, not per database: two loaded databases (COD and a
+        locally built one, say) routinely hold entries with the same formula,
+        and a per-database set let them through under one name -- the table
+        then showed two rows while both led to the same entry."""
+        name = display_name
+        if name in self._used_names:
+            name = f"{display_name} [ID {cod_id}]"
+        if name in self._used_names:
+            # Same entry ID in two databases, e.g. two copies of COD loaded.
+            name = f"{display_name} [ID {cod_id}, {db_pfx}]"
+        self._used_names.add(name)
+        return name
 
     @staticmethod
     def _phase_key(display_name):
         """Group key for entries that are the same phase, so that repeated
         depositions of one compound collapse onto a single key."""
-        name = re.sub(r'\s*\[ID\s+\d+\]', '', str(display_name))
+        name = re.sub(r'\s*\[ID\s+\d+[^\]]*\]', '', str(display_name))
         formula = name.split(" - ")[-1].strip()
         return formula.lower()
 
@@ -3383,6 +3418,7 @@ class SearchMatchWorker(QThread):
     def run(self):
         try:
             exp_peaks = list(zip(self.exp_2th, self.exp_int))
+            self._used_names = set()
             all_results = []
             db_count = 0
             for db_path in self.db_paths:
@@ -3688,7 +3724,12 @@ class TopasExportWorker(QThread):
                         with open(str_path, 'r', encoding='utf-8', errors='ignore') as f:
                             txt = f.read()
                         if 'space_group' in txt.lower() and 'site' in txt.lower():
+                            # Handed on with the CIFs: only cif_data reaches
+                            # _on_topas_done, and a structure recorded
+                            # anywhere else was dropped there and exported as
+                            # the placeholder written for a missing CIF.
                             str_files[str(codid) if codid else name] = str_path
+                            cif_data[str(codid) if codid else name] = txt
                             found_any = True
                             continue
                     except Exception:
@@ -3856,7 +3897,10 @@ class PhasePreviewWorker(QThread):
             # actually agree.
             cif_elements = sorted(el.symbol for el in comp.elements)
 
-            sg_match = re.search(r"_(?:symmetry|space_group)_space_group_name_H-M[^\s]*\s+['\"]?([^\n\r'\"]+)", cif_txt)
+            # Both spellings: the modern _space_group_name_H-M_alt as well as
+            # the older _symmetry_space_group_name_H-M, which was all this
+            # matched, leaving "?" for every CIF written in the current form.
+            sg_match = re.search(r"_(?:symmetry_space_group_name_H-M|space_group_name_H-M_alt)\s+['\"]?([^\n\r'\"]+)", cif_txt)
             space_group = sg_match.group(1).strip() if sg_match else "?"
 
             # Same element-extraction pattern _remove_similar_phases_from_results
@@ -4103,6 +4147,15 @@ class DBPatternEnricherWorker(QThread):
         blob = _peaks_to_blob(d_str, i_str, lam)
         if blob is not None:
             cur.execute("UPDATE id SET peaks_blob = ? WHERE rowid = ?", (blob, phase_id))
+            # Indexed as it is stored. Once a database has a line index,
+            # search-match scores only the entries the index returns, so a
+            # pattern added here without its lines was invisible to every
+            # later search -- the usual case for a database enriched in
+            # batches, where the index gets built after the first one. A
+            # reprocessed entry (overwrite) replaces its old lines.
+            arrays = _blob_to_peak_arrays(blob)
+            if arrays is not None:
+                index_entry_lines(cur, phase_id, arrays[0], arrays[1], replace=self.overwrite)
 
     def run(self):
         try:
@@ -4111,6 +4164,17 @@ class DBPatternEnricherWorker(QThread):
                 cur = conn.cursor()
                 id_col, cols = self.resolve_id_col(cur)
                 self.ensure_columns(cur, cols)
+                if self.overwrite:
+                    # Reprocessing replaces each entry's index lines, and
+                    # without an index on entry_id every one of those
+                    # replacements scans the whole line_index table.
+                    try:
+                        cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='line_index'")
+                        if cur.fetchone():
+                            cur.execute("CREATE INDEX IF NOT EXISTS idx_line_index_entry ON line_index(entry_id)")
+                            conn.commit()
+                    except sqlite3.Error:
+                        pass
                 cur.execute("SELECT COUNT(*) FROM id")
                 total_rows = int(cur.fetchone()[0])
                 cur.execute("SELECT * FROM id")
@@ -4776,8 +4840,15 @@ class CODIncrementalUpdaterWorker(QThread):
             return mm.group(1).strip().strip("'\"")[:120]
         return ""
 
-    def _store_new_entry(self, conn, cod_id, d_str, i_str, formula, mineral):
-        """Stores peak data and binary BLOB into the SQLite database with has_pattern=1."""
+    def _store_new_entry(self, conn, cod_id, d_str, i_str, formula, mineral, cif_txt=None):
+        """Stores peak data, binary BLOB and the CIF itself with has_pattern=1.
+
+        The CIF is kept, not just the pattern compiled from it: RIR, the
+        complete reflection list with hkl, the structure preview and the
+        TOPAS export all read the structure from the local database first.
+        Discarding it after download -- as this did -- left every entry an
+        incremental update added usable only while online (79,138 of 531,286
+        entries in the 2.1 database had no CIF for exactly this reason)."""
         cur = conn.cursor()
         cur.execute("SELECT 1 FROM id WHERE id = ?", (cod_id,))
         if cur.fetchone():
@@ -4785,9 +4856,9 @@ class CODIncrementalUpdaterWorker(QThread):
 
         # Insert with has_pattern = 1 (this entry has XRPD pattern)
         cur.execute("""
-                    INSERT INTO id (id, chemical_formula, mineralname, dvalue, intensita, n, has_pattern)
-                    VALUES (?, ?, ?, ?, ?, 0, 1)
-                    """, (cod_id, formula, mineral, d_str, i_str))
+                    INSERT INTO id (id, chemical_formula, mineralname, dvalue, intensita, n, cif, has_pattern)
+                    VALUES (?, ?, ?, ?, ?, 0, ?, 1)
+                    """, (cod_id, formula, mineral, d_str, i_str, cif_txt))
 
         new_rowid = cur.lastrowid
         d_vals = np.fromstring(d_str, sep=',', dtype=np.float32)
@@ -4806,7 +4877,9 @@ class CODIncrementalUpdaterWorker(QThread):
                 interleaved[:, 2] = th2_vals
                 blob = interleaved.tobytes()
                 cur.execute("UPDATE id SET peaks_blob = ? WHERE rowid = ?", (blob, new_rowid))
-                index_entry_lines(cur, cod_id, d_vals, i_vals)
+                # A new entry has no lines in the index yet, so there is
+                # nothing to remove first.
+                index_entry_lines(cur, cod_id, d_vals, i_vals, replace=False)
         return True
 
     def _record_failed(self, conn, cod_id, reason="unknown"):
@@ -4961,6 +5034,7 @@ class CODIncrementalUpdaterWorker(QThread):
                         interleaved[:, 2] = th2_vals
                         blob = interleaved.tobytes()
                         cur.execute("UPDATE id SET peaks_blob = ? WHERE rowid = ?", (blob, rowid))
+                        index_entry_lines(cur, rowid, d_vals, i_vals, replace=False)
                         repaired_count += 1
             except Exception as e:
                 print(f"Error repairing row {rowid}: {e}")
@@ -5008,6 +5082,8 @@ class CODIncrementalUpdaterWorker(QThread):
                                 TEXT,
                                 n
                                 INTEGER,
+                                cif
+                                TEXT,
                                 peaks_blob
                                 BLOB,
                                 has_pattern
@@ -5017,6 +5093,12 @@ class CODIncrementalUpdaterWorker(QThread):
                             )
                             """)
                 conn.commit()
+                # A database created before new entries kept their CIF has no
+                # column for it (see _store_new_entry).
+                cur.execute("PRAGMA table_info(id)")
+                if 'cif' not in [row[1] for row in cur.fetchall()]:
+                    cur.execute("ALTER TABLE id ADD COLUMN cif TEXT")
+                    conn.commit()
 
                 # ============================================================
                 # CHECKPOINT SYSTEM - tracks last processed ID for incremental updates
@@ -5360,7 +5442,7 @@ class CODIncrementalUpdaterWorker(QThread):
                                 if not formula or formula == "Unknown":
                                     mf = re.search(r'_chemical_formula_sum\s+[\'\"]?([^\n\r]+)', cif_txt)
                                     formula = mf.group(1).strip().strip("'\"")[:120] if mf else "Unknown"
-                                if self._store_new_entry(conn, cod_id, d_str, i_str, formula, mineral):
+                                if self._store_new_entry(conn, cod_id, d_str, i_str, formula, mineral, cif_txt):
                                     added += 1
                                 self._clear_failed(conn, cod_id)
 
@@ -5902,6 +5984,12 @@ class XRDOriginPro(QMainWindow):
                 if blob is None:
                     continue
                 write_cur.execute("UPDATE id SET peaks_blob = ?, has_pattern = 1 WHERE rowid = ?", (blob, rowid))
+                # Indexed too, or an indexed database would never return it
+                # (see DBPatternEnricherWorker.store_peaks_as_blob). It had no
+                # blob until now, so it has no index lines to replace.
+                arrays = _blob_to_peak_arrays(blob)
+                if arrays is not None:
+                    index_entry_lines(write_cur, rowid, arrays[0], arrays[1], replace=False)
                 converted += 1
                 if converted % 5000 == 0:
                     conn.commit()
@@ -8205,8 +8293,6 @@ class XRDOriginPro(QMainWindow):
         self._keep_zoom = False
         self.update_plot()
 
-    KALPHA2_WAVELENGTHS = {"Cu": 1.54439, "Mo": 0.71359, "Co": 1.79285, "Ag": 0.56381}
-
     def _ds_doublet(self, ds):
         """(lam1, lam2, ratio) when this dataset still carries an unstripped
         Kalpha1/Kalpha2 doublet, otherwise None.
@@ -8227,12 +8313,14 @@ class XRDOriginPro(QMainWindow):
         rad_txt = self._ds_radiation_text(ds)
         if "weighted avg" not in rad_txt:
             return None
-        lam2 = next((v for k, v in self.KALPHA2_WAVELENGTHS.items() if k in rad_txt), None)
-        if lam2 is None:
+        # Both components from the anode's own pair. The dataset's wavelength
+        # is the weighted AVERAGE here, not Kalpha1, and using it as lam1 put
+        # the companion a third too close to its parent (Cu: 1.54439/1.54184
+        # instead of 1.54439/1.54056).
+        anode = next((k for k in self.KALPHA_PAIRS if k in rad_txt), None)
+        if anode is None:
             return None
-        lam1 = self._ds_lambda(ds)
-        if not lam1 or lam1 <= 0 or lam2 <= lam1:
-            return None
+        lam1, lam2 = self.KALPHA_PAIRS[anode]
         return lam1, lam2, ratio
 
     def _drop_kalpha2_companions(self, positions, heights, lam1, lam2, tol_deg=0.12):
@@ -9082,20 +9170,29 @@ class XRDOriginPro(QMainWindow):
         if not self.datasets:
             return
         try:
-            lam2_dict = {"Cu": 1.54439, "Mo": 0.71359, "Co": 1.79285, "Ag": 0.56381}
             ratio = self.spin_ka2_ratio.value()
             if ratio == 0.0:
                 return
             skipped = 0
+            already = 0
             for i, ds in enumerate(self.datasets):
                 if not self.is_visible(i):
                     continue
+                if ds.get("ka2_stripped"):
+                    # A second pass would subtract a Kalpha2 that is no
+                    # longer there, carving a dip beside every reflection.
+                    already += 1
+                    continue
                 rad_txt = self._ds_radiation_text(ds)
-                lam1 = self._ds_lambda(ds)
-                lam2 = next((lam2_dict[k] for k in lam2_dict if k in rad_txt), None)
-                if not lam2:
+                anode = next((k for k in self.KALPHA_PAIRS if k in rad_txt), None)
+                if anode is None:
                     skipped += 1
                     continue
+                # The anode's Kalpha1, not the dataset's wavelength: for the
+                # "weighted avg" radiations that is the Kalpha average, and
+                # stripping with it as lam1 misplaced the Kalpha2 it removes
+                # by a third of the doublet separation.
+                lam1, lam2 = self.KALPHA_PAIRS[anode]
                 x_arr, y_arr = ds["x"].flatten(), ds["y"].flatten()
                 y_pure = _rachinger_vectorized(x_arr, y_arr, lam1, lam2, ratio)
                 # Recorded on the dataset, not inferred from the Kalpha2/Kalpha1
@@ -9104,6 +9201,17 @@ class XRDOriginPro(QMainWindow):
                 # pattern still contain a doublet" has no other way to tell.
                 # The peak fitting in the microstructure tab needs exactly that.
                 ds["ka2_stripped"] = True
+                # What is left is a Kalpha1 pattern, so its d-spacings follow
+                # from Kalpha1. Kept on the weighted average, every d-spacing,
+                # search-match position and cell derived from the stripped
+                # pattern carried the average's 0.083% offset (Cu). The
+                # previous choice is remembered for Restore Original Data.
+                if "weighted avg" in rad_txt:
+                    ds["pre_strip_radiation"] = (ds.get("rad_index"), ds.get("lambda"))
+                    ka1_index = self._radiation_index_for_lambda(lam1, "ka1")
+                    ds["lambda"] = lam1
+                    if ka1_index is not None:
+                        ds["rad_index"] = ka1_index
                 # ds["y_orig"] is the pristine as-loaded curve that
                 # restore_original_data() undoes everything back to --
                 # overwriting it with the stripped result (as this used to
@@ -9116,6 +9224,13 @@ class XRDOriginPro(QMainWindow):
                     f"Kα2 stripping requires a standard Cu/Mo/Co/Ag radiation; skipped {skipped} "
                     f"visible dataset(s) using a different or user-defined radiation."
                 )
+            if already:
+                self._show_status(
+                    f"{already} dataset(s) already Kα2-stripped were left as they are "
+                    f"(Restore Original Data undoes a stripping).", 8000)
+            # The Tab 1 radiation controls mirror the selected dataset, which
+            # may just have moved from the Kalpha average to Kalpha1.
+            self._on_file_table_selection_changed()
             self.update_plot_keep_zoom()
         except Exception as e:
             QMessageBox.critical(self, "Stripping Error", f"Failed:\n{e}")
@@ -9188,12 +9303,21 @@ class XRDOriginPro(QMainWindow):
                 ds["y"] = np.copy(ds["y_orig"])
             if "x_orig" in ds:
                 ds["x"] = np.copy(ds["x_orig"])
-            # The doublet is back with the raw counts.
+            # The doublet is back with the raw counts, and with it the
+            # radiation the data were loaded with (see apply_ka2_stripping).
             ds.pop("ka2_stripped", None)
+            pre_strip = ds.pop("pre_strip_radiation", None)
+            if pre_strip is not None:
+                rad_index, lam = pre_strip
+                if rad_index is not None:
+                    ds["rad_index"] = rad_index
+                if lam is not None:
+                    ds["lambda"] = lam
             if "bg_anchors" in ds:
                 ds["bg_anchors"].clear()
             if "current_bg_line" in ds:
                 del ds["current_bg_line"]
+        self._on_file_table_selection_changed()
         self.check_apply_bg.setChecked(False)
         self._keep_zoom = False
         self.update_plot()
@@ -9529,15 +9653,20 @@ class XRDOriginPro(QMainWindow):
         if not self.datasets:
             return
         prom, search_min, search_max = self.spin_peak_prom.value(), self.spin_peak_min.value(), self.spin_peak_max.value()
-        rad_txt = self.combo_rad.currentText()
-        kalpha_element = next((el for el in self.KALPHA_PAIRS if el in rad_txt), None) if "weighted avg" in rad_txt else None
-        # Kbeta is filtered whatever the Kalpha setting: a monochromated Kalpha1
-        # beam suppresses Kbeta too, but suppression is never complete, so the
-        # satellite can appear either way. Needs only the anode to be known.
-        kbeta_element = next((el for el in self.KBETA_WAVELENGTHS if el in rad_txt), None)
         for i, ds in enumerate(self.datasets):
             if not self.is_visible(i):
                 continue
+            # Each dataset's own radiation, not whatever the Tab 1 selector
+            # shows: that follows the selected row, so with a Cu and a Mo
+            # scan open together the Mo scan was filtered for Cu satellites
+            # (removing genuine reflections) or the Cu scan for none.
+            rad_txt = self._ds_radiation_text(ds)
+            kalpha_element = (next((el for el in self.KALPHA_PAIRS if el in rad_txt), None)
+                              if "weighted avg" in rad_txt and not ds.get("ka2_stripped") else None)
+            # Kbeta is filtered whatever the Kalpha setting: a monochromated Kalpha1
+            # beam suppresses Kbeta too, but suppression is never complete, so the
+            # satellite can appear either way. Needs only the anode to be known.
+            kbeta_element = next((el for el in self.KBETA_WAVELENGTHS if el in rad_txt), None)
             base_mask = ds["x"] > 0.001
             x_raw, y_val = ds["x"][base_mask], np.copy(ds["y"][base_mask])
             if self.check_apply_bg.isChecked() and "current_bg_line" in ds:
@@ -10001,9 +10130,15 @@ class XRDOriginPro(QMainWindow):
         smaller than the one computed from the CIF held in that same row --
         a constant ratio from d = 4.33 A down to 0.78 A, so a uniform cell
         difference rather than noise: the stored pattern implies a = 10.5968 A
-        where the CIF says 10.6056 A. COD revises depositions, and an entry's
-        pattern was compiled from whatever its CIF was at sync time, so the two
-        can date from different revisions.
+        where the CIF says 10.6056 A. The ratio, 0.99917, is exactly
+        1.54056/1.54184: databases up to release 2.1 were compiled by
+        computing each pattern at the Cu Kalpha average and converting its
+        angles back to d-spacings with Kalpha1, which shrinks every stored
+        d-spacing by that factor. (_compile_pattern_job converts with the
+        calculator's own wavelength, so entries it adds are unaffected.) A
+        pattern and its CIF can also genuinely differ where COD has revised
+        a deposition since the pattern was compiled; either way, this
+        factor reconciles them.
 
         Small as it is, 0.083% puts a 130-degree reflection 0.17 degrees out,
         beyond any sensible matching tolerance, and substituting the CIF's lines
@@ -10732,7 +10867,7 @@ class XRDOriginPro(QMainWindow):
         # user actually reads in the results table (no "[STA]"/"[ID ...]"
         # decoration).
         base_name = re.sub(r'^\[[A-Z]+\]\s*', '', phase_name)
-        base_name = re.sub(r'\s*\[ID\s+\d+\]', '', base_name)
+        base_name = re.sub(r'\s*\[ID\s+\d+[^\]]*\]', '', base_name)
         db_formula = base_name.split(" - ")[-1] if " - " in base_name else base_name
         worker = PhasePreviewWorker(cod_id, db_formula, db_paths=self.db_paths)
         worker.finished_preview.connect(self._on_phase_preview_finished)
@@ -10772,7 +10907,7 @@ class XRDOriginPro(QMainWindow):
         """The formula part of a search-result name: no database prefix like
         "[STA] ", no " [ID 9008081]" suffix, no mineral name, no parentheses."""
         base = re.sub(r'^\[[A-Z]+\]\s*', '', name)
-        base = re.sub(r'\s*\[ID\s+\d+\]', '', base)
+        base = re.sub(r'\s*\[ID\s+\d+[^\]]*\]', '', base)
         if " - " in base:
             base = base.split(" - ")[-1]
         base = re.sub(r'\s*\([^)]*\)', '', base)
@@ -11160,11 +11295,20 @@ class XRDOriginPro(QMainWindow):
         """Clear confirmed phases."""
         selected_items = self.list_confirmed.selectedItems()
         if selected_items:
+            removed = set()
             for item in selected_items:
                 phase_name = item.data(Qt.ItemDataRole.UserRole) or item.text()
+                removed.add(phase_name)
                 self.confirmed_phases = [p for p in self.confirmed_phases if p["name"] != phase_name]
                 row = self.list_confirmed.row(item)
                 self.list_confirmed.takeItem(row)
+            # A removed phase leaves the quantification too. Left in the RIR
+            # table, its stale row kept taking a share of the weight fractions.
+            for r in range(self.table_rir.rowCount() - 1, -1, -1):
+                it = self.table_rir.item(r, 0)
+                if it is not None and it.data(Qt.ItemDataRole.UserRole) in removed:
+                    self.table_rir.removeRow(r)
+            self.calculate_rir()
             self.clear_peak_overlay()
             self._keep_zoom = False
             self.update_plot()
@@ -11172,6 +11316,7 @@ class XRDOriginPro(QMainWindow):
             self.confirmed_phases.clear()
             self.list_confirmed.clear()
             self.table_matches.setRowCount(0)
+            self.table_rir.setRowCount(0)
             self.search_results_memory.clear()
             self._keep_zoom = False
             self.update_plot()
@@ -11434,13 +11579,17 @@ class XRDOriginPro(QMainWindow):
         ds = self.datasets[idx] if 0 <= idx < len(self.datasets) else None
         if ds is None:
             return QMessageBox.warning(self, "No Dataset", "Select a target dataset first.")
-        lam = self._ds_lambda(ds)
+        # A named anode is calculated at its Kalpha1, as before; any other
+        # radiation at the dataset's own wavelength. The calculated lines are
+        # what place the integration windows on the measured pattern, so they
+        # have to fall where this measurement puts them -- and this used to
+        # fall back to Cu Kalpha1 for everything that is not Cu, Mo, Co or Ag,
+        # so on synchrotron, Cr or Fe data every window landed on the wrong
+        # part of the pattern and the weight fractions came from whatever
+        # intensity happened to be there.
         rad_txt = self._ds_radiation_text(ds)
-        wl = "CuKa1"
-        for el in ("Cu", "Mo", "Co", "Ag"):
-            if el in rad_txt:
-                wl = f"{el}Ka1"
-                break
+        anode = next((el for el in ("Cu", "Mo", "Co", "Ag") if el in rad_txt), None)
+        wl = f"{anode}Ka1" if anode else float(self._ds_lambda(ds))
 
         set_busy_cursor()
         try:
@@ -11470,10 +11619,23 @@ class XRDOriginPro(QMainWindow):
             # First pass: every phase's calculated lines, placed where they
             # sit in THIS sample (cell scaling included), since deciding
             # whether a line is clean needs the other phases' lines too.
+            # Keyed by the RIR table row each phase occupies, found through
+            # the phase's identity stored on the row (see load_rir_phases),
+            # not by its position in confirmed_phases: removing a confirmed
+            # phase does not rebuild this table, and positional pairing then
+            # wrote one phase's I/Ic and intensity into another's row.
+            row_of = {}
+            for row in range(self.table_rir.rowCount()):
+                it = self.table_rir.item(row, 0)
+                if it is not None and it.data(Qt.ItemDataRole.UserRole) is not None:
+                    row_of[it.data(Qt.ItemDataRole.UserRole)] = row
+            phase_at = {}
             calc = {}
-            for r, phase in enumerate(self.confirmed_phases):
-                if r >= self.table_rir.rowCount():
-                    break
+            for phase in self.confirmed_phases:
+                r = row_of.get(phase["name"])
+                if r is None:
+                    continue
+                phase_at[r] = phase
                 cif = self._fetch_cif_for_cod(phase.get("cod_id"))
                 if not cif:
                     skipped.append((phase["name"], "no CIF stored for this entry"))
@@ -11498,7 +11660,7 @@ class XRDOriginPro(QMainWindow):
             half = max(3.0 * self.spin_2th_tol.value(), 0.3)
             self.table_rir.blockSignals(True)
             for r, (numer, th2_obs, x_c, y_c) in calc.items():
-                phase = self.confirmed_phases[r]
+                phase = phase_at[r]
                 rir = numer / ref
                 groups = self._rir_line_groups(r, calc, half, x_raw)
                 if not groups:
@@ -11718,7 +11880,7 @@ class XRDOriginPro(QMainWindow):
         are dropped. Used for both the header and every STR block, so the
         two can no longer disagree about what a phase is called."""
         shown = phase.get("display_label") or re.sub(
-            r'\s*\[ID\s+\d+\]', '', str(phase.get("name") or ""))
+            r'\s*\[ID\s+\d+[^\]]*\]', '', str(phase.get("name") or ""))
         return re.sub(r'[^a-zA-Z0-9_\s-]', '', shown).strip()
 
     def export_to_topas(self):
@@ -11825,10 +11987,26 @@ class XRDOriginPro(QMainWindow):
                 f.write("    'against your own instrument before trusting any size or strain\n")
                 f.write("    'this refinement reports.\n")
                 f.write("    '--------------------------------------------------------------\n")
+                # The emission profile must match what reached the detector.
+                # A "weighted avg" radiation that was never Kalpha2-stripped
+                # still carries both lines, and refining it against the Kalpha1
+                # macro alone misfits every reflection -- worst at high angle,
+                # where the doublet splits -- so the pair is written out.
+                doublet = self._ds_doublet(ds)
+
+                def emission(anode):
+                    if doublet is None:
+                        return f"    {anode}Ka1(0.0001)\n"
+                    lam1, lam2, ratio = doublet
+                    return ("    'Kalpha1 + Kalpha2: this pattern was not Kalpha2-stripped\n"
+                            "    lam ymin_on_ymax 0.0001\n"
+                            f"        la 1.0 lo {lam1:.5f} lh 0.5\n"
+                            f"        la {ratio:.4f} lo {lam2:.5f} lh 0.5\n")
+
                 if "Cu" in rad:
                     f.write("    'Transmission Cu Ka1 Ge(111) incident beam mono Mythen 1K peak shape\n")
                     f.write("    LP_Factor(!th2_monochromator, 27.26)\n")
-                    f.write("    CuKa1(0.0001)\n")
+                    f.write(emission("Cu"))
                     f.write("    Radius(191)\n")
                     f.write("    axial_conv\n")
                     f.write("        filament_length 12\n")
@@ -11839,7 +12017,7 @@ class XRDOriginPro(QMainWindow):
                 elif "Mo" in rad:
                     f.write("    'Transmission Mo Ka1 Ge(111) incident beam mono Mythen 1K peak shape\n")
                     f.write("    LP_Factor(!th2_monochromator, 12.54)\n")
-                    f.write("    MoKa1(0.0001)\n")
+                    f.write(emission("Mo"))
                     f.write("    Radius(191)\n")
                     f.write("    axial_conv\n")
                     f.write("        filament_length 12\n")
@@ -11850,7 +12028,7 @@ class XRDOriginPro(QMainWindow):
                 elif "Co" in rad:
                     f.write("    'Transmission Co Ka1 incident beam mono\n")
                     f.write("    LP_Factor(!th2_monochromator, 26.4)\n")
-                    f.write("    CoKa1(0.0001)\n")
+                    f.write(emission("Co"))
                     f.write("    Radius(191)\n")
                     f.write("    axial_conv\n")
                     f.write("        filament_length 12\n")
@@ -11861,7 +12039,7 @@ class XRDOriginPro(QMainWindow):
                 elif "Ag" in rad:
                     f.write("    'Transmission Ag Ka1 incident beam mono\n")
                     f.write("    LP_Factor(!th2_monochromator, 9.82)\n")
-                    f.write("    AgKa1(0.0001)\n")
+                    f.write(emission("Ag"))
                     f.write("    Radius(191)\n")
                     f.write("    axial_conv\n")
                     f.write("        filament_length 9\n")
@@ -11916,9 +12094,17 @@ class XRDOriginPro(QMainWindow):
                     # Qt reports no change for an unchanged edit.
                     str_label = self._topas_phase_label(ph) or None
 
-                    cif_text = cif_data.get(cid, "") or cif_data.get(str(cid), "")
+                    cif_text = (cif_data.get(cid, "") or cif_data.get(str(cid), "")
+                                or cif_data.get(name, ""))
+                    is_cif = bool(cif_text) and 'data_' in cif_text[:2000]
 
-                    if cif_text and 'data_' in cif_text[:2000]:
+                    if cif_text and not is_cif:
+                        # A TOPAS structure the user keeps in an STR folder
+                        # (see TopasExportWorker._find_str_file) is already in
+                        # TOPAS syntax, so it goes in as it is.
+                        f.write(f"'Structural information from a local STR file ({name})\n")
+                        f.write(cif_text.rstrip() + "\n\n")
+                    elif is_cif:
                         try:
                             str_content = parse_cif_for_topas(cif_text, i, phase_name=str_label)
                             f.write(f"'Structural information from {cid}.cif\n")
@@ -12026,7 +12212,7 @@ class XRDOriginPro(QMainWindow):
         if not targets:
             return QMessageBox.warning(self, "No Target", "Enable at least one target peak.")
         window = self.spin_kin_window.value()
-        results = {t_id: {'temps': [], 'areas': [], 'shifts': []} for t_id, _ in targets}
+        results = {t_id: {'temps': [], 'areas': [], 'shifts': [], 'scans': []} for t_id, _ in targets}
         seen_units = set()
         try:
             integrator = np.trapezoid
@@ -12036,15 +12222,15 @@ class XRDOriginPro(QMainWindow):
         for i, ds in enumerate(self.datasets):
             if not self.is_visible(i):
                 continue
-            x_raw = ds.get("current_x_raw")
-            if x_raw is None:
-                x_raw = ds["x"]
-            y_val = ds["y"]
-            min_len = min(len(x_raw), len(y_val))
-            if min_len < 2:
+            # Angle and counts masked together. current_x_raw is already
+            # masked (x > 0.001) while ds["y"] is not, so pairing the two
+            # shifted every count by the number of junk points some formats
+            # put at the start of a scan.
+            keep = np.asarray(ds["x"]) > 0.001
+            x_raw = np.asarray(ds["x"], dtype=float)[keep]
+            y_val = np.asarray(ds["y"], dtype=float)[keep]
+            if x_raw.size < 2:
                 continue
-            x_raw = x_raw[:min_len]
-            y_val = y_val[:min_len]
 
             if ds.get("series_value") is not None:
                 temp, series_unit = float(ds["series_value"]), (ds.get("series_unit") or None)
@@ -12084,6 +12270,7 @@ class XRDOriginPro(QMainWindow):
                 results[t_id]['temps'].append(temp)
                 results[t_id]['areas'].append(area)
                 results[t_id]['shifts'].append(center)
+                results[t_id]['scans'].append(i)
 
         self._last_kinetics_data = results
         # A series labelled in minutes/seconds is isothermal and supports an
@@ -12314,16 +12501,23 @@ class XRDOriginPro(QMainWindow):
                 for t_id in targets:
                     header.extend([f"T{t_id}_Position_2Theta", f"T{t_id}_Integrated_Area"])
                 file.write(",".join(header) + "\n")
-                valid_temps = []
+                # One row per scan, with each target's values looked up for
+                # that scan. A target whose window falls outside some scan has
+                # no value there, and pairing the lists by position shifted
+                # its later values onto the wrong temperatures.
+                temp_of, value_of = {}, {}
                 for t_id in targets:
-                    if results[t_id]['temps']:
-                        valid_temps = results[t_id]['temps']
-                        break
-                for i, temp in enumerate(valid_temps):
-                    row = [f"{temp:.2f}"]
+                    r = results[t_id]
+                    scans = r.get('scans') or list(range(len(r['temps'])))
+                    for k, scan in enumerate(scans):
+                        temp_of.setdefault(scan, r['temps'][k])
+                        value_of[(t_id, scan)] = (r['shifts'][k], r['areas'][k])
+                for scan in sorted(temp_of):
+                    row = [f"{temp_of[scan]:.2f}"]
                     for t_id in targets:
-                        if i < len(results[t_id]['shifts']):
-                            row.extend([f"{results[t_id]['shifts'][i]:.5f}", f"{results[t_id]['areas'][i]:.4f}"])
+                        if (t_id, scan) in value_of:
+                            shift, area = value_of[(t_id, scan)]
+                            row.extend([f"{shift:.5f}", f"{area:.4f}"])
                         else:
                             row.extend(["", ""])
                     file.write(",".join(row) + "\n")
@@ -13286,7 +13480,17 @@ class XRDOriginPro(QMainWindow):
         U, V, W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
         is_gauss = "Gaussian" in self.combo_profile_shape.currentText()
         selected_idx = self.combo_micro_ds.currentIndex()
-        row = 0
+        # Rows are found by what they show -- position and dataset, the pair
+        # the delete paths match on too -- not counted off in dataset order:
+        # the table lists fits in the order they were made, across every
+        # dataset, so counting wrote one peak's size into another's row as
+        # soon as fits from two datasets were interleaved or one dataset was
+        # selected.
+        row_of = {}
+        for r in range(self.table_fits.rowCount()):
+            it_x0, it_ds = self.table_fits.item(r, 0), self.table_fits.item(r, 7)
+            if it_x0 is not None and it_ds is not None:
+                row_of[(it_x0.text(), it_ds.text())] = r
         for ds_idx, ds in enumerate(self.datasets):
             if "fits" not in ds:
                 continue
@@ -13305,9 +13509,9 @@ class XRDOriginPro(QMainWindow):
                     beta_deg = max(pfwhm - inst_fwhm, 1e-6)
                 beta_rad = np.radians(beta_deg)
                 size_nm = (K_sch * lam) / (beta_rad * np.cos(th_rad)) / 10.0 if beta_deg > 1e-5 and abs(np.cos(th_rad)) > 1e-9 else 0.0
-                if row < self.table_fits.rowCount():
+                row = row_of.get((f"{px0:.4f}", ds["label"]))
+                if row is not None:
                     self.table_fits.setItem(row, 4, QTableWidgetItem(f"{size_nm:.1f}"))
-                row += 1
 
     # ============================================================
     # Mouse Event Handlers
@@ -14388,7 +14592,7 @@ class XRDOriginPro(QMainWindow):
                     # The "[ID nnnn]" disambiguator is dropped here: the row is
                     # for reading which reflections are new, and the ID was
                     # what pushed the count off the end of the label.
-                    short = re.sub(r'\s*\[ID\s+\d+\]', '', preview_name)
+                    short = re.sub(r'\s*\[ID\s+\d+[^\]]*\]', '', preview_name)
                     short = short if len(short) <= 30 else short[:29] + "…"
                     short = formula_with_subscripts(short)
                     row_label(f"▸ {short}{tag}", y_base, candidate_color)
@@ -14858,7 +15062,13 @@ class XRDOriginPro(QMainWindow):
         required = parsed[0] if parsed else None
         excluded = parsed[1] if parsed else []
         self.table_quick_results.setRowCount(0)
-        self.search_results_memory.clear()
+        # Only this lookup's own previous entries are dropped. The Phase ID
+        # results table reads the same memory, and clearing all of it left
+        # every row of a search-match already on screen unable to preview or
+        # be confirmed after a lookup was run in between.
+        for key in getattr(self, "_quick_keys", []):
+            self.search_results_memory.pop(key, None)
+        self._quick_keys = []
         self._quick_detail_cache = {}
         self.lbl_quick_detail.setText("Select an entry to see its full crystallographic details.")
         added_count = 0
@@ -14976,6 +15186,7 @@ class XRDOriginPro(QMainWindow):
                     else:
                         d_arr, i_arr, _ = parsed_blob
                     self.search_results_memory[name_key] = (d_arr, i_arr, cod_id)
+                    self._quick_keys.append(name_key)
                     added_count += 1
                     if added_count >= 100:
                         break
@@ -15090,7 +15301,9 @@ class XRDOriginPro(QMainWindow):
             return
         r = selected[0].row()
         full_id_str = self.table_quick_results.item(r, 4).text()
-        cod_id = full_id_str.split('-')[1]
+        # Split at the last hyphen: the prefix is taken from the database's
+        # file name, which may itself contain one.
+        cod_id = full_id_str.rsplit('-', 1)[-1]
         # Read back from the row rather than rebuilt: see _quick_row_key.
         name_key = self._quick_row_key(r)
         if name_key is None or name_key not in self.search_results_memory:
@@ -15108,8 +15321,14 @@ class XRDOriginPro(QMainWindow):
         # Added straight from the database lookup, at the entry's own
         # published cell: no search-match ran, so there is no refined
         # scaling to carry.
+        # Tied to the dataset being identified, as a phase confirmed from
+        # search-match is. Without it the phase never counted as explaining
+        # any peak (see _peaks_explained_by_confirmed), so its lines were
+        # searched again and the pattern never reported as accounted for.
+        search_idx = self.combo_search_ds.currentIndex()
+        dataset_id = id(self.datasets[search_idx]) if 0 <= search_idx < len(self.datasets) else None
         self.confirmed_phases.append({"name": name_key, "d": db_d, "i": db_i, "cod_id": cod_id,
-                                      "d_scale": 1.0})
+                                      "dataset_id": dataset_id, "d_scale": 1.0})
         self._start_hkl_lookup(cod_id)
         list_item = QListWidgetItem(name_key)
         list_item.setData(Qt.ItemDataRole.UserRole, name_key)
