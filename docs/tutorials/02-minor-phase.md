@@ -19,7 +19,7 @@ things that fix it.
 Load, subtract the background (which also finds the peaks — **60** at the
 default 5σ), extract, and search, exactly as in
 [tutorial 1](01-phase-identification.md). The search takes about five seconds
-and returns 97 candidates:
+and returns 98 candidates:
 
 | rank | phase | score | cell |
 |---|---|---|---|
