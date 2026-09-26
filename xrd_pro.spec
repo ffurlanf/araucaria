@@ -46,6 +46,7 @@ def _read_version(path=MAIN_SCRIPT, default='0.0.0'):
 
 
 APP_VERSION = _read_version()
+print(f"[spec] bundling version {APP_VERSION} from {MAIN_SCRIPT}")
 
 datas = []
 binaries = []
