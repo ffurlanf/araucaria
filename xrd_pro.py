@@ -10805,11 +10805,59 @@ class XRDOriginPro(QMainWindow):
             self.populate_peak_table(quiet=True)
         self._check_all_peaks_explained()
 
+    def _refine_confirmed_scale(self, phase, max_change=0.005, min_matched=5):
+        """Refine a confirmed phase's cell scaling against every peak it
+        explains, once its complete reflection list is known.
+
+        The scaling search-match refines is a proposal made while ranking
+        candidates, from their strongest lines -- the low-angle ones -- and
+        good enough for ranking. Where a phase's peaks are placed matters more
+        at high angle, where the same fractional error moves a line as
+        tan(theta): on the CPD Y2O3 standard, the proposal (+0.025%) left the
+        five reflections above 138 degrees 0.1-0.2 degrees from their peaks,
+        unexplained, while those peaks call for +0.05%. The value used from
+        here on is the median of d_observed / d_reference over the peaks the
+        phase matches, iterated to a fixed point (the matched set can grow as
+        the scale improves) -- +0.038% there, which explains all 76 peaks.
+        The median keeps a peak shared with another phase from pulling it,
+        and a change beyond max_change from the proposal is not accepted."""
+        target = phase.get("dataset_id")
+        ds = next((d for d in self.datasets if id(d) == target), None)
+        if ds is None:
+            return
+        peaks = self._get_search_match_peaks(ds)
+        d_ref = self.phase_all_d_spacings(phase)
+        if not peaks or d_ref.size == 0:
+            return
+        lam = self._ds_lambda(ds)
+        tol = self.spin_2th_tol.value()
+        s0 = float(phase.get("d_scale") or 1.0)
+        s = s0
+        for _ in range(6):
+            with np.errstate(invalid='ignore'):
+                th_ref = np.degrees(2.0 * np.arcsin(np.clip(lam / (2.0 * d_ref * s), -1.0, 1.0)))
+            ratios = []
+            for twotheta, d_obs, *_rest in peaks:
+                k = int(np.argmin(np.abs(th_ref - twotheta)))
+                if abs(th_ref[k] - twotheta) <= tol:
+                    ratios.append(d_obs / d_ref[k])
+            if len(ratios) < min_matched:
+                return
+            s_new = float(np.median(ratios))
+            if not np.isfinite(s_new) or abs(s_new - s0) > max_change:
+                return
+            if abs(s_new - s) < 1e-7:
+                break
+            s = s_new
+        phase.setdefault("d_scale_search", s0)
+        phase["d_scale"] = s
+
     def _on_hkl_lookup_finished(self, cod_id, results):
         updated = False
         for phase in self.confirmed_phases:
             if str(phase.get("cod_id")) == str(cod_id):
                 phase["hkl_data"] = results
+                self._refine_confirmed_scale(phase)
                 updated = True
         self._hkl_workers = [w for w in getattr(self, '_hkl_workers', []) if w.isRunning()]
         if updated:
