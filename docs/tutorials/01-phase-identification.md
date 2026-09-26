@@ -78,16 +78,16 @@ The top of the list reads:
 
 | rank | phase | score | cell |
 |---|---|---|---|
-| 1 | Al₂O₃ | 45.9% | +0.05% |
-| 2 | Rutile — TiO₂ | 45.7% | +0.05% |
-| 3 | Ba₂FeReO₆ | 39.2% | −0.65% |
-| 4 | EuNbO₃ | 38.2% | −0.72% |
-| 5 | SrSnO₃ | 38.2% | −0.92% |
+| 1 | Al₂O₃ | 46.1% | −0.03% |
+| 2 | Rutile — TiO₂ | 45.2% | −0.02% |
+| 3 | Ba₂FeReO₆ | 38.7% | −0.73% |
+| 4 | EuNbO₃ | 37.7% | −0.80% |
+| 5 | SrSnO₃ | 37.6% | −1.00% |
 | … | | | |
-| 10 | Halite — NaCl | 36.1% | +0.05% |
+| 7 | NaCl | 36.4% | −0.01% |
 
-Two of the three phases are first and second, and the third is tenth, behind
-seven strangers. That is a normal result, not a failure, and the next two
+Two of the three phases are first and second, and the third is seventh, behind
+four strangers. That is a normal result, not a failure, and the next two
 steps show why it does not matter.
 
 **Where those two numbers come from.** They are the second and third columns of
@@ -105,20 +105,20 @@ pattern at a 0.10° tolerance — which would otherwise flatter a high-symmetry
 phase with few lines.
 
 Two things follow from that, and both matter more than the number itself.
-**It is a ranking device, not a probability**: 45.9% does not mean 46% certain,
+**It is a ranking device, not a probability**: 46.1% does not mean 46% certain,
 and a correct identification routinely scores in the forties. And **scores are
 not comparable between runs**: extract more peaks and every score falls, since
 each phase then accounts for a smaller share of the pattern. Here, widening the
-peak range from 46 peaks to 63 took corundum from 54.5% to 45.9% without
+peak range from 46 peaks to 63 took corundum from 54.6% to 46.1% without
 changing a thing about the identification. Compare candidates within one list;
 never across two.
 
 **Read the Cell column as well as the score.** It is how much the entry's unit
 cell had to be stretched or squeezed to fit your data — the search refines one
 uniform scaling per candidate, and reports it as a percentage. The three real
-phases all need +0.05%, the same sign and size, which is the signature of a
-small shared instrumental offset rather than anything about the phases. The
-three strangers after them need −0.65% to −0.92%, more than ten times as much.
+phases need almost nothing, −0.01% to −0.03%: their reference cells already
+fit. The three strangers after them need −0.73% to −1.00%, thirty times as
+much or more.
 A candidate that only fits after a large adjustment is weaker evidence than its
 score alone suggests.
 
@@ -152,13 +152,15 @@ whole pattern: only the 34 peaks Al₂O₃ does not explain are searched. This i
 what lets a mixture be taken apart one phase at a time, and it matters —
 searching all peaks at once favours chemically complex candidates that clip a
 few reflections from every phase over the simple phases actually present.
-Halite, tenth a moment ago, is now third:
+Halite, seventh a moment ago, is now fourth, and its entry fits with no
+adjustment at all (the Cell column shows — for less than 0.005%):
 
 | rank | phase | score | cell |
 |---|---|---|---|
-| 1 | Rutile — TiO₂ | 44.5% | +0.05% |
-| 2 | Ba₂FeReO₆ | 44.1% | −0.65% |
-| 3 | Halite — NaCl | 42.4% | +0.08% |
+| 1 | Rutile — TiO₂ | 44.7% | −0.02% |
+| 2 | Ba₂FeReO₆ | 43.5% | −0.73% |
+| 3 | LaFeO₃ | 43.1% | +1.00% |
+| 4 | Halite — NaCl | 43.0% | — |
 
 Select rutile and watch the strip under the pattern: its row reads *explains
 20 of 34 unexplained*. Confirm it:
@@ -170,8 +172,8 @@ Then confirm **halite** from the same list — no need to search again:
 > Success! All 63 extracted peaks have been explained by the confirmed phases.
 
 Why not search a third time? Try it: with only halite's eleven peaks left,
-halite comes fourteenth, behind perovskites such as LaFeO₃ at +0.59% and
-LaMnO₃ at +1.11% — cell adjustments that say they were fitted to the peaks
+halite comes fourteenth, behind perovskites such as LaFeO₃ at +0.51% and
+LaMnO₃ at +1.02% — cell adjustments that say they were fitted to the peaks
 rather than found in them. Eleven peaks carry little information, and a list
 scored on them is mostly a list of cells that can be made to fit. Confirm from the list in which the phase first stood out,
 and use the Cell column to tell it from the strangers.

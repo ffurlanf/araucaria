@@ -253,11 +253,10 @@ with these cells and weights:
 | TiO₂ rutile | a 4.593753(30), c 2.958836(25) | 31.79 ± 0.19 % |
 | NaCl halite | a 5.641467(29) | 32.28 ± 0.25 % |
 
-The cells land on their literature values to the fourth decimal, and the
-refined zero point is 0.0228(2)°, which is the small shared offset the
-search-match cell column had already hinted at back in
-[tutorial 1](01-phase-identification.md) when all three phases wanted the same
-+0.03% to +0.05% adjustment.
+The cells land on their literature values to the fourth decimal — which is
+why, back in [tutorial 1](01-phase-identification.md), the search-match cell
+column asked almost nothing of the three phases, −0.01% to −0.03% — and the
+refined zero point is 0.0228(2)°.
 
 Now the comparison is worth making:
 

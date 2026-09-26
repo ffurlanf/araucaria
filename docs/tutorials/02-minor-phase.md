@@ -19,17 +19,17 @@ things that fix it.
 Load, subtract the background (which also finds the peaks — **60** at the
 default 5σ), extract, and search, exactly as in
 [tutorial 1](01-phase-identification.md). The search takes about five seconds
-and returns 98 candidates:
+and returns 97 candidates:
 
 | rank | phase | score | cell |
 |---|---|---|---|
-| 1 | ZnO | 47.8% | +0.11% |
-| 2 | Corundum — Al₂O₃ | 45.3% | +0.03% |
-| 3 | NiMo | 44.3% | +0.13% |
-| 4 | ZnS | 43.6% | −0.04% |
-| 5 | NaYF₄ | 42.9% | +0.05% |
-| 6 | Si | 40.8% | +0.07% |
-| **7** | **Fluorite — CaF₂** | **40.3%** | +0.18% |
+| 1 | ZnO | 48.4% | +0.03% |
+| 2 | Al₂O₃ | 45.3% | +0.03% |
+| 3 | NiMo | 44.9% | +0.04% |
+| 4 | NaYF₄ | 43.0% | −0.03% |
+| 5 | ZnS | 43.0% | −0.12% |
+| 6 | Si | 41.2% | −0.01% |
+| **7** | **Fluorite — CaF₂** | **40.8%** | +0.09% |
 
 Fluorite is there. It is seventh, behind four phases that are not in the sample.
 
@@ -62,11 +62,11 @@ information the pattern alone does not carry.
 Confirm ZnO, then search again. Only the peaks ZnO does not explain are
 searched.
 
-> 23 of 60 peaks explained · fluorite now rank 6, score 44.0%
+> 23 of 60 peaks explained · fluorite now rank 5, score 44.6%
 
 Confirm Al₂O₃ from the new list and search once more.
 
-> 49 of 60 peaks explained · fluorite now rank 4, score 54.9%
+> 49 of 60 peaks explained · fluorite now rank 4, score 55.7%
 
 Better each round, and this costs nothing but two clicks. But fluorite is still
 fourth, behind Cu₂SnS₃, FeCuSe₂ and NaYF₄, which fit the eleven remaining peaks
@@ -76,7 +76,7 @@ about as well as it does. Iteration alone is not enough here.
 confirm whatever sits at the top each round, a wrong phase absorbs peaks that
 belonged to a real one, and the search never recovers. On this sample,
 confirming the top candidate blindly in round two takes Cu₂SnS₃ — a phase
-containing no element of the sample — and it explains 41 of 60 peaks
+containing no element of the sample — and it explains 42 of 60 peaks
 convincingly enough to look right.
 
 ## Fix 2 — Tell the search what the sample contains
@@ -96,16 +96,16 @@ Type `Al|Zn|Ca` and search again:
 
 | rank | phase | score |
 |---|---|---|
-| 1 | ZnO | 47.8% |
-| 2 | Corundum — Al₂O₃ | 45.3% |
-| 3 | ZnS | 43.6% |
-| **4** | **Fluorite — CaF₂** | **40.3%** |
+| 1 | ZnO | 48.4% |
+| 2 | Al₂O₃ | 45.3% |
+| 3 | ZnS | 43.0% |
+| **4** | **Fluorite — CaF₂** | **40.8%** |
 
 Seventh to fourth, with the three real phases in the top four, from one line of
 input.
 
 If you are confident about the phase you are hunting, name its elements alone.
-`Ca, F` returns seven candidates with fluorite first; all but one, NaCaYCdF₈,
+`Ca, F` returns eight candidates with fluorite first; all but one, NaCaYCdF₈,
 are CaF₂ entries.
 
 This filter does more than trim the list afterwards. It restricts which entries
@@ -121,9 +121,9 @@ Set it to 0.3% and the candidates that only fit after a large adjustment
 disappear.
 
 On the first search that changes nothing here: fluorite stays seventh, because
-the cubic phases above it need no large adjustment — NiMo +0.13%, ZnS −0.04%,
-NaYF₄ +0.05%, Si +0.07%. It pays off combined with Fix 1. In the third round,
-the two phases ahead of fluorite were Cu₂SnS₃ at +0.71% and FeCuSe₂ at −1.01%;
+the cubic phases above it need no large adjustment — NiMo +0.04%, NaYF₄ −0.03%,
+ZnS −0.12%, Si −0.01%. It pays off combined with Fix 1. In the third round,
+the two phases ahead of fluorite were Cu₂SnS₃ at +0.63% and FeCuSe₂ at −1.10%;
 at 0.3% both go, and fluorite moves from fourth to second, behind only NaYF₄ —
 itself a fluorite-type structure.
 
