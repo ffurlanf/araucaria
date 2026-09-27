@@ -6098,7 +6098,7 @@ class XRDOriginPro(QMainWindow):
         self.table.horizontalHeader().sectionClicked.connect(self.on_header_clicked)
         self.table.itemSelectionChanged.connect(self._on_file_table_selection_changed)
 
-        self.btn_load = QPushButton("Add Files (or Drag & Drop)")
+        self.btn_load = QPushButton("Add Files (or Drag && Drop)")
         self.btn_load.clicked.connect(self.load_data)
         self.btn_remove = QPushButton("Remove Selected")
         self.btn_remove.clicked.connect(self.remove_data)
@@ -6147,7 +6147,7 @@ class XRDOriginPro(QMainWindow):
         sl1.addWidget(g2)
         sa1.setWidget(sc1)
         l1.addWidget(sa1)
-        self.tabs.addTab(t1, "1. Data & Physics")
+        self.tabs.addTab(t1, "1. Data && Physics")
 
     def _init_tab_analysis(self):
         """Initialize the Analysis Tools tab."""
@@ -6895,7 +6895,7 @@ class XRDOriginPro(QMainWindow):
         sl3.addStretch()
         sa3.setWidget(sc3)
         l3.addWidget(sa3)
-        self.tabs.addTab(t3, "3. Phase ID & Quant")
+        self.tabs.addTab(t3, "3. Phase ID && Quant")
 
     def _init_tab_export(self):
         """Initialize the Export tab."""
@@ -7229,7 +7229,7 @@ class XRDOriginPro(QMainWindow):
         self.combo_profile_shape = QComboBox()
         self.combo_profile_shape.addItems(["Lorentzian (B_obs - B_inst)", "Gaussian (sqrt(B_obs^2 - B_inst^2))"])
 
-        self.btn_calc_micro = QPushButton("Calculate Size & Strain")
+        self.btn_calc_micro = QPushButton("Calculate Size && Strain")
         self.btn_calc_micro.setStyleSheet("background-color: #E91E63; color: white; font-weight: bold;")
         self.btn_calc_micro.clicked.connect(self.calculate_microstructure)
 
