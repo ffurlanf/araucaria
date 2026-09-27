@@ -123,8 +123,8 @@ def print_next_steps():
         print()
         print("Sanity check before distributing:")
         print(f"  open {target}")
-        print("  then check dist/XRD_Pro.app/Contents/MacOS/../../../xrd_pro_error.log")
-        print("  (written next to the .app) if it doesn't open.")
+        print("  then check ~/Library/Logs/XRD Pro/xrd_pro_error.log if it doesn't open")
+        print("  (the app never writes inside its own bundle, which would break its signature).")
     elif system == 'Windows':
         target = os.path.join('dist', 'XRD_Pro')
         print(f"App folder: {target}\\XRD_Pro.exe")

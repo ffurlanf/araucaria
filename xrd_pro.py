@@ -11,6 +11,29 @@ import threading
 import faulthandler
 
 
+def _log_dir():
+    """Directory that receives xrd_pro_output.log, xrd_pro_error.log and xrd_pro_crash.log.
+
+    A frozen macOS build must never write inside its own XRD_Pro.app: any file
+    added to the bundle after it was signed breaks the code-signature seal
+    (codesign reports "a sealed resource is missing or invalid"), and a copy in
+    /Applications may not even be writable for a standard user. It logs to
+    ~/Library/Logs/XRD Pro instead, where Console.app also lists the files.
+    Windows/Linux builds keep logging next to the executable, and running from
+    source keeps logging next to this script.
+    """
+    if not getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(__file__))
+    if sys.platform != 'darwin':
+        return os.path.dirname(sys.executable)
+    path = os.path.join(os.path.expanduser('~'), 'Library', 'Logs', 'XRD Pro')
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        pass  # The open() that follows fails and is handled by its caller.
+    return path
+
+
 # Add this at the very beginning to catch errors
 def setup_error_logging():
     """Setup error logging to file.
@@ -25,19 +48,12 @@ def setup_error_logging():
     if multiprocessing.current_process().name != 'MainProcess':
         return
     try:
-        # Get the directory where the executable is located
-        if getattr(sys, 'frozen', False):
-            # Running as compiled executable
-            base_dir = os.path.dirname(sys.executable)
-        else:
-            # Running as script
-            base_dir = os.path.dirname(os.path.abspath(__file__))
-
-        log_file = os.path.join(base_dir, 'xrd_pro_error.log')
+        log_dir = _log_dir()
+        log_file = os.path.join(log_dir, 'xrd_pro_error.log')
 
         # Redirect stderr to file
         sys.stderr = open(log_file, 'w')
-        sys.stdout = open(os.path.join(base_dir, 'xrd_pro_output.log'), 'w')
+        sys.stdout = open(os.path.join(log_dir, 'xrd_pro_output.log'), 'w')
 
         # A native crash (SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE -- e.g. a bug
         # in a C extension like Qt/PyQt6) produces only a native macOS crash
@@ -51,7 +67,7 @@ def setup_error_logging():
         print("XRD Pro starting...")
         print(f"Python version: {sys.version}")
         print(f"Executable: {sys.executable}")
-        print(f"Base directory: {base_dir}")
+        print(f"Log directory: {log_dir}")
 
     except Exception as e:
         # If we can't create log files, at least try to write to a file in /tmp
@@ -15988,15 +16004,16 @@ if __name__ == "__main__":
         app.setStyle("Fusion")
 
         # Computed here (before installing the excepthook below, which
-        # references it) rather than after: an exception in the narrow window
-        # between installing the hook and the later assignment would hit a
-        # NameError while trying to write the crash log, silently swallowed
-        # by that hook's own except-block -- the crash would reach stderr but
-        # never xrd_pro_crash.log.
+        # references crash_log) rather than after: an exception in the narrow
+        # window between installing the hook and the later assignment would
+        # hit a NameError while trying to write the crash log, silently
+        # swallowed by that hook's own except-block -- the crash would reach
+        # stderr but never xrd_pro_crash.log.
         if getattr(sys, 'frozen', False):
             base_dir = os.path.dirname(sys.executable)
         else:
             base_dir = os.path.dirname(os.path.abspath(__file__))
+        crash_log = os.path.join(_log_dir(), "xrd_pro_crash.log")
 
         # PyQt6's default behavior for an unhandled Python exception raised
         # inside a Qt slot (e.g. a button click handler) is to call qFatal(),
@@ -16011,7 +16028,6 @@ if __name__ == "__main__":
                 tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
                 print(tb_text, file=sys.stderr)
                 try:
-                    crash_log = os.path.join(base_dir, "xrd_pro_crash.log")
                     with open(crash_log, "a") as f:
                         f.write(f"\n--- {dt.now().strftime('%Y-%m-%d %H:%M:%S')} ---\n{tb_text}")
                 except Exception:
@@ -16033,7 +16049,7 @@ if __name__ == "__main__":
                             None, "Unexpected Error",
                             f"{exc_type.__name__}: {exc_value}\n\n"
                             "The application will keep running, but this action may not have "
-                            "completed. See xrd_pro_crash.log next to the app for details."
+                            f"completed. Details are in {crash_log}"
                         )
                 except Exception:
                     pass
