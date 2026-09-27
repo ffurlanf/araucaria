@@ -104,7 +104,7 @@ Position against temperature is thermal expansion. From the extracted values:
 | 2θ at 500 °C | 30.8792° | 43.1775° |
 | shift | −0.5515° | −0.1221° |
 | d-spacing change | +1.741% | +0.269% |
-| apparent linear expansion | 58.1 × 10⁻⁶ /°C | **9.0 × 10⁻⁶ /°C** |
+| apparent linear expansion | 58.0 × 10⁻⁶ /°C | **9.0 × 10⁻⁶ /°C** |
 
 Corundum's 9.0 × 10⁻⁶ /°C is essentially its textbook value, which is the
 check that the whole chain — wavelength, fitting, temperature assignment — is

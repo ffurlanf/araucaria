@@ -85,7 +85,6 @@ setup_error_logging()
 import heapq
 import math
 import re
-import shlex
 import struct
 import xml.etree.ElementTree as ET
 import shutil
@@ -192,8 +191,8 @@ def restore_busy_cursor():
 # Its import chain alone (pulls in scipy.stats, monty, ruamel.yaml, ...) measured
 # 600ms+ even with a warm disk cache, and several seconds cold -- over half of the
 # app's total import time -- yet it is only actually needed by the handful of
-# functions that parse a CIF or a TOPAS .str file into a Structure (pattern
-# compilation, .str search). Those import it lazily on first use instead, so a
+# functions that parse a CIF into a Structure (pattern compilation, RIR, the
+# complete reflection list). Those import it lazily on first use instead, so a
 # normal session (open a file, view a pattern, search-match against the already
 # -compiled database) never pays that cost at all.
 from scipy.interpolate import CubicSpline, interp1d
@@ -273,6 +272,221 @@ def implausible_atom_row(label, type_symbol, x, y, z, occ):
     if not np.isfinite(occ) or occ <= 0.0 or occ > 1.0001:
         return f"occupancy {occ:g}"
     return None
+
+
+# One CIF value. A quote opens a string only at the start of a value and
+# closes it only where it is followed by whitespace, so the prime in an atom
+# label such as O1' or C12'' belongs to the label. Splitting on every quote
+# instead read "O1' O 0.43 0.11 0.22 1" as a single value, and the site went
+# into a TOPAS export at (0, 0, 0).
+_CIF_VALUE_RE = re.compile(r"""'(.*?)'(?=\s|$)|"(.*?)"(?=\s|$)|(\S+)""")
+
+
+def cif_line_values(line):
+    """The values on one line of a CIF, unquoted, with any comment dropped."""
+    values = []
+    for m in _CIF_VALUE_RE.finditer(line):
+        bare = m.group(3)
+        if bare is None:
+            values.append(m.group(1) if m.group(1) is not None else m.group(2))
+        elif bare.startswith('#'):
+            break
+        else:
+            values.append(bare)
+    return values
+
+
+def _skip_text_field(lines, i):
+    """Index of the line after the semicolon text field opening at line i."""
+    i += 1
+    while i < len(lines) and not lines[i].startswith(';'):
+        i += 1
+    return i + 1
+
+
+def cif_loop_table(cif_txt, tag):
+    """The loop of a CIF that holds `tag`, as {lower-case tag: [values]}.
+
+    A row may wrap over several lines or share one with the next, and a
+    semicolon text field is one value. A loop_ inside a text field -- COD
+    entries embed whole refinement files in _shelx_res_file and
+    _iucr_refine_fcf_details -- is not read as part of the CIF. Returns {}
+    when no loop holds the tag.
+    """
+    tag = tag.lower()
+    lines = cif_txt.splitlines()
+    n = len(lines)
+    i = 0
+    while i < n:
+        if lines[i].startswith(';'):
+            i = _skip_text_field(lines, i)
+            continue
+        if lines[i].strip().lower() != 'loop_':
+            i += 1
+            continue
+        tags, j = [], i + 1
+        while j < n:
+            s = lines[j].strip()
+            if s.startswith('_'):
+                tags.append(s.split()[0].lower())
+            elif s and not s.startswith('#'):
+                break
+            j += 1
+        values = []
+        while j < n:
+            line = lines[j]
+            if line.startswith(';'):
+                end = _skip_text_field(lines, j)
+                body = [line[1:]] + lines[j + 1:end - 1]
+                values.append('\n'.join(body).strip())
+                j = end
+                continue
+            s = line.strip()
+            if s and not s.startswith('#'):
+                if s.startswith('_') or s.lower().startswith(
+                        ('loop_', 'data_', 'save_', 'global_', 'stop_')):
+                    break
+                values.extend(cif_line_values(s))
+            j += 1
+        if tag in tags:
+            width = len(tags)
+            rows = len(values) // width
+            return {t: values[k:rows * width:width] for k, t in enumerate(tags)}
+        i = j
+    return {}
+
+
+def cif_value(cif_txt, *tags):
+    """The value of a CIF item outside any loop, or None.
+
+    The value may sit on the tag's own line or on the next, quoted or as a
+    text field. Given several tags, the first of them in the file that
+    carries a value answers; unknown ('?') and inapplicable ('.') count as
+    no value.
+    """
+    wanted = {t.lower() for t in tags}
+    lines = cif_txt.splitlines()
+    n = len(lines)
+    i = 0
+    while i < n:
+        if lines[i].startswith(';'):
+            i = _skip_text_field(lines, i)
+            continue
+        parts = lines[i].strip().split(None, 1)
+        if not parts or parts[0].lower() not in wanted:
+            i += 1
+            continue
+        values = cif_line_values(parts[1]) if len(parts) > 1 else []
+        if not values:
+            j = i + 1
+            while j < n and (not lines[j].strip() or lines[j].strip().startswith('#')):
+                j += 1
+            if j < n and lines[j].startswith(';'):
+                end = _skip_text_field(lines, j)
+                values = ['\n'.join([lines[j][1:]] + lines[j + 1:end - 1]).strip()]
+            elif j < n and not lines[j].strip().startswith('_') \
+                    and not lines[j].strip().lower().startswith(('loop_', 'data_')):
+                values = cif_line_values(lines[j])
+        # Only one value is legal here, so several mean an unquoted value
+        # with spaces in it ("P 21/c"), which is read whole.
+        value = ' '.join(values).strip()
+        if value not in ('', '?', '.'):
+            return value
+        i += 1
+    return None
+
+
+def cif_topas_space_group(cif_txt):
+    """The space group a CIF states, spelt for a TOPAS STR line, or None.
+
+    Only what the file itself says: its Hermann-Mauguin symbol, failing that
+    the group its listed operations generate, failing that the standard
+    setting of its International Tables number. A symbol used to be guessed
+    from the cell whenever none could be read -- Fm-3m for any cubic cell,
+    P4_2/mnm for any tetragonal one, Pnma for any orthorhombic one -- and a
+    symbol written on the line after its tag was not read at all, so a
+    structure could reach the refinement under a symmetry it does not have.
+    """
+    value = cif_value(cif_txt, "_symmetry_space_group_name_H-M",
+                      "_space_group_name_H-M_alt")
+    if value:
+        return re.sub(r"[\s_]", "", value)
+    try:
+        import gemmi
+        xyz = []
+        for tag in ("_space_group_symop_operation_xyz", "_symmetry_equiv_pos_as_xyz"):
+            xyz = cif_loop_table(cif_txt, tag).get(tag, [])
+            if xyz:
+                break
+        sg = None
+        if xyz:
+            try:
+                sg = gemmi.find_spacegroup_by_ops(gemmi.GroupOps([gemmi.Op(s) for s in xyz]))
+            except Exception:
+                sg = None
+        if sg is None:
+            number = cif_value(cif_txt, "_space_group_IT_number", "_symmetry_Int_Tables_number")
+            if number:
+                sg = gemmi.find_spacegroup_by_number(int(number.split('(')[0]))
+        if sg is not None:
+            return re.sub(r"[\s_]", "", sg.xhm())
+    except Exception:
+        pass
+    return None
+
+
+# Blocks a CIF can carry that are measurements or refinement instructions,
+# not the structure: embedded SHELX files, IUCr refinement text fields and
+# looped reflection or powder-profile data. Nothing here reads them, and they
+# can be 97% of a COD CIF -- the 79,138 CIFs missing from database 2.1
+# averaged 1.2 MB with them and 39 KB without.
+_CIF_BULK_TEXT_TAGS = ("_shelx_hkl_file", "_shelx_fab_file", "_shelx_res_file",
+                       "_shelx_fcf_file", "_iucr_refine_instructions_details",
+                       "_iucr_refine_fcf_details", "_iucr_refine_reflections_details")
+_CIF_BULK_LOOP_PREFIXES = ("_refln_", "_refln.", "_pd_meas_", "_pd_proc_", "_pd_calc_",
+                           "_diffrn_refln_")
+
+
+def compact_cif(txt):
+    """`txt` without the bulky blocks listed above, everything else verbatim.
+
+    Cell, symmetry, atom sites, displacement parameters and the
+    bibliographic and refinement summary items are untouched; the pattern
+    compiled from a CIF, its cell summary and its structure-quality reading
+    were checked identical before and after on 364 COD CIFs. Database 2.2 is
+    stored this way, and entries added to it later are stored the same way.
+    """
+    lines = txt.splitlines(keepends=True)
+    out, i, n = [], 0, len(lines)
+    while i < n:
+        line = lines[i]
+        low = line.strip().lower()
+        if low.startswith(_CIF_BULK_TEXT_TAGS):
+            tag_only = len(low.split(None, 1)) == 1
+            i += 1
+            if tag_only and i < n and lines[i].startswith(";"):
+                i = _skip_text_field(lines, i)
+            continue
+        if low == "loop_" or low.startswith("loop_ "):
+            j = i + 1
+            header = []
+            while j < n and lines[j].strip().startswith("_"):
+                header.append(lines[j].strip().lower())
+                j += 1
+            if header and header[0].startswith(_CIF_BULK_LOOP_PREFIXES):
+                while j < n:
+                    rest = lines[j].lstrip().lower()
+                    if rest.startswith(("_", "loop_", "data_", "global_")):
+                        break
+                    if lines[j].startswith(";"):
+                        j = _skip_text_field(lines, j)
+                    else:
+                        j += 1
+                i = j
+                continue
+        out.append(line)
+        i += 1
+    return "".join(out)
 
 
 def cif_symmetry_operations(cif_txt):
@@ -684,686 +898,478 @@ def crystal_system_from_metric(a, b, c, al, be, ga):
     return "triclinic"
 
 
-try:
-    from xrd_pro_final_3 import parse_cif_for_topas
-except Exception:
-    # Replace the ENTIRE parse_cif_for_topas function with this complete version
-    def parse_cif_for_topas(cif_txt, phase_id=1, phase_name=None):
-        """
-        Convert a CIF text block into a complete TOPAS STR phase definition.
-        Parses CIF text directly to extract atoms, space group, and cell parameters.
+def parse_cif_for_topas(cif_txt, phase_id=1, phase_name=None):
+    """
+    Convert a CIF text block into a complete TOPAS STR phase definition.
+    Parses CIF text directly to extract atoms, space group, and cell parameters.
 
-        phase_name, when given, names the phase in the STR line instead of the
-        formula read from the CIF -- this is how a phase the user renamed in
-        the confirmed list reaches the refinement under the name they chose.
-        """
-        import re
+    phase_name, when given, names the phase in the STR line instead of the
+    formula read from the CIF -- this is how a phase the user renamed in
+    the confirmed list reaches the refinement under the name they chose.
+    """
+    import re
 
-        try:
-            # Parse CIF text directly
-            lines = cif_txt.split('\n')
+    try:
+        # Parse CIF text directly
+        lines = cif_txt.split('\n')
 
-            # Extract space group - try multiple methods
-            sg = "P1"
+        # The space group is what the file states and nothing else (see
+        # cif_topas_space_group); P1 only when it states no symmetry.
+        sg = cif_topas_space_group(cif_txt) or "P1"
 
-            # Method 1: Look for _symmetry_space_group_name_H-M
-            for i, line in enumerate(lines):
-                line_lower = line.lower()
-                if '_symmetry_space_group_name_h-m' in line_lower or '_space_group_name_h-m_alt' in line_lower:
-                    # Get the full value - it might span multiple lines or have quotes
-                    parts = line.split()
-                    if len(parts) > 1:
-                        sg_raw = ' '.join(parts[1:]).strip()
-                        # Remove quotes
-                        sg_raw = sg_raw.replace("'", "").replace('"', "")
-                        # If there are multiple parts, join them
-                        sg_raw = sg_raw.replace("  ", " ")
-                        # Clean up space group - remove spaces and fix formatting
-                        sg = sg_raw.replace(" ", "")
-                        # Fix common formatting issues
-                        sg = sg.replace("_", "")
-                        # Handle cases like "R -3 c" -> "R-3c"
-                        sg = re.sub(r'\s*-\s*', '-', sg)
-                        sg = re.sub(r'\s*/\s*', '/', sg)
-                        sg = re.sub(r'\s+', '', sg)
-                        # Handle cases like "F m -3 m" -> "Fm-3m"
-                        if 'm-3m' in sg or 'm-3' in sg:
-                            sg = sg.replace('m-3m', 'm-3m').replace('m-3', 'm-3')
-                        # Handle cases like "P 4_2/m n m" -> "P4_2/mnm"
-                        if '_' in sg:
-                            sg = re.sub(r'(\d+)_(\d+)', r'\1_\2', sg)
-                        # Remove spaces between letters
-                        sg = re.sub(r'([A-Za-z])\s+([A-Za-z])', r'\1\2', sg)
-                        # Fix specific cases
-                        if sg == 'R':
-                            sg = 'R-3c'
-                        elif sg == 'F':
-                            sg = 'Fm-3m'
-                        elif sg == 'P':
-                            # Could be P4_2/mnm or other
-                            # Try to determine from cell parameters
-                            pass
-                        if sg and sg != "?" and sg != ".":
-                            break
+        # Extract cell parameters
+        cell_params = {'a': 10.0, 'b': 10.0, 'c': 10.0, 'alpha': 90.0, 'beta': 90.0, 'gamma': 90.0}
+        for line in lines:
+            line_lower = line.lower()
+            if '_cell_length_a' in line_lower:
+                parts = line.split()
+                if len(parts) > 1:
+                    try:
+                        cell_params['a'] = float(parts[1].split('(')[0])
+                    except Exception:
+                        pass
+            elif '_cell_length_b' in line_lower:
+                parts = line.split()
+                if len(parts) > 1:
+                    try:
+                        cell_params['b'] = float(parts[1].split('(')[0])
+                    except Exception:
+                        pass
+            elif '_cell_length_c' in line_lower:
+                parts = line.split()
+                if len(parts) > 1:
+                    try:
+                        cell_params['c'] = float(parts[1].split('(')[0])
+                    except Exception:
+                        pass
+            elif '_cell_angle_alpha' in line_lower:
+                parts = line.split()
+                if len(parts) > 1:
+                    try:
+                        cell_params['alpha'] = float(parts[1].split('(')[0])
+                    except Exception:
+                        pass
+            elif '_cell_angle_beta' in line_lower:
+                parts = line.split()
+                if len(parts) > 1:
+                    try:
+                        cell_params['beta'] = float(parts[1].split('(')[0])
+                    except Exception:
+                        pass
+            elif '_cell_angle_gamma' in line_lower:
+                parts = line.split()
+                if len(parts) > 1:
+                    try:
+                        cell_params['gamma'] = float(parts[1].split('(')[0])
+                    except Exception:
+                        pass
 
-            # Method 2: If still P1 or truncated, look for full value
-            if sg in ['P1', 'R', 'F', 'P']:
-                for i, line in enumerate(lines):
-                    line_lower = line.lower()
-                    if '_symmetry_space_group_name_h-m' in line_lower or '_space_group_name_h-m_alt' in line_lower:
-                        # Try to get the full string including quoted parts
-                        full_line = line
-                        # If the line ends with a quote, it might continue
-                        if full_line.count('"') % 2 == 1 or full_line.count("'") % 2 == 1:
-                            # Continue reading next lines
-                            j = i + 1
-                            while j < len(lines):
-                                full_line += ' ' + lines[j].strip()
-                                if full_line.count('"') % 2 == 0 and full_line.count("'") % 2 == 0:
-                                    break
-                                j += 1
+        # Extract chemical formula - get full formula
+        formula = "Phase"
+        for line in lines:
+            line_lower = line.lower()
+            if '_chemical_formula_sum' in line_lower:
+                # Get the full value
+                parts = line.split()
+                if len(parts) > 1:
+                    formula_raw = ' '.join(parts[1:]).strip()
+                    formula_raw = formula_raw.replace("'", "").replace('"', "")
+                    # Clean up formula - remove spaces and fix formatting
+                    formula = re.sub(r'\s+', '', formula_raw)
+                    # Fix common issues
+                    formula = re.sub(r'([A-Za-z])\s+(\d)', r'\1\2', formula)
+                    formula = re.sub(r'(\d)\s+([A-Z])', r'\1\2', formula)
+                    # If formula is like "Al2O3" keep it
+                    if formula and formula != "?":
+                        break
+            elif '_chemical_name_mineral' in line_lower:
+                parts = line.split()
+                if len(parts) > 1:
+                    mineral_name = ' '.join(parts[1:]).strip().replace("'", "").replace('"', "")
+                    if mineral_name and mineral_name != "?":
+                        formula = mineral_name.replace(" ", "")
+                        break
+            elif '_chemical_name_common' in line_lower:
+                parts = line.split()
+                if len(parts) > 1:
+                    common_name = ' '.join(parts[1:]).strip().replace("'", "").replace('"', "")
+                    if common_name and common_name != "?":
+                        formula = common_name.replace(" ", "")
+                        break
 
-                        # Extract the value between quotes
-                        match = re.search(r'["\']([^"\']+)["\']', full_line)
-                        if match:
-                            sg_raw = match.group(1).strip()
-                        else:
-                            parts = full_line.split()
-                            if len(parts) > 1:
-                                sg_raw = ' '.join(parts[1:]).strip()
-                                sg_raw = sg_raw.replace("'", "").replace('"', "")
+        # Clean formula for TOPAS
+        formula = re.sub(r'\s+', '', formula)
+        # Remove special characters but keep numbers
+        formula = re.sub(r'[^a-zA-Z0-9]', '', formula)
+        if not formula or formula == "Phase" or formula == "?":
+            formula = f"Phase_{phase_id}"
 
-                        # Clean up
-                        if sg_raw:
-                            sg = sg_raw.replace(" ", "")
-                            sg = re.sub(r'\s*-\s*', '-', sg)
-                            sg = re.sub(r'\s+', '', sg)
-                            # Fix specific cases
-                            if sg == 'R-3c' or 'R-3c' in sg:
-                                sg = 'R-3c'
-                            elif sg == 'Fm-3m' or 'Fm-3m' in sg:
-                                sg = 'Fm-3m'
-                            elif sg == 'P4_2/mnm' or 'P4_2/mnm' in sg:
-                                sg = 'P4_2/mnm'
-                            break
-
-            # Method 3: Try to determine from cell parameters and atoms
-            if sg in ['P1', 'R', 'F', 'P']:
-                # Extract cell parameters
-                a = b = c = 10.0
-                al = be = ga = 90.0
-
-                for line in lines:
-                    line_lower = line.lower()
-                    if '_cell_length_a' in line_lower:
-                        parts = line.split()
-                        if len(parts) > 1:
-                            try:
-                                a = float(parts[1].split('(')[0])
-                            except Exception:
-                                pass
-                    elif '_cell_length_b' in line_lower:
-                        parts = line.split()
-                        if len(parts) > 1:
-                            try:
-                                b = float(parts[1].split('(')[0])
-                            except Exception:
-                                pass
-                    elif '_cell_length_c' in line_lower:
-                        parts = line.split()
-                        if len(parts) > 1:
-                            try:
-                                c = float(parts[1].split('(')[0])
-                            except Exception:
-                                pass
-                    elif '_cell_angle_alpha' in line_lower:
-                        parts = line.split()
-                        if len(parts) > 1:
-                            try:
-                                al = float(parts[1].split('(')[0])
-                            except Exception:
-                                pass
-                    elif '_cell_angle_beta' in line_lower:
-                        parts = line.split()
-                        if len(parts) > 1:
-                            try:
-                                be = float(parts[1].split('(')[0])
-                            except Exception:
-                                pass
-                    elif '_cell_angle_gamma' in line_lower:
-                        parts = line.split()
-                        if len(parts) > 1:
-                            try:
-                                ga = float(parts[1].split('(')[0])
-                            except Exception:
-                                pass
-
-                # Guess space group from lattice parameters
-                if abs(a - b) < 0.001 and abs(b - c) < 0.001:
-                    if abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 90) < 0.001:
-                        sg = 'Fm-3m'  # Default cubic
-                    elif abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 120) < 0.001:
-                        sg = 'R-3c'  # Rhombohedral/Hexagonal
-                elif abs(a - b) < 0.001:
-                    if abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 120) < 0.001:
-                        sg = 'P6_3/mmc'
-                    elif abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 90) < 0.001:
-                        sg = 'P4_2/mnm'
-                elif abs(al - 90) < 0.001 and abs(be - 90) < 0.001 and abs(ga - 90) < 0.001:
-                    sg = 'Pnma'
-
-            # Extract cell parameters
-            cell_params = {'a': 10.0, 'b': 10.0, 'c': 10.0, 'alpha': 90.0, 'beta': 90.0, 'gamma': 90.0}
-            for line in lines:
-                line_lower = line.lower()
-                if '_cell_length_a' in line_lower:
-                    parts = line.split()
-                    if len(parts) > 1:
-                        try:
-                            cell_params['a'] = float(parts[1].split('(')[0])
-                        except Exception:
-                            pass
-                elif '_cell_length_b' in line_lower:
-                    parts = line.split()
-                    if len(parts) > 1:
-                        try:
-                            cell_params['b'] = float(parts[1].split('(')[0])
-                        except Exception:
-                            pass
-                elif '_cell_length_c' in line_lower:
-                    parts = line.split()
-                    if len(parts) > 1:
-                        try:
-                            cell_params['c'] = float(parts[1].split('(')[0])
-                        except Exception:
-                            pass
-                elif '_cell_angle_alpha' in line_lower:
-                    parts = line.split()
-                    if len(parts) > 1:
-                        try:
-                            cell_params['alpha'] = float(parts[1].split('(')[0])
-                        except Exception:
-                            pass
-                elif '_cell_angle_beta' in line_lower:
-                    parts = line.split()
-                    if len(parts) > 1:
-                        try:
-                            cell_params['beta'] = float(parts[1].split('(')[0])
-                        except Exception:
-                            pass
-                elif '_cell_angle_gamma' in line_lower:
-                    parts = line.split()
-                    if len(parts) > 1:
-                        try:
-                            cell_params['gamma'] = float(parts[1].split('(')[0])
-                        except Exception:
-                            pass
-
-            # Extract chemical formula - get full formula
-            formula = "Phase"
-            for line in lines:
-                line_lower = line.lower()
-                if '_chemical_formula_sum' in line_lower:
-                    # Get the full value
-                    parts = line.split()
-                    if len(parts) > 1:
-                        formula_raw = ' '.join(parts[1:]).strip()
-                        formula_raw = formula_raw.replace("'", "").replace('"', "")
-                        # Clean up formula - remove spaces and fix formatting
-                        formula = re.sub(r'\s+', '', formula_raw)
-                        # Fix common issues
-                        formula = re.sub(r'([A-Za-z])\s+(\d)', r'\1\2', formula)
-                        formula = re.sub(r'(\d)\s+([A-Z])', r'\1\2', formula)
-                        # If formula is like "Al2O3" keep it
-                        if formula and formula != "?":
-                            break
-                elif '_chemical_name_mineral' in line_lower:
-                    parts = line.split()
-                    if len(parts) > 1:
-                        mineral_name = ' '.join(parts[1:]).strip().replace("'", "").replace('"', "")
-                        if mineral_name and mineral_name != "?":
-                            formula = mineral_name.replace(" ", "")
-                            break
-                elif '_chemical_name_common' in line_lower:
-                    parts = line.split()
-                    if len(parts) > 1:
-                        common_name = ' '.join(parts[1:]).strip().replace("'", "").replace('"', "")
-                        if common_name and common_name != "?":
-                            formula = common_name.replace(" ", "")
-                            break
-
-            # Clean formula for TOPAS
-            formula = re.sub(r'\s+', '', formula)
-            # Remove special characters but keep numbers
-            formula = re.sub(r'[^a-zA-Z0-9]', '', formula)
-            if not formula or formula == "Phase" or formula == "?":
-                formula = f"Phase_{phase_id}"
-
-            # Extract atoms from loop
-            atoms = []
-            rejected_rows = []
-            in_loop = False
-            loop_headers = []
-
-            for line in lines:
-                line_stripped = line.strip()
-
-                if line_stripped.startswith('loop_'):
-                    in_loop = True
-                    loop_headers = []
+        # Extract atoms from the atom-site loop. Rows are read as the CIF
+        # grammar defines them, so a row wrapped over two lines, a primed
+        # label and a quoted value all come through intact; this used to
+        # go line by line and toggle on every quote character.
+        atoms = []
+        rejected_rows = []
+        site = cif_loop_table(cif_txt, '_atom_site_fract_x')
+        labels = site.get('_atom_site_label', [])
+        if labels and '_atom_site_fract_y' in site and '_atom_site_fract_z' in site:
+            types = site.get('_atom_site_type_symbol', labels)
+            occs = site.get('_atom_site_occupancy', ['1.0'] * len(labels))
+            for label, type_symbol, x, y, z, occ in zip(
+                    labels, types, site['_atom_site_fract_x'],
+                    site['_atom_site_fract_y'], site['_atom_site_fract_z'], occs):
+                try:
+                    x_val = float(x.split('(')[0])
+                    y_val = float(y.split('(')[0])
+                    z_val = float(z.split('(')[0])
+                    # An occupancy left unknown or inapplicable is a full
+                    # site, not a reason to drop the atom.
+                    occ = occ.split('(')[0]
+                    occ_val = float(occ) if occ not in ('', '?', '.') else 1.0
+                except ValueError:
                     continue
+                reason = implausible_atom_row(
+                    label, type_symbol, x_val, y_val, z_val, occ_val)
+                if reason:
+                    rejected_rows.append(
+                        f"{str(label).strip()[:20]} ({reason})")
+                else:
+                    atoms.append({
+                        'label': str(label).strip(),
+                        'type': str(type_symbol).strip(),
+                        'x': x_val,
+                        'y': y_val,
+                        'z': z_val,
+                        'occ': occ_val
+                    })
 
-                if in_loop and line_stripped.startswith('_'):
-                    loop_headers.append(line_stripped)
-                    continue
+        # If no atoms found, try alternative parsing
+        if not atoms:
+            atom_pattern = r'([A-Z][a-z0-9]*)\s+([A-Z][a-z0-9]*[+-]*[0-9]*)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)'
+            matches = re.findall(atom_pattern, cif_txt)
+            for match in matches:
+                if len(match) >= 6:
+                    label, typ, x, y, z, occ = match[:6]
+                    try:
+                        atoms.append({
+                            'label': label,
+                            'type': typ,
+                            'x': float(x.split('(')[0]),
+                            'y': float(y.split('(')[0]),
+                            'z': float(z.split('(')[0]),
+                            'occ': float(occ.split('(')[0]) if occ else 1.0
+                        })
+                    except Exception:
+                        pass
 
-                if (in_loop and line_stripped
-                        and not line_stripped.startswith('_')
-                        and not line_stripped.startswith('#')):
-                    if loop_headers:
-                        has_label = any('_atom_site_label' in h for h in loop_headers)
-                        has_x = any('_atom_site_fract_x' in h for h in loop_headers)
-                        has_y = any('_atom_site_fract_y' in h for h in loop_headers)
-                        has_z = any('_atom_site_fract_z' in h for h in loop_headers)
+        # Helper functions
+        def is_special_position(value):
+            special_values = [0.0, 0.5, 1.0]
+            for denom in [2, 3, 4, 6, 8, 12]:
+                for num in range(1, denom):
+                    special_values.append(num / denom)
+            for sp_val in special_values:
+                if abs(abs(value) - sp_val) < 0.001:
+                    return True
+            return False
 
-                        if has_label and has_x and has_y and has_z:
-                            values = []
-                            current = ''
-                            in_quote = False
-                            for char in line_stripped:
-                                if char == '"' or char == "'":
-                                    in_quote = not in_quote
-                                elif char == ' ' and not in_quote:
-                                    if current:
-                                        values.append(current)
-                                        current = ''
-                                    continue
-                                current += char
-                            if current:
-                                values.append(current)
-
-                            atom_data = {}
-                            for i, header in enumerate(loop_headers):
-                                if i < len(values):
-                                    atom_data[header] = values[i]
-
-                            label = atom_data.get('_atom_site_label', '')
-                            if isinstance(label, list):
-                                label = label[0] if label else ''
-
-                            type_symbol = atom_data.get('_atom_site_type_symbol', label)
-                            if isinstance(type_symbol, list):
-                                type_symbol = type_symbol[0] if type_symbol else label
-
-                            x = atom_data.get('_atom_site_fract_x', '0')
-                            if isinstance(x, list):
-                                x = x[0] if x else '0'
-
-                            y = atom_data.get('_atom_site_fract_y', '0')
-                            if isinstance(y, list):
-                                y = y[0] if y else '0'
-
-                            z = atom_data.get('_atom_site_fract_z', '0')
-                            if isinstance(z, list):
-                                z = z[0] if z else '0'
-
-                            occ = atom_data.get('_atom_site_occupancy', '1.0')
-                            if isinstance(occ, list):
-                                occ = occ[0] if occ else '1.0'
-
-                            try:
-                                x_val = float(x.split('(')[0])
-                                y_val = float(y.split('(')[0])
-                                z_val = float(z.split('(')[0])
-                                occ_val = float(occ.split('(')[0]) if occ else 1.0
-
-                                reason = implausible_atom_row(
-                                    label, type_symbol, x_val, y_val, z_val, occ_val)
-                                if reason:
-                                    rejected_rows.append(
-                                        f"{str(label).strip()[:20]} ({reason})")
-                                else:
-                                    atoms.append({
-                                        'label': str(label).strip(),
-                                        'type': str(type_symbol).strip(),
-                                        'x': x_val,
-                                        'y': y_val,
-                                        'z': z_val,
-                                        'occ': occ_val
-                                    })
-                            except Exception:
-                                continue
-
-            # If no atoms found, try alternative parsing
-            if not atoms:
-                atom_pattern = r'([A-Z][a-z0-9]*)\s+([A-Z][a-z0-9]*[+-]*[0-9]*)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)'
-                matches = re.findall(atom_pattern, cif_txt)
-                for match in matches:
-                    if len(match) >= 6:
-                        label, typ, x, y, z, occ = match[:6]
-                        try:
-                            atoms.append({
-                                'label': label,
-                                'type': typ,
-                                'x': float(x.split('(')[0]),
-                                'y': float(y.split('(')[0]),
-                                'z': float(z.split('(')[0]),
-                                'occ': float(occ.split('(')[0]) if occ else 1.0
-                            })
-                        except Exception:
-                            pass
-
-            # Helper functions
-            def is_special_position(value):
-                special_values = [0.0, 0.5, 1.0]
-                for denom in [2, 3, 4, 6, 8, 12]:
-                    for num in range(1, denom):
-                        special_values.append(num / denom)
-                for sp_val in special_values:
-                    if abs(abs(value) - sp_val) < 0.001:
-                        return True
-                return False
-
-            def format_special_coord(value):
-                frac_map = {
-                    0.0: "0", 0.125: "1/8", 0.1666666667: "1/6", 0.25: "1/4",
-                    0.3333333333: "1/3", 0.375: "3/8", 0.5: "1/2", 0.625: "5/8",
-                    0.6666666667: "2/3", 0.75: "3/4", 0.8333333333: "5/6", 0.875: "7/8", 1.0: "1"
-                }
-                for frac_val, frac_str in frac_map.items():
+        def format_special_coord(value):
+            frac_map = {
+                0.0: "0", 0.125: "1/8", 0.1666666667: "1/6", 0.25: "1/4",
+                0.3333333333: "1/3", 0.375: "3/8", 0.5: "1/2", 0.625: "5/8",
+                0.6666666667: "2/3", 0.75: "3/4", 0.8333333333: "5/6", 0.875: "7/8", 1.0: "1"
+            }
+            for frac_val, frac_str in frac_map.items():
+                if abs(abs(value) - frac_val) < 0.0001:
+                    if value < 0:
+                        return f"=-{frac_str};" if frac_str != "0" else "=0;"
+                    return f"={frac_str};"
+            for denom in [2, 3, 4, 5, 6, 7, 8, 9, 10, 12]:
+                for num in range(1, denom):
+                    frac_val = num / denom
                     if abs(abs(value) - frac_val) < 0.0001:
                         if value < 0:
-                            return f"=-{frac_str};" if frac_str != "0" else "=0;"
-                        return f"={frac_str};"
-                for denom in [2, 3, 4, 5, 6, 7, 8, 9, 10, 12]:
-                    for num in range(1, denom):
-                        frac_val = num / denom
-                        if abs(abs(value) - frac_val) < 0.0001:
-                            if value < 0:
-                                return f"=-{num}/{denom};"
-                            return f"={num}/{denom};"
-                if value < 0:
-                    return f"={value:.6f};"
+                            return f"=-{num}/{denom};"
+                        return f"={num}/{denom};"
+            if value < 0:
                 return f"={value:.6f};"
+            return f"={value:.6f};"
 
-            def format_coordinate(value, ref_name):
-                if is_special_position(value):
-                    return format_special_coord(value)
-                else:
-                    for denom in [2, 3, 4, 5, 6, 7, 8, 9, 10, 12]:
-                        for num in range(1, denom):
-                            frac_val = num / denom
-                            if abs(abs(value) - frac_val) < 0.0001:
-                                if value < 0:
-                                    return f"{ref_name} -{num}/{denom}"
-                                return f"{ref_name} {num}/{denom}"
-                    return f"{ref_name} {value:.6f}"
+        TWO_LETTER_ELEMENTS = {
+            'He', 'Li', 'Be', 'Ne', 'Na', 'Mg', 'Al', 'Si', 'Cl', 'Ar', 'Ca', 'Sc', 'Ti',
+            'Cr', 'Mn', 'Fe', 'Co', 'Ni', 'Cu', 'Zn', 'Ga', 'Ge', 'As', 'Se', 'Br', 'Kr',
+            'Rb', 'Sr', 'Zr', 'Nb', 'Mo', 'Tc', 'Ru', 'Rh', 'Pd', 'Ag', 'Cd', 'In', 'Sn',
+            'Sb', 'Te', 'Xe', 'Cs', 'Ba', 'La', 'Ce', 'Pr', 'Nd', 'Pm', 'Sm', 'Eu', 'Gd',
+            'Tb', 'Dy', 'Ho', 'Er', 'Tm', 'Yb', 'Lu', 'Hf', 'Ta', 'Re', 'Os', 'Ir', 'Pt',
+            'Au', 'Hg', 'Tl', 'Pb', 'Bi', 'Po', 'At', 'Rn', 'Fr', 'Ra', 'Ac', 'Th', 'Pa',
+            'Np', 'Pu', 'Am', 'Cm', 'Bk', 'Cf', 'Es', 'Fm', 'Md', 'No', 'Lr', 'Rf', 'Db',
+            'Sg', 'Bh', 'Hs', 'Mt', 'Ds', 'Rg', 'Cn', 'Nh', 'Fl', 'Mc', 'Lv', 'Ts', 'Og',
+        }
 
-            TWO_LETTER_ELEMENTS = {
-                'He', 'Li', 'Be', 'Ne', 'Na', 'Mg', 'Al', 'Si', 'Cl', 'Ar', 'Ca', 'Sc', 'Ti',
-                'Cr', 'Mn', 'Fe', 'Co', 'Ni', 'Cu', 'Zn', 'Ga', 'Ge', 'As', 'Se', 'Br', 'Kr',
-                'Rb', 'Sr', 'Zr', 'Nb', 'Mo', 'Tc', 'Ru', 'Rh', 'Pd', 'Ag', 'Cd', 'In', 'Sn',
-                'Sb', 'Te', 'Xe', 'Cs', 'Ba', 'La', 'Ce', 'Pr', 'Nd', 'Pm', 'Sm', 'Eu', 'Gd',
-                'Tb', 'Dy', 'Ho', 'Er', 'Tm', 'Yb', 'Lu', 'Hf', 'Ta', 'Re', 'Os', 'Ir', 'Pt',
-                'Au', 'Hg', 'Tl', 'Pb', 'Bi', 'Po', 'At', 'Rn', 'Fr', 'Ra', 'Ac', 'Th', 'Pa',
-                'Np', 'Pu', 'Am', 'Cm', 'Bk', 'Cf', 'Es', 'Fm', 'Md', 'No', 'Lr', 'Rf', 'Db',
-                'Sg', 'Bh', 'Hs', 'Mt', 'Ds', 'Rg', 'Cn', 'Nh', 'Fl', 'Mc', 'Lv', 'Ts', 'Og',
-            }
+        def extract_element_charge(type_symbol):
+            type_symbol = type_symbol.strip()
+            type_symbol = re.sub(r'\([^)]*\)', '', type_symbol)
 
-            def extract_element_charge(type_symbol):
-                type_symbol = type_symbol.strip()
-                type_symbol = re.sub(r'\([^)]*\)', '', type_symbol)
+            # Some depositors (notably several AMCSD-mirrored CIF entries) write
+            # atom-site labels/type symbols in ALL CAPS, e.g. "NA1", "CL2", instead
+            # of the usual Titlecase convention ("Na1", "Cl2"). The regexes below all
+            # assume Titlecase (one uppercase letter followed by zero+ lowercase
+            # letters), so an all-caps two-letter symbol would otherwise be truncated
+            # to just its first letter (e.g. "NA1" -> element "N" instead of "Na").
+            # Normalize the leading all-caps alphabetic run to proper element casing
+            # first, checking against real element symbols so this doesn't misfire on
+            # ordinary single-letter elements (e.g. "N1", "O1") already in that form.
+            alpha_match = re.match(r'^([A-Z]{2,})(.*)$', type_symbol)
+            if alpha_match:
+                alpha, rest = alpha_match.group(1), alpha_match.group(2)
+                two_letter = alpha[:2].capitalize()
+                if two_letter in TWO_LETTER_ELEMENTS:
+                    type_symbol = two_letter + alpha[2:].lower() + rest
 
-                # Some depositors (notably several AMCSD-mirrored CIF entries) write
-                # atom-site labels/type symbols in ALL CAPS, e.g. "NA1", "CL2", instead
-                # of the usual Titlecase convention ("Na1", "Cl2"). The regexes below all
-                # assume Titlecase (one uppercase letter followed by zero+ lowercase
-                # letters), so an all-caps two-letter symbol would otherwise be truncated
-                # to just its first letter (e.g. "NA1" -> element "N" instead of "Na").
-                # Normalize the leading all-caps alphabetic run to proper element casing
-                # first, checking against real element symbols so this doesn't misfire on
-                # ordinary single-letter elements (e.g. "N1", "O1") already in that form.
-                alpha_match = re.match(r'^([A-Z]{2,})(.*)$', type_symbol)
-                if alpha_match:
-                    alpha, rest = alpha_match.group(1), alpha_match.group(2)
-                    two_letter = alpha[:2].capitalize()
-                    if two_letter in TWO_LETTER_ELEMENTS:
-                        type_symbol = two_letter + alpha[2:].lower() + rest
-
-                match = re.match(r'^([A-Z][a-z]*)([0-9]*)([+-])([0-9]*)$', type_symbol)
-                if match:
-                    element = match.group(1)
-                    if match.group(2):
-                        charge = f"{match.group(3)}{match.group(2)}"
-                    elif match.group(4):
-                        charge = f"{match.group(3)}{match.group(4)}"
-                    else:
-                        charge = f"{match.group(3)}1"
-                    return element, charge
-
-                match = re.match(r'^([A-Z][a-z]*)([+-])([0-9]+)$', type_symbol)
-                if match:
-                    element = match.group(1)
-                    charge = f"{match.group(2)}{match.group(3)}"
-                    return element, charge
-
-                match = re.match(r'^([A-Z][a-z]*)([0-9]+)([+-])$', type_symbol)
-                if match:
-                    element = match.group(1)
+            match = re.match(r'^([A-Z][a-z]*)([0-9]*)([+-])([0-9]*)$', type_symbol)
+            if match:
+                element = match.group(1)
+                if match.group(2):
                     charge = f"{match.group(3)}{match.group(2)}"
-                    return element, charge
+                elif match.group(4):
+                    charge = f"{match.group(3)}{match.group(4)}"
+                else:
+                    charge = f"{match.group(3)}1"
+                return element, charge
 
-                match = re.match(r'^([A-Z][a-z]*)([+-])$', type_symbol)
-                if match:
-                    element = match.group(1)
-                    charge = f"{match.group(2)}1"
-                    return element, charge
+            match = re.match(r'^([A-Z][a-z]*)([+-])([0-9]+)$', type_symbol)
+            if match:
+                element = match.group(1)
+                charge = f"{match.group(2)}{match.group(3)}"
+                return element, charge
 
-                match = re.match(r'^([A-Z][a-z]*)', type_symbol)
-                if match:
-                    return match.group(1), ""
+            match = re.match(r'^([A-Z][a-z]*)([0-9]+)([+-])$', type_symbol)
+            if match:
+                element = match.group(1)
+                charge = f"{match.group(3)}{match.group(2)}"
+                return element, charge
 
-                return type_symbol, ""
+            match = re.match(r'^([A-Z][a-z]*)([+-])$', type_symbol)
+            if match:
+                element = match.group(1)
+                charge = f"{match.group(2)}1"
+                return element, charge
 
-            # Build TOPAS output
-            a = cell_params['a']
-            b = cell_params['b']
-            c = cell_params['c']
-            al = cell_params['alpha']
-            be = cell_params['beta']
-            ga = cell_params['gamma']
+            match = re.match(r'^([A-Z][a-z]*)', type_symbol)
+            if match:
+                return match.group(1), ""
 
-            # The crystal system comes from the symmetry the CIF states, and
-            # only from the cell metric when it states none. The cell decides
-            # the setting within that system (monoclinic unique axis,
-            # hexagonal versus rhombohedral axes), which is all it can decide.
-            system = cif_crystal_system(cif_txt) or \
-                crystal_system_from_metric(a, b, c, al, be, ga)
+            return type_symbol, ""
 
-            # Build output lines
-            lines_out = []
-            sg = sg.replace(':', '')  # TOPAS rejects the CIF ":H"/":R" setting-suffix notation (e.g. "R-3c:H" must be "R-3cH")
-            lines_out.append(f"STR({sg}, \"{phase_name or formula}\")")
-            lines_out.extend(topas_cell_lines(system, phase_id, a, b, c, al, be, ga))
+        # Build TOPAS output
+        a = cell_params['a']
+        b = cell_params['b']
+        c = cell_params['c']
+        al = cell_params['alpha']
+        be = cell_params['beta']
+        ga = cell_params['gamma']
 
-            lines_out.append("    MVW(0, 0, 0)")
-            lines_out.append("")
-            # TOPAS needs the "!" glued to the parameter name -- "prm ! name"
-            # does not declare anything, and a macro cannot supply the glue
-            # because substitution happens on whole tokens (both were tried
-            # against TOPAS 8 and both fail). So each free coordinate carries
-            # its own "!" and is released on its own line.
-            #
-            # An empty "macro ref<n> { }" used to be written here, left over
-            # from the earlier scheme where the coordinates were released
-            # through it. Nothing has invoked it since, and an empty macro
-            # that is never called only invites the reader to work out what it
-            # is for, so it is no longer written.
+        # The crystal system comes from the symmetry the CIF states, and
+        # only from the cell metric when it states none. The cell decides
+        # the setting within that system (monoclinic unique axis,
+        # hexagonal versus rhombohedral axes), which is all it can decide.
+        system = cif_crystal_system(cif_txt) or \
+            crystal_system_from_metric(a, b, c, al, be, ga)
 
-            sym_ops = cif_symmetry_operations(cif_txt)
-            prm_lines = []
+        # Build output lines
+        lines_out = []
+        sg = sg.replace(':', '')  # TOPAS rejects the CIF ":H"/":R" setting-suffix notation (e.g. "R-3c:H" must be "R-3cH")
+        lines_out.append(f"STR({sg}, \"{phase_name or formula}\")")
+        lines_out.extend(topas_cell_lines(system, phase_id, a, b, c, al, be, ga))
 
-            def coordinate_fields(atom, label):
-                """The x/y/z fields for one site, honouring its site symmetry.
+        lines_out.append("    MVW(0, 0, 0)")
+        lines_out.append("")
+        # TOPAS needs the "!" glued to the parameter name -- "prm ! name"
+        # does not declare anything, and a macro cannot supply the glue
+        # because substitution happens on whole tokens (both were tried
+        # against TOPAS 8 and both fail). So each free coordinate carries
+        # its own "!" and is released on its own line.
+        #
+        # An empty "macro ref<n> { }" used to be written here, left over
+        # from the earlier scheme where the coordinates were released
+        # through it. Nothing has invoked it since, and an empty macro
+        # that is never called only invites the reader to work out what it
+        # is for, so it is no longer written.
 
-                A coordinate the space group pins stays pinned; one it ties to
-                another is written as an expression in that other; only a
-                genuinely free one becomes a parameter of its own. Writing
-                three independent parameters for a site at (x, x, 0), as this
-                did before, lets a refinement walk out of the symmetry the
-                space group asserts.
-                """
-                axis_names = ("x", "y", "z")
-                if not sym_ops:
-                    # No operations in the CIF, so nothing can be asserted
-                    # about site symmetry: every coordinate that does not sit
-                    # on an obviously special value becomes a parameter of its
-                    # own. Same parameter form as the constrained case, so the
-                    # macro means one thing throughout the file.
-                    safe = re.sub(r"[^A-Za-z0-9]", "", label) or "site"
-                    fields = []
-                    for i, axis in enumerate(axis_names):
-                        value = atom[axis]
-                        if is_special_position(value):
-                            fields.append(format_special_coord(value))
-                        else:
-                            name = f"{axis}{safe}_{phase_id}"
-                            prm_lines.append(
-                                f"    prm !{name} {value:.6f}")
-                            fields.append(f"={name};")
-                    return tuple(fields)
+        sym_ops = cif_symmetry_operations(cif_txt)
+        prm_lines = []
 
-                constraints = site_symmetry_constraints(
-                    sym_ops, (atom["x"], atom["y"], atom["z"]))
+        def coordinate_fields(atom, label):
+            """The x/y/z fields for one site, honouring its site symmetry.
+
+            A coordinate the space group pins stays pinned; one it ties to
+            another is written as an expression in that other; only a
+            genuinely free one becomes a parameter of its own. Writing
+            three independent parameters for a site at (x, x, 0), as this
+            did before, lets a refinement walk out of the symmetry the
+            space group asserts.
+            """
+            axis_names = ("x", "y", "z")
+            if not sym_ops:
+                # No operations in the CIF, so nothing can be asserted
+                # about site symmetry: every coordinate that does not sit
+                # on an obviously special value becomes a parameter of its
+                # own. Same parameter form as the constrained case, so the
+                # macro means one thing throughout the file.
                 safe = re.sub(r"[^A-Za-z0-9]", "", label) or "site"
-                names = {}
-                for i, entry in enumerate(constraints):
-                    if entry[0] == "free":
-                        names[i] = f"{axis_names[i]}{safe}_{phase_id}"
-
                 fields = []
-                for i, entry in enumerate(constraints):
-                    if entry[0] == "fixed":
-                        fields.append(format_special_coord(entry[1])
-                                      if is_special_position(entry[1])
-                                      else f"={entry[1]:.6f};")
-                    elif entry[0] == "free":
-                        prm_lines.append(
-                            f"    prm !{names[i]} {entry[1]:.6f}")
-                        fields.append(f"={names[i]};")
+                for i, axis in enumerate(axis_names):
+                    value = atom[axis]
+                    if is_special_position(value):
+                        fields.append(format_special_coord(value))
                     else:
-                        _, offset, terms = entry
-                        expr = ""
-                        if abs(offset) > 1e-6:
-                            frac = Fraction(offset).limit_denominator(12)
-                            expr += (str(frac) if abs(float(frac) - offset) < 1e-6
-                                     else f"{offset:.6f}")
-                        for coeff, pivot in terms:
-                            name = names[pivot]
-                            sign = "-" if coeff < 0 else ("+" if expr else "")
-                            mag = abs(coeff)
-                            expr += (f"{sign}{name}" if mag == 1
-                                     else f"{sign}{mag}*{name}")
-                        fields.append(f"={expr};")
+                        name = f"{axis}{safe}_{phase_id}"
+                        prm_lines.append(
+                            f"    prm !{name} {value:.6f}")
+                        fields.append(f"={name};")
                 return tuple(fields)
 
-            # Add atoms (only asymmetric unit)
-            if atoms:
-                element_counts = {}
-                unique_atoms = []
-                seen_positions = set()
-                site_lines = []
+            constraints = site_symmetry_constraints(
+                sym_ops, (atom["x"], atom["y"], atom["z"]))
+            safe = re.sub(r"[^A-Za-z0-9]", "", label) or "site"
+            names = {}
+            for i, entry in enumerate(constraints):
+                if entry[0] == "free":
+                    names[i] = f"{axis_names[i]}{safe}_{phase_id}"
 
-                for atom in atoms:
-                    # The species is part of the key. Two rows at the same
-                    # position are a duplicate listing only when they hold
-                    # the same element; different elements there are a
-                    # shared (mixed-occupancy) site -- Mg and Fe on the olivine
-                    # M sites, say -- and keeping only the first exported the
-                    # site under-occupied and the phase with the wrong
-                    # composition.
-                    pos_key = (round(atom['x'], 4), round(atom['y'], 4), round(atom['z'], 4),
-                               extract_element_charge(atom['type'])[0])
-                    if pos_key in seen_positions:
-                        continue
-                    seen_positions.add(pos_key)
-                    unique_atoms.append(atom)
+            fields = []
+            for i, entry in enumerate(constraints):
+                if entry[0] == "fixed":
+                    fields.append(format_special_coord(entry[1])
+                                  if is_special_position(entry[1])
+                                  else f"={entry[1]:.6f};")
+                elif entry[0] == "free":
+                    prm_lines.append(
+                        f"    prm !{names[i]} {entry[1]:.6f}")
+                    fields.append(f"={names[i]};")
+                else:
+                    _, offset, terms = entry
+                    expr = ""
+                    if abs(offset) > 1e-6:
+                        frac = Fraction(offset).limit_denominator(12)
+                        expr += (str(frac) if abs(float(frac) - offset) < 1e-6
+                                 else f"{offset:.6f}")
+                    for coeff, pivot in terms:
+                        name = names[pivot]
+                        sign = "-" if coeff < 0 else ("+" if expr else "")
+                        mag = abs(coeff)
+                        expr += (f"{sign}{name}" if mag == 1
+                                 else f"{sign}{mag}*{name}")
+                    fields.append(f"={expr};")
+            return tuple(fields)
 
-                shared_fields = {}
-                for atom in unique_atoms:
-                    element, charge = extract_element_charge(atom['type'])
-                    if not element:
-                        label_match = re.match(r'^([A-Z][a-z]*)', atom['label'])
-                        if label_match:
-                            element = label_match.group(1)
-                        else:
-                            element = 'X'
+        # Add atoms (only asymmetric unit)
+        if atoms:
+            element_counts = {}
+            unique_atoms = []
+            seen_positions = {}
+            site_lines = []
 
-                    if charge:
-                        type_symbol = f"{element}{charge}"
+            for atom in atoms:
+                # The species is part of the key. Different elements at
+                # one position are a shared (mixed-occupancy) site -- Mg
+                # and Fe on the olivine M sites, say -- and each keeps its
+                # own row; keeping only the first exported the site
+                # under-occupied and the phase with the wrong composition.
+                #
+                # The same element twice at one position is one site.
+                # Usually two disorder components share that atom, each
+                # listing its part of the occupancy (P1 0.474 and P1'
+                # 0.526 at the centre of a disordered PF6), so the parts
+                # are added, capped at a full site, which also covers a
+                # file that simply repeats a row. Keeping the first part
+                # alone left the atom half missing.
+                pos_key = (round(atom['x'], 4), round(atom['y'], 4), round(atom['z'], 4),
+                           extract_element_charge(atom['type'])[0])
+                if pos_key in seen_positions:
+                    first = seen_positions[pos_key]
+                    first['occ'] = min(1.0, first['occ'] + atom['occ'])
+                    continue
+                atom = dict(atom)
+                seen_positions[pos_key] = atom
+                unique_atoms.append(atom)
+
+            shared_fields = {}
+            for atom in unique_atoms:
+                element, charge = extract_element_charge(atom['type'])
+                if not element:
+                    label_match = re.match(r'^([A-Z][a-z]*)', atom['label'])
+                    if label_match:
+                        element = label_match.group(1)
                     else:
-                        type_symbol = element
+                        element = 'X'
 
-                    if element not in element_counts:
-                        element_counts[element] = 0
-                    element_counts[element] += 1
-                    label = f"{element}{element_counts[element]}"
+                if charge:
+                    type_symbol = f"{element}{charge}"
+                else:
+                    type_symbol = element
 
-                    # Name the parameters after the site as written below, not
-                    # after the CIF's own label: the two need not agree, and a
-                    # reader matching "xO1_1" to "site O1" should not have to
-                    # know that.
-                    #
-                    # Species sharing a site share its coordinates: the second
-                    # one reuses the first one's fields, so a refinement moves
-                    # them together instead of pulling them apart.
-                    site_key = (round(atom['x'], 4), round(atom['y'], 4), round(atom['z'], 4))
-                    if site_key in shared_fields:
-                        x_str, y_str, z_str = shared_fields[site_key]
-                    else:
-                        x_str, y_str, z_str = coordinate_fields(atom, label)
-                        shared_fields[site_key] = (x_str, y_str, z_str)
+                if element not in element_counts:
+                    element_counts[element] = 0
+                element_counts[element] += 1
+                label = f"{element}{element_counts[element]}"
 
-                    site_lines.append(
-                        f"    site {label:<8} num_posns 0  x {x_str:<14} y {y_str:<14} z {z_str:<14} occ {type_symbol} {atom['occ']:.4f} beq 1"
-                    )
+                # Name the parameters after the site as written below, not
+                # after the CIF's own label: the two need not agree, and a
+                # reader matching "xO1_1" to "site O1" should not have to
+                # know that.
+                #
+                # Species sharing a site share its coordinates: the second
+                # one reuses the first one's fields, so a refinement moves
+                # them together instead of pulling them apart.
+                site_key = (round(atom['x'], 4), round(atom['y'], 4), round(atom['z'], 4))
+                if site_key in shared_fields:
+                    x_str, y_str, z_str = shared_fields[site_key]
+                else:
+                    x_str, y_str, z_str = coordinate_fields(atom, label)
+                    shared_fields[site_key] = (x_str, y_str, z_str)
 
-                # Parameters first: TOPAS resolves a name only once it has been
-                # declared, and the site lines below refer to these.
-                if rejected_rows:
-                    lines_out.append(
-                        "    'Rows of this CIF's atom-site loop that were not read as atoms:")
-                    for row in rejected_rows:
-                        lines_out.append(f"    '   {row}")
-                if prm_lines:
-                    lines_out.append(
-                        "    'Free positional parameters, one per degree of freedom the")
-                    lines_out.append(
-                        "    'space group actually leaves. Coordinates it pins are written")
-                    lines_out.append(
-                        "    'as constants and coordinates it ties are written as expressions,")
-                    lines_out.append(
-                        "    'so refining these cannot break the site symmetry.")
-                    lines_out.append(
-                        "    'Delete a \"!\" to let that coordinate refine.")
-                    lines_out.extend(prm_lines)
-                    lines_out.append("")
-                lines_out.extend(site_lines)
-            else:
-                lines_out.append("    site Atom1  num_posns 0  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1")
-                lines_out.append("    ' WARNING: No atoms could be extracted from CIF")
+                site_lines.append(
+                    f"    site {label:<8} num_posns 0  x {x_str:<14} y {y_str:<14} z {z_str:<14} occ {type_symbol} {atom['occ']:.4f} beq 1"
+                )
 
-            return "\n".join(lines_out)
+            # Parameters first: TOPAS resolves a name only once it has been
+            # declared, and the site lines below refer to these.
+            if rejected_rows:
+                lines_out.append(
+                    "    'Rows of this CIF's atom-site loop that were not read as atoms:")
+                for row in rejected_rows:
+                    lines_out.append(f"    '   {row}")
+            if prm_lines:
+                lines_out.append(
+                    "    'Free positional parameters, one per degree of freedom the")
+                lines_out.append(
+                    "    'space group actually leaves. Coordinates it pins are written")
+                lines_out.append(
+                    "    'as constants and coordinates it ties are written as expressions,")
+                lines_out.append(
+                    "    'so refining these cannot break the site symmetry.")
+                lines_out.append(
+                    "    'Delete a \"!\" to let that coordinate refine.")
+                lines_out.extend(prm_lines)
+                lines_out.append("")
+            lines_out.extend(site_lines)
+        else:
+            lines_out.append("    site Atom1  num_posns 0  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1")
+            lines_out.append("    ' WARNING: No atoms could be extracted from CIF")
 
-        except Exception as exc:
-            return (
-                f"STR(P1, \"Phase_{phase_id}\")\n"
-                f"    Cubic(lpa{phase_id} 5.000000)\n"
-                "    MVW(0, 0, 0)\n"
-                "\n"
-                "    site Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n"
-                f"    ' CIF conversion failed: {str(exc)[:100]}\n"
-            )
+        return "\n".join(lines_out)
+
+    except Exception as exc:
+        return (
+            f"STR(P1, \"Phase_{phase_id}\")\n"
+            f"    Cubic(lpa{phase_id} 5.000000)\n"
+            "    MVW(0, 0, 0)\n"
+            "\n"
+            "    site Atom1  x 0.000000 y 0.000000 z 0.000000 occ Atom 1.0000 beq 1\n"
+            f"    ' CIF conversion failed: {str(exc)[:100]}\n"
+        )
+
 
 def _parse_peak_string(s, dtype=np.float64):
     """Parse a comma-separated string of peak values (d-spacings or intensities) into a numpy array."""
@@ -1960,6 +1966,27 @@ def _pattern_similarity(lines_a, lines_b):
     cov_ab = _pattern_coverage(th2_a, i_a, th2_b, i_b)
     cov_ba = _pattern_coverage(th2_b, i_b, th2_a, i_a)
     return min(cov_ab, cov_ba)
+
+
+def _scaled_pattern_similarity(entry_a, entry_b, lam, max_scale, step=0.0005):
+    """_pattern_similarity of two candidates' patterns, the best over uniform
+    scalings of the second one's cell within +/- max_scale (fractional).
+
+    Two records of one phase -- measured at different temperatures, say --
+    differ by such a scaling and little else, while two polymorphs of one
+    formula differ in the pattern itself, which no scaling repairs.
+    """
+    lines_a = _cluster_top_lines(entry_a[0], entry_a[1], lam)
+    if lines_a is None:
+        return 0.0
+    d_b = np.asarray(entry_b[0], dtype=float)
+    i_b = np.asarray(entry_b[1], dtype=float)
+    best = 0.0
+    for s in np.arange(1.0 - max_scale, 1.0 + max_scale + step / 2.0, step):
+        lines_b = _cluster_top_lines(d_b * s, i_b, lam)
+        if lines_b is not None:
+            best = max(best, _pattern_similarity(lines_a, lines_b))
+    return best
 
 
 _SERIES_TOKEN_RE = re.compile(
@@ -2638,16 +2665,6 @@ class SearchMatchWorker(QThread):
             merged.append(item)
         return merged
 
-    def _coarse_score(self, th2, norm_i):
-        """The better of the two shortlisting scores, for callers that keep a
-        single list."""
-        best = self._coarse_score_tight(th2, norm_i)
-        if self._cs_admit is not None:
-            alt = self._coarse_score_scaled(th2, norm_i)
-            if alt is not None and (best is None or alt > best):
-                best = alt
-        return best
-
     def _coarse_score_scaled(self, th2, norm_i):
         """Shortlisting score under a freely-chosen uniform cell scaling: asks
         each of the candidate's strong lines which scaling would place it on an
@@ -3311,8 +3328,6 @@ class SearchMatchWorker(QThread):
 
     def _legacy_search(self, conn, db_pfx, exclude_blob=False):
         shortlist = self._new_shortlists()
-        total_scanned = 0
-        total_shortlisted = 0
         schema = self._resolve_schema(conn, db_pfx)
         if not schema['dvalue'] or not schema['intensity']:
             return []
@@ -3328,7 +3343,6 @@ class SearchMatchWorker(QThread):
         for step, row in enumerate(cur, start=1):
             if not self._is_running:
                 break
-            total_scanned += 1
             if step % 10000 == 0:
                 self.progress.emit(f"Legacy scan {db_pfx}: {step} rows processed, {len(shortlist)} shortlisted")
             cod_id = row[0]
@@ -3347,10 +3361,9 @@ class SearchMatchWorker(QThread):
                 continue
             th2_eval, i_eval = prepared
             display_name = f"{mineral} - {formula}" if mineral else formula
-            if self._shortlist_consider(
-                    shortlist, th2_eval, i_eval,
-                    (display_name, cod_id, db_d, db_i, th2_eval, i_eval)):
-                total_shortlisted += 1
+            self._shortlist_consider(
+                shortlist, th2_eval, i_eval,
+                (display_name, cod_id, db_d, db_i, th2_eval, i_eval))
         shortlisted = self._merged_shortlist(shortlist)
         if not shortlisted:
             return []
@@ -3682,42 +3695,20 @@ class TopasExportWorker(QThread):
     finished_export = pyqtSignal(dict, dict, str)  # 3 arguments: cif_data, ds, fdir
     error = pyqtSignal(str)
 
-    def __init__(self, phases, ds, fdir, db_paths=None, str_folders=None):
+    def __init__(self, phases, ds, fdir, db_paths=None):
         super().__init__()
         self.phases = phases
         self.ds = ds
         self.fdir = fdir
         self.db_paths = list(db_paths or [])
-        self.str_folders = list(str_folders or [])
         self._is_running = True
 
     def stop(self):
         self._is_running = False
 
-
-    def _find_str_file(self, cod_id, name):
-        """Find STR file in folders"""
-        if not self.str_folders:
-            return None
-
-        for folder in self.str_folders:
-            if not os.path.exists(folder):
-                continue
-
-            for f in os.listdir(folder):
-                if not f.lower().endswith('.str'):
-                    continue
-
-                if cod_id and str(cod_id) in f:
-                    return os.path.join(folder, f)
-                if name and name.replace(' ', '_') in f:
-                    return os.path.join(folder, f)
-        return None
-
     def run(self):
         try:
             cif_data = {}
-            str_files = {}
             total = max(1, len(self.phases))
             found_any = False
 
@@ -3733,24 +3724,6 @@ class TopasExportWorker(QThread):
 
                 txt = None
 
-                # Try STR file first
-                str_path = self._find_str_file(codid, name)
-                if str_path:
-                    try:
-                        with open(str_path, 'r', encoding='utf-8', errors='ignore') as f:
-                            txt = f.read()
-                        if 'space_group' in txt.lower() and 'site' in txt.lower():
-                            # Handed on with the CIFs: only cif_data reaches
-                            # _on_topas_done, and a structure recorded
-                            # anywhere else was dropped there and exported as
-                            # the placeholder written for a missing CIF.
-                            str_files[str(codid) if codid else name] = str_path
-                            cif_data[str(codid) if codid else name] = txt
-                            found_any = True
-                            continue
-                    except Exception:
-                        pass
-
                 # Try local DB
                 if codid:
                     txt = load_cif_from_local_dbs(self.db_paths, codid)
@@ -3764,7 +3737,7 @@ class TopasExportWorker(QThread):
                     found_any = True
 
             if not found_any:
-                self.error.emit('No CIF or STR files found for the confirmed phases.')
+                self.error.emit('No CIF found for the confirmed phases.')
                 return
 
             # Emit with 3 arguments: cif_data, ds, fdir
@@ -4006,7 +3979,7 @@ class LocalCIFBuilderWorker(QThread):
                     if mm:
                         mineral = mm.group(1).strip().strip("'\"")[:120]
                     c.execute("INSERT INTO id (chemical_formula, mineralname, cif) VALUES (?, ?, ?)",
-                              (formula, mineral, cif_txt))
+                              (formula, mineral, compact_cif(cif_txt)))
                     added += 1
                 conn.commit()
             finally:
@@ -4869,6 +4842,8 @@ class CODIncrementalUpdaterWorker(QThread):
         cur.execute("SELECT 1 FROM id WHERE id = ?", (cod_id,))
         if cur.fetchone():
             return False
+        if cif_txt:
+            cif_txt = compact_cif(cif_txt)
 
         # Insert with has_pattern = 1 (this entry has XRPD pattern)
         cur.execute("""
@@ -5773,12 +5748,6 @@ class XRDOriginPro(QMainWindow):
         if isinstance(self.db_paths, str):
             self.db_paths = [self.db_paths]
         self.db_paths = [p for p in self.db_paths if os.path.exists(p)]
-
-        # STR folders
-        self.str_folders = self.settings.value("str_folders", [])
-        if isinstance(self.str_folders, str):
-            self.str_folders = [self.str_folders]
-        self.str_folders = [p for p in self.str_folders if os.path.exists(p)]
 
         # Initialize worker references
         self.cif_worker = None
@@ -7015,12 +6984,6 @@ class XRDOriginPro(QMainWindow):
         self.spin_leg_y.setValue(0.98)
         self.spin_leg_y.valueChanged.connect(self.update_plot_keep_zoom)
 
-        self.spin_leg_width = QDoubleSpinBox()
-        self.spin_leg_width.setRange(0.10, 0.80)
-        self.spin_leg_width.setSingleStep(0.02)
-        self.spin_leg_width.setValue(0.22)
-        self.spin_leg_width.valueChanged.connect(self.update_plot_keep_zoom)
-
         self.spin_leg_ncol = QSpinBox()
         self.spin_leg_ncol.setRange(1, 8)
         self.spin_leg_ncol.setValue(1)
@@ -7039,7 +7002,6 @@ class XRDOriginPro(QMainWindow):
         leg_f.addRow("Legend Mode:", self.combo_leg_mode)
         leg_f.addRow("Anchor X:", self.spin_leg_x)
         leg_f.addRow("Anchor Y:", self.spin_leg_y)
-        leg_f.addRow("Inset Width:", self.spin_leg_width)
         leg_f.addRow("Columns:", self.spin_leg_ncol)
         leg_f.addRow("", self.check_leg_frame)
         leg_f.addRow("", self.check_drag_leg)
@@ -7441,14 +7403,9 @@ class XRDOriginPro(QMainWindow):
         rb_g = QGroupBox("3D Molecule Importer (MarvinSketch / XYZ)")
         rb_f = QFormLayout()
 
-        self.btn_load_mol = QPushButton("Load 3D Molecule (.xyz, .pdb)")
+        self.btn_load_mol = QPushButton("Load 3D Molecule (.xyz, .pdb, .mol)")
         self.btn_load_mol.setStyleSheet("background-color: #3F51B5; color: white; font-weight: bold; height: 35px;")
         self.btn_load_mol.clicked.connect(self.load_molecule_rb)
-
-        self.spin_bond_tol = QDoubleSpinBox()
-        self.spin_bond_tol.setRange(0.5, 3.0)
-        self.spin_bond_tol.setValue(1.8)
-        self.spin_bond_tol.setSingleStep(0.1)
 
         self.text_rb_out = QPlainTextEdit()
         self.text_rb_out.setReadOnly(True)
@@ -7456,7 +7413,6 @@ class XRDOriginPro(QMainWindow):
             "font-family: Monaco, Menlo, Consolas, 'Courier New', monospace; background-color: #2b2b2b; color: #a9b7c6; font-size: 12px;")
 
         rb_f.addRow(self.btn_load_mol)
-        rb_f.addRow("Max Bond Distance Cutoff (Å):", self.spin_bond_tol)
 
         lbl_rb_tip = QLabel(
             "<i>Tip: Export your 3D models from MarvinSketch as .xyz. The generated script strictly applies 'restraint' penalties for TOPAS v7.</i>")
@@ -7532,7 +7488,7 @@ class XRDOriginPro(QMainWindow):
         self.fig_kin = plt.figure(layout="constrained")
         self.fig_kin.patch.set_facecolor('white')
         self.canvas_kin = FigureCanvas(self.fig_kin)
-        self.ax_kin1 = self.fig_kin.add_subplot(111)
+        self.fig_kin.add_subplot(111)
         self.toolbar_kin = NavigationToolbar(self.canvas_kin, self)
         lp4.addWidget(self.toolbar_kin)
         lp4.addWidget(self.canvas_kin)
@@ -7610,10 +7566,6 @@ class XRDOriginPro(QMainWindow):
         db_text = ""
         if valid_dbs:
             db_text = f"Loaded DBs ({len(valid_dbs)}): " + " | ".join(valid_dbs)
-
-        if self.str_folders:
-            str_text = " | STR: " + " | ".join([os.path.basename(f) for f in self.str_folders])
-            db_text = db_text + str_text if db_text else str_text
 
         if db_text:
             self.lbl_dbs.setText(db_text)
@@ -8550,21 +8502,69 @@ class XRDOriginPro(QMainWindow):
         self.plot_tabs.setCurrentIndex(index)
 
     def remove_data(self):
-        """Remove selected dataset."""
+        """Remove the selected dataset and what belongs to it alone.
+
+        Confirmed phases, their RIR rows and fitted peaks each belong to one
+        dataset. This used to go through clear_confirmed(), which with nothing
+        selected in the confirmed list discarded the phases of every dataset,
+        and with a phase selected there removed that phase instead, whichever
+        dataset it was confirmed on; the RIR and Williamson-Hall tables were
+        emptied whatever was removed, while the removed dataset's own fits
+        stayed in the fit table.
+        """
         current_row = self.table.currentRow()
-        if current_row >= 0:
-            self.datasets.pop(current_row)
-            self.table.removeRow(current_row)
-            self.clear_confirmed()
+        if current_row < 0:
+            return
+
+        def selected(combo):
+            idx = combo.currentIndex()
+            return self.datasets[idx] if 0 <= idx < len(self.datasets) else None
+
+        searched, micro = selected(self.combo_search_ds), selected(self.combo_micro_ds)
+        ds = self.datasets.pop(current_row)
+        self.table.removeRow(current_row)
+        if len(self.datasets) == 0:
+            self.clear_all_workspace()
+            return
+        # Matched on the id() of the dataset object; dropped here so that a
+        # later dataset reusing that id cannot inherit them.
+        gone = {p["name"] for p in self.confirmed_phases if p.get("dataset_id") == id(ds)}
+        if gone:
+            self.confirmed_phases = [p for p in self.confirmed_phases if p["name"] not in gone]
+            for r in range(self.list_confirmed.count() - 1, -1, -1):
+                it = self.list_confirmed.item(r)
+                if (it.data(Qt.ItemDataRole.UserRole) or it.text()) in gone:
+                    self.list_confirmed.takeItem(r)
+            for r in range(self.table_rir.rowCount() - 1, -1, -1):
+                it = self.table_rir.item(r, 0)
+                if it is not None and it.data(Qt.ItemDataRole.UserRole) in gone:
+                    self.table_rir.removeRow(r)
+            self.calculate_rir()
+        for r in range(self.table_fits.rowCount() - 1, -1, -1):
+            it = self.table_fits.item(r, 7)
+            if it is not None and it.text() == ds.get("label"):
+                self.table_fits.removeRow(r)
+        # The extracted peaks and search results belong to the dataset being
+        # searched: gone with it, kept (and it kept selected) otherwise.
+        if searched is ds:
             self.table_extracted_peaks.setRowCount(0)
-            self.table_rir.setRowCount(0)
+            self.table_matches.setRowCount(0)
+            self.clear_peak_overlay()
+        # Likewise the Williamson-Hall analysis, of the dataset chosen for it.
+        if micro is ds:
             self.table_micro.setRowCount(0)
-            self.update_combo_search()
-            self.update_plot()
-            if len(self.datasets) == 0:
-                self.clear_all_workspace()
-            else:
-                self.refresh_derived_plots()
+            self._wh_report = None
+            self.ax_wh.clear()
+            self.canvas_wh.draw_idle()
+        self.update_combo_search()
+        for combo, keep in ((self.combo_search_ds, searched), (self.combo_micro_ds, micro)):
+            idx = next((k for k, d in enumerate(self.datasets) if d is keep), None)
+            if idx is not None:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+        self.update_plot()
+        self.refresh_derived_plots()
 
     def _refresh_phase_label_color_button(self):
         """Show the chosen fill on the button itself, so the current colour is
@@ -9267,14 +9267,38 @@ class XRDOriginPro(QMainWindow):
             ds["x"] = ds["x"] - shift
             if "bg_anchors" in ds:
                 ds["bg_anchors"] = [(x - shift, y) for x, y in ds["bg_anchors"]]
-            if "peak_x_vals" in ds:
-                ds["peak_x_vals"] = set(x - shift for x in ds["peak_x_vals"])
-            if "fits" in ds:
-                for f in ds["fits"]:
-                    f["x0"] = f["x0"] - shift
+            # Kept so that Restore Original Data can move the peaks and fits
+            # back with the data; they are not recomputed from it.
+            ds["zero_shift"] = ds.get("zero_shift", 0.0) + shift
+            self._shift_peaks_and_fits(ds, -shift)
             if "current_bg_line" in ds:
                 del ds["current_bg_line"]
+        self.recalc_scherrer()
         self.update_plot_keep_zoom()
+
+    def _shift_peaks_and_fits(self, ds, delta):
+        """Move a dataset's marked peaks and fitted profiles by `delta` in 2θ,
+        and the positions the fit table shows for them with them.
+
+        The table's position column is also the key its rows are found by
+        (see recalc_scherrer and the fit-deletion paths), so a fit moved
+        without its row could no longer be updated or deleted from the plot.
+        """
+        if "peak_x_vals" in ds:
+            ds["peak_x_vals"] = set(x + delta for x in ds["peak_x_vals"])
+        moved = {}
+        for f in ds.get("fits", []):
+            old = f"{f['x0']:.4f}"
+            f["x0"] = f["x0"] + delta
+            moved[old] = f"{f['x0']:.4f}"
+        if not moved:
+            return
+        for r in range(self.table_fits.rowCount()):
+            it_x0, it_ds = self.table_fits.item(r, 0), self.table_fits.item(r, 7)
+            if it_x0 is not None and it_ds is not None and it_ds.text() == ds.get("label"):
+                new = moved.get(it_x0.text())
+                if new is not None:
+                    it_x0.setText(new)
 
     def apply_crop(self):
         """Crop data to specified 2θ range."""
@@ -9319,6 +9343,12 @@ class XRDOriginPro(QMainWindow):
                 ds["y"] = np.copy(ds["y_orig"])
             if "x_orig" in ds:
                 ds["x"] = np.copy(ds["x_orig"])
+            # The peaks and fits were moved with a zero shift that has just
+            # been undone; they go back with the data, or they would sit off
+            # the reflections they were placed on by the size of the shift.
+            zero_shift = ds.pop("zero_shift", 0.0)
+            if zero_shift:
+                self._shift_peaks_and_fits(ds, zero_shift)
             # The doublet is back with the raw counts, and with it the
             # radiation the data were loaded with (see apply_ka2_stripping).
             ds.pop("ka2_stripped", None)
@@ -9333,6 +9363,7 @@ class XRDOriginPro(QMainWindow):
                 ds["bg_anchors"].clear()
             if "current_bg_line" in ds:
                 del ds["current_bg_line"]
+        self.recalc_scherrer()
         self._on_file_table_selection_changed()
         self.check_apply_bg.setChecked(False)
         self._keep_zoom = False
@@ -10211,7 +10242,6 @@ class XRDOriginPro(QMainWindow):
             return [False] * len(peaks_data)
         lam = self._ds_lambda(ds)
         tol = self.spin_2th_tol.value()
-        lam_half = lam / 2.0
         candidate_th2_lists = []
         for phase in relevant:
             # The complete reflection list, not the stored pattern's strong
@@ -10325,12 +10355,16 @@ class XRDOriginPro(QMainWindow):
 
         set_busy_cursor()
         self._show_status(f"Downloading XRD Pro {version}...")
+        # Written under a temporary name and renamed only once complete: an
+        # interrupted download used to be left at the chosen name, a
+        # truncated archive indistinguishable from the real one.
+        partial = target + ".part"
         try:
             with requests.get(asset_url, timeout=60, stream=True) as r:
                 r.raise_for_status()
                 total = int(r.headers.get("content-length") or 0)
                 written = 0
-                with open(target, "wb") as fh:
+                with open(partial, "wb") as fh:
                     for chunk in r.iter_content(chunk_size=1 << 20):
                         if not chunk:
                             continue
@@ -10341,7 +10375,14 @@ class XRDOriginPro(QMainWindow):
                                 f"Downloading XRD Pro {version}: {100 * written // total}%"
                             )
                         QApplication.processEvents()
+                if total and written < total:
+                    raise IOError(f"the connection closed after {written:,} of {total:,} bytes")
+            os.replace(partial, target)
         except Exception as e:
+            try:
+                os.remove(partial)
+            except OSError:
+                pass
             restore_busy_cursor()
             self._show_status("Update download failed.", 5000)
             QMessageBox.warning(self, "Download Failed", f"Could not download the update:\n\n{e}")
@@ -10788,8 +10829,8 @@ class XRDOriginPro(QMainWindow):
     def _start_hkl_lookup(self, cod_id):
         """Kick off a background HklLookupWorker for a newly confirmed phase,
         so its reference ticks can show hkl/2θ/d on hover once ready. Silently
-        does nothing without a cod_id (e.g. a phase added from a local .str
-        file with no COD identifier) -- hover just won't have hkl for that one."""
+        does nothing without a cod_id -- hover just won't have hkl for that
+        phase."""
         if not cod_id:
             return False
         if not hasattr(self, '_hkl_workers'):
@@ -10969,56 +11010,21 @@ class XRDOriginPro(QMainWindow):
     @staticmethod
     def _result_base_formula(name):
         """The formula part of a search-result name: no database prefix like
-        "[STA] ", no " [ID 9008081]" suffix, no mineral name, no parentheses."""
+        "[STA] ", no " [ID 9008081]" suffix, no mineral name, and no
+        parenthesised note after it. A group inside the formula stays: it
+        used to be removed too, so Ca(OH)2 and Ca(NO3)2 both read "Ca2", and
+        confirming one removed the other from the results."""
         base = re.sub(r'^\[[A-Z]+\]\s*', '', name)
         base = re.sub(r'\s*\[ID\s+\d+[^\]]*\]', '', base)
         if " - " in base:
             base = base.split(" - ")[-1]
-        base = re.sub(r'\s*\([^)]*\)', '', base)
+        base = re.sub(r'\s+\([^)]*\)', '', base)
         return base.strip()
 
     @staticmethod
     def _cif_loop_column(cif_txt, tag):
-        """Every value of one looped CIF item, as strings ([] if absent).
-
-        Deliberately small: enough for the atom-site loops of COD entries,
-        which is all it is used for. Quoted values are kept whole; a
-        semicolon text field counts as one value."""
-        tag = tag.lower()
-        lines = cif_txt.splitlines()
-        i = 0
-        while i < len(lines):
-            if lines[i].strip().lower() != "loop_":
-                i += 1
-                continue
-            tags, j = [], i + 1
-            while j < len(lines) and lines[j].strip().startswith("_"):
-                tags.append(lines[j].strip().split()[0].lower())
-                j += 1
-            values = []
-            while j < len(lines):
-                s = lines[j].strip()
-                if s.startswith(";"):
-                    j += 1
-                    while j < len(lines) and not lines[j].startswith(";"):
-                        j += 1
-                    values.append("?")
-                    j += 1
-                    continue
-                if not s or s.startswith("#"):
-                    j += 1
-                    continue
-                if s.startswith("_") or s.lower().startswith(("loop_", "data_")):
-                    break
-                try:
-                    values.extend(shlex.split(s, posix=True))
-                except ValueError:
-                    values.extend(s.split())
-                j += 1
-            if tag in tags:
-                return values[tags.index(tag)::len(tags)]
-            i = j
-        return []
+        """Every value of one looped CIF item, as strings ([] if absent)."""
+        return cif_loop_table(cif_txt, tag).get(tag.lower(), [])
 
     @classmethod
     def _cif_structure_quality(cls, cif_txt):
@@ -11204,6 +11210,10 @@ class XRDOriginPro(QMainWindow):
         lam = self._ds_lambda(self.datasets[search_idx] if 0 <= search_idx < len(self.datasets) else None)
         confirmed_entry = self.search_results_memory.get(phase_name)
         confirmed_lines = _cluster_top_lines(confirmed_entry[0], confirmed_entry[1], lam) if confirmed_entry else None
+        # Cell scaling allowed when asking whether a record of the same
+        # composition is the same phase: the search's own allowance, and at
+        # least enough for the spread between room-temperature records.
+        max_scale = max(self.spin_cell_scale.value() / 100.0, 0.005)
 
         # Collect rows to remove
         rows_to_remove = []
@@ -11217,34 +11227,36 @@ class XRDOriginPro(QMainWindow):
             if current_name in confirmed_names:
                 continue
 
-            # Check if this is a similar phase
-            current_base = self._result_base_formula(current_name)
+            row_entry = self.search_results_memory.get(current_name)
+            if confirmed_entry is None or row_entry is None:
+                continue
 
-            # Only remove if the base names are identical
-            if current_base.lower() == base_name.lower():
-                rows_to_remove.append(r)
-            # Also check if they are different entries of the same mineral,
-            # written with a different element order/notation. Requires the
-            # element SETS to match exactly (not just overlap by >=2, which
-            # used to remove chemically distinct candidates that merely share
-            # two elements -- e.g. confirming CaTiO3 would delete MgTiO3 from
-            # the results, since both share {Ti, O}). This still can't tell
-            # apart two compounds built from the exact same elements in a
-            # different ratio (e.g. Fe2O3 vs Fe3O4), which would need real
-            # stoichiometric parsing rather than a set of element symbols.
-            elif len(current_base) > 3 and len(base_name) > 3:
+            # Another record of the same composition -- the same formula, or
+            # the same elements written in another order or notation -- goes
+            # only when its pattern is the confirmed one's up to a uniform
+            # cell scaling, i.e. when it is the same phase. Composition alone
+            # used to be enough, which removed every polymorph with it:
+            # confirming rutile took anatase and brookite out of the list,
+            # calcite took aragonite, in exactly the mixtures where both are
+            # present. (The element sets must match exactly, not merely
+            # overlap: sharing {Ti, O} does not make MgTiO3 a record of
+            # CaTiO3.)
+            current_base = self._result_base_formula(current_name)
+            same_composition = current_base.lower() == base_name.lower()
+            if not same_composition and len(current_base) > 3 and len(base_name) > 3:
                 current_elements = set(re.findall(r'[A-Z][a-z]*', current_base))
                 base_elements = set(re.findall(r'[A-Z][a-z]*', base_name))
-                if len(base_elements) >= 2 and current_elements == base_elements:
+                same_composition = len(base_elements) >= 2 and current_elements == base_elements
+            if same_composition:
+                if _scaled_pattern_similarity(confirmed_entry, row_entry, lam,
+                                              max_scale) >= CLUSTER_SIMILARITY_THRESHOLD:
                     rows_to_remove.append(r)
-                    continue
+                continue
 
             if confirmed_lines is not None:
-                row_entry = self.search_results_memory.get(current_name)
-                if row_entry is not None:
-                    row_lines = _cluster_top_lines(row_entry[0], row_entry[1], lam)
-                    if row_lines is not None and _pattern_similarity(confirmed_lines, row_lines) >= CLUSTER_SIMILARITY_THRESHOLD:
-                        rows_to_remove.append(r)
+                row_lines = _cluster_top_lines(row_entry[0], row_entry[1], lam)
+                if row_lines is not None and _pattern_similarity(confirmed_lines, row_lines) >= CLUSTER_SIMILARITY_THRESHOLD:
+                    rows_to_remove.append(r)
 
         # Remove rows from bottom to top to avoid index shifting
         for r in sorted(set(rows_to_remove), reverse=True):
@@ -11422,39 +11434,23 @@ class XRDOriginPro(QMainWindow):
         """
         found = {}
         try:
-            lines = cif_txt.splitlines()
-            for i, line in enumerate(lines):
-                if not line.strip().lower().startswith("loop_"):
-                    continue
-                tags, j = [], i + 1
-                while j < len(lines) and lines[j].strip().startswith("_"):
-                    tags.append(lines[j].strip().lower())
-                    j += 1
-                if not any("_atom_site_label" in t or "_atom_site_type_symbol" in t for t in tags):
-                    continue
-                b_i = next((k for k, t in enumerate(tags) if "_atom_site_b_iso_or_equiv" in t), None)
-                u_i = next((k for k, t in enumerate(tags) if "_atom_site_u_iso_or_equiv" in t), None)
-                s_i = next((k for k, t in enumerate(tags) if "_atom_site_type_symbol" in t), None)
-                if s_i is None:
-                    s_i = next((k for k, t in enumerate(tags) if "_atom_site_label" in t), None)
-                if s_i is None or (b_i is None and u_i is None):
-                    continue
-                while j < len(lines) and lines[j].strip() and not lines[j].strip().startswith(("_", "loop_", "#")):
-                    parts = lines[j].split()
-                    if len(parts) >= len(tags):
-                        sym = re.match(r"[A-Z][a-z]?", parts[s_i])
-                        raw = parts[b_i if b_i is not None else u_i].split("(")[0]
-                        try:
-                            val = float(raw)
-                        except ValueError:
-                            val = None
-                        if sym and val is not None:
-                            # U is the mean-square displacement; B = 8 pi^2 U.
-                            if b_i is None:
-                                val *= 8.0 * math.pi ** 2
-                            if 0.0 <= val < 8.0:
-                                found.setdefault(sym.group(0), val)
-                    j += 1
+            site = (cif_loop_table(cif_txt, "_atom_site_label")
+                    or cif_loop_table(cif_txt, "_atom_site_type_symbol"))
+            symbols = site.get("_atom_site_type_symbol") or site.get("_atom_site_label") or []
+            b_col = site.get("_atom_site_b_iso_or_equiv")
+            u_col = site.get("_atom_site_u_iso_or_equiv")
+            for text, raw in zip(symbols, b_col if b_col is not None else (u_col or [])):
+                sym = re.match(r"[A-Z][a-z]?", text)
+                try:
+                    val = float(raw.split("(")[0])
+                except ValueError:
+                    val = None
+                if sym and val is not None:
+                    # U is the mean-square displacement; B = 8 pi^2 U.
+                    if b_col is None:
+                        val *= 8.0 * math.pi ** 2
+                    if 0.0 <= val < 8.0:
+                        found.setdefault(sym.group(0), val)
             # An element whose sites carry only anisotropic parameters would
             # otherwise fall back to default_B although its entry reports its
             # displacements in full -- the 1990 corundum and 1991 rutile
@@ -11968,8 +11964,7 @@ class XRDOriginPro(QMainWindow):
             self.confirmed_phases,
             ds,
             f_dir,
-            db_paths=self.db_paths,
-            str_folders=self.str_folders
+            db_paths=self.db_paths
         )
 
         self._topas_worker.progress.connect(
@@ -12014,7 +12009,7 @@ class XRDOriginPro(QMainWindow):
                 # Header
                 f.write("'Input file for Rietveld Refinement\n")
                 f.write(f"'Created {dt.now().strftime('%d-%b-%Y')} by XRD Pro\n")
-                f.write(f"'Phases found: "
+                f.write("'Phases found: "
                         + ', '.join(self._topas_phase_label(p) or p['name']
                                     for p in self.confirmed_phases) + "\n")
                 f.write("r_wp 0\nr_exp 0\nr_p 0\n")
@@ -12158,17 +12153,10 @@ class XRDOriginPro(QMainWindow):
                     # Qt reports no change for an unchanged edit.
                     str_label = self._topas_phase_label(ph) or None
 
-                    cif_text = (cif_data.get(cid, "") or cif_data.get(str(cid), "")
-                                or cif_data.get(name, ""))
+                    cif_text = cif_data.get(cid, "") or cif_data.get(str(cid), "")
                     is_cif = bool(cif_text) and 'data_' in cif_text[:2000]
 
-                    if cif_text and not is_cif:
-                        # A TOPAS structure the user keeps in an STR folder
-                        # (see TopasExportWorker._find_str_file) is already in
-                        # TOPAS syntax, so it goes in as it is.
-                        f.write(f"'Structural information from a local STR file ({name})\n")
-                        f.write(cif_text.rstrip() + "\n\n")
-                    elif is_cif:
+                    if is_cif:
                         try:
                             str_content = parse_cif_for_topas(cif_text, i, phase_name=str_label)
                             f.write(f"'Structural information from {cid}.cif\n")
@@ -13085,12 +13073,17 @@ class XRDOriginPro(QMainWindow):
         # with the first scan unchecked, that one is not even on the plot, and
         # anything outside its range is filled with zeros.
         common_x = visible[0][1]["current_x_plot"]
+        # current_y_plot carries the main plot's waterfall offset, i times
+        # the Offset setting, which is no part of the intensity: left in, it
+        # raised each scan's colour by its position in the list and flattened
+        # every normalised row.
+        offset = self.spin_offset.value()
 
         rows = []
         for i, ds in enumerate(self.datasets):
             if not self.is_visible(i):
                 continue
-            x_data, y_data = ds["current_x_plot"], ds["current_y_plot"]
+            x_data, y_data = ds["current_x_plot"], ds["current_y_plot"] - i * offset
             f_interp = interp1d(x_data, y_data, bounds_error=False, fill_value=0)
             z_row = f_interp(common_x)
             if normalize:
@@ -13157,8 +13150,24 @@ class XRDOriginPro(QMainWindow):
         """Handle click on in-situ plot to select kinetic targets."""
         if event.inaxes is None or self.toolbar_insitu.mode != "":
             return
+        # A 3D axes reports projected screen coordinates, not data, so a
+        # click there names no angle.
+        if getattr(event.inaxes, "name", "") == "3d" or event.xdata is None:
+            return
         if event.button == 1:
-            clicked_2th = round(event.xdata, 2)
+            # The map is drawn on the main plot's x axis, which may be d or
+            # 1/Q; the targets are angles. Converted with the wavelength of
+            # the first visible scan, whose axis the map is drawn on.
+            x = float(event.xdata)
+            x_mode = self.combo_xaxis.currentText()
+            if "2θ" not in x_mode:
+                ref = next((ds for i, ds in enumerate(self.datasets) if self.is_visible(i)), None)
+                lam = self._ds_lambda(ref)
+                s = lam / (2.0 * x) if "d" in x_mode else lam / (4.0 * np.pi * x)
+                if x <= 0 or not 0.0 < s < 1.0:
+                    return
+                x = 2.0 * np.degrees(np.arcsin(s))
+            clicked_2th = round(x, 2)
             if not self.chk_kin1.isChecked():
                 self.chk_kin1.setChecked(True)
                 self.spin_kin_t1.setValue(clicked_2th)
@@ -14790,15 +14799,20 @@ class XRDOriginPro(QMainWindow):
             return
         f, _ = QFileDialog.getSaveFileName(self, "Export Plot", "xrd_plot.png", "PNG (*.png);;PDF (*.pdf);;SVG (*.svg)")
         if f:
+            orig_size = self.figure.get_size_inches()
             try:
-                orig_size = self.figure.get_size_inches()
                 self.figure.set_size_inches(self.spin_fig_w.value() / 25.4, self.spin_fig_h.value() / 25.4)
                 self.figure.savefig(f, dpi=600)
-                self.figure.set_size_inches(orig_size)
-                self.canvas.draw_idle()
-                QMessageBox.information(self, "Success", "Plot exported successfully at 600 DPI.")
             except Exception as e:
                 QMessageBox.warning(self, "Error", f"Export failed:\n{e}")
+                return
+            finally:
+                # Back to the window's size whether or not the file was
+                # written; a failed save used to leave the on-screen plot
+                # drawn at the export size.
+                self.figure.set_size_inches(orig_size)
+                self.canvas.draw_idle()
+            QMessageBox.information(self, "Success", "Plot exported successfully at 600 DPI.")
 
     @staticmethod
     def _html_to_plain(text):
@@ -14881,6 +14895,32 @@ class XRDOriginPro(QMainWindow):
             pdf.savefig(page)
             plt.close(page)
 
+    def _report_radiation_text(self):
+        """The radiation line of the PDF report.
+
+        Radiation is recorded per dataset, and this used to print the Tab 1
+        selector instead -- which shows whichever file happens to be selected
+        -- so a report on data from two sources named one of them for both.
+        One line when every dataset shares a source, otherwise one per
+        source with the datasets measured with it; a user-defined wavelength
+        is given as a number.
+        """
+        groups = {}
+        for ds in self.datasets:
+            text = self._ds_radiation_text(ds)
+            if "Å" not in text:
+                text = f"{text} ({self._ds_lambda(ds):.5f} Å)"
+            groups.setdefault(text, []).append(ds.get("label", ""))
+        if len(groups) <= 1:
+            return f"Radiation: {next(iter(groups), self.combo_rad.currentText())}"
+        lines = []
+        for text, labels in groups.items():
+            names = ", ".join(labels[:3])
+            if len(labels) > 3:
+                names += f" and {len(labels) - 3} more"
+            lines.append(f"{text}: {names}")
+        return "Radiation:\n" + "\n".join(lines)
+
     def export_pdf_report(self):
         """Generate a full PDF report with all plots and tables."""
         if not self.datasets:
@@ -14903,12 +14943,14 @@ class XRDOriginPro(QMainWindow):
                         continue
                     orig = fig.get_size_inches()
                     fig.set_size_inches(s_w, s_h)
-                    pdf.savefig(fig, dpi=300, bbox_inches='tight')
-                    fig.set_size_inches(orig)
+                    try:
+                        pdf.savefig(fig, dpi=300, bbox_inches='tight')
+                    finally:
+                        fig.set_size_inches(orig)
                 fig_tab, (ax1, ax2) = plt.subplots(2, 1, figsize=(8.27, 11.69))
                 ax1.axis('off')
                 ax2.axis('off')
-                ax1.text(0.5, 1.0, f"XRD Analysis Report\n\nDate: {dt.now().strftime('%Y-%m-%d %H:%M')}\nRadiation: {self.combo_rad.currentText()}", fontsize=14, fontweight='bold', ha='center', va='top')
+                ax1.text(0.5, 1.0, f"XRD Analysis Report\n\nDate: {dt.now().strftime('%Y-%m-%d %H:%M')}\n{self._report_radiation_text()}", fontsize=14, fontweight='bold', ha='center', va='top')
                 if self.table_rir.rowCount() > 0:
                     ax1.text(0.5, 0.8, "Semi-Quantitative Analysis (RIR)", fontsize=12, fontweight='bold', ha='center')
                     tab1 = ax1.table(cellText=[[self.table_rir.item(r, c).text() if self.table_rir.item(r, c) else "" for c in range(4)] for r in range(self.table_rir.rowCount())], colLabels=["Phase Name", "Intensity (I)", "RIR Value", "Weight (Wt%)"], loc='center', bbox=[0.0, 0.2, 1.0, 0.5])
@@ -15521,14 +15563,40 @@ class XRDOriginPro(QMainWindow):
         self.db_progress.setValue(int((current / total) * 100))
 
     def on_cif_build_finished(self, added, msg):
-        """Handle CIF build completion."""
+        """Handle CIF build completion.
+
+        The build stores the structures only. Search-match reads the pattern
+        computed from each, which the build does not make, so a new database
+        returned no candidates at all while the message said it was ready to
+        use; the patterns are offered here, straight away."""
+        db_path = getattr(self.cif_worker, "db_path", None)
         self.btn_build_local_cifs.setText("Build DB from Local CIF Folder (CSD/ICSD)")
         self.btn_build_local_cifs.setStyleSheet("background-color: #3F51B5; color: white; font-weight: bold; height: 40px;")
         self.btn_build_local_cifs.setEnabled(True)
         self.btn_abort_sync.setEnabled(False)
         self.db_progress.setValue(0)
         self.cif_worker = None
-        QMessageBox.information(self, "Database Built!", f"Successfully compiled {added} structural files into the database.\n\nYou can now load this database in the 'Phase ID & Quant' tab.")
+        if not added or not db_path:
+            QMessageBox.information(self, "Database Built", msg)
+            return
+        answer = QMessageBox.question(
+            self, "Database Built",
+            f"{added} structures were stored in {os.path.basename(db_path)}.\n\n"
+            "Search-match needs the diffraction pattern computed from each of them, "
+            "which is the next step. Load the database and compute the patterns now?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if answer != QMessageBox.StandardButton.Yes:
+            QMessageBox.information(
+                self, "Database Built",
+                "Load it with Add Database and run Enrich Current DB with XRPD Patterns "
+                "before searching it: until then it has no patterns to match.")
+            return
+        if db_path not in self.db_paths:
+            self.db_paths.append(db_path)
+            self.settings.setValue("db_paths", self.db_paths)
+            self.update_db_labels(silent=True)
+        self._start_enrichment(db_path)
 
     def on_cif_build_error(self, err_msg):
         """Handle CIF build error."""
@@ -15568,7 +15636,11 @@ class XRDOriginPro(QMainWindow):
                                           2000, 0, 1000000, 1)
         if not ok:
             return
+        self._start_enrichment(db_path, overwrite, maxrows)
 
+    def _start_enrichment(self, db_path, overwrite=False, maxrows=0):
+        """Compute and store the XRPD pattern of every entry of `db_path`
+        that lacks one (every entry, with `overwrite`), in the background."""
         self.btn_enrich_current_db.setEnabled(False)
         self.btn_build_local_cifs.setEnabled(False)
         self.btn_abort_sync.setEnabled(True)
@@ -15986,7 +16058,7 @@ if __name__ == "__main__":
     # process's life. Windows has no such module/concept, hence the guard.
     try:
         import resource
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        _soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
     except Exception:
         pass
