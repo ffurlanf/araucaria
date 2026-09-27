@@ -62,11 +62,15 @@ The table then reads:
 
 | phase | intensity | RIR | weight |
 |---|---|---|---|
-| Al₂O₃ | 667.8 | **1.012** | 35.90% |
-| Rutile — TiO₂ | 2027.4 | 3.616 | 30.50% |
-| Halite — NaCl | 2958.5 | 4.789 | 33.61% |
+| Al₂O₃ | 668.4 | **1.012** | 35.90% |
+| Rutile — TiO₂ | 2030.9 | 3.616 | 30.53% |
+| NaCl (COD 4300180) | 2958.7 | 4.789 | 33.58% |
 
-against 33.3% each by preparation.
+against 33.3% each by preparation. The halite row is COD 4300180 although
+you confirmed the one listed as Halite — NaCl: it is the best-determined NaCl
+entry in the results, and **Confirm the best-determined entry of that phase**
+took it instead (see [tutorial 1](01-phase-identification.md)). Both carry the
+same structure, and the RIR is the same, 4.789.
 
 ### Step 3 — Use the built-in check
 
@@ -122,7 +126,7 @@ your data file — here `X_Rietveld.inp`, 109 lines.
 The file and the refinement shown below were made before the program began
 confirming the best-determined entry of each phase, when rutile and halite
 came from COD 9007432 and 9008678; an export made now names 9004141 and
-9003308 instead. To reproduce the steps below exactly, untick **Confirm the
+4300180 instead. To reproduce the steps below exactly, untick **Confirm the
 best-determined entry of that phase** before confirming.
 
 A message confirms it, and says something worth reading:
@@ -238,41 +242,46 @@ export is valid input, not that the refinement is finished.
 
 ### Step 8 — Work it up, then compare
 
-Released properly — zero point, cell parameters, a refined sample length in the
-axial convolution, background — the same file reaches:
+The refinement reported in the paper was worked up from an export of the same
+three phases, from COD 9007498 (corundum), 9009083 (rutile) and 9003308
+(halite). Released in stages — background, scale, zero point and cell
+parameters first, then the sample length in the axial convolution and an
+absorption correction for the transmission specimen, then displacement
+parameters, the rutile titanium occupancy, size and strain, and finally an
+order-8 spherical-harmonics texture correction on each phase — it reaches:
 
 ```
-r_wp 7.29    r_exp 5.82    gof 1.25    Durbin-Watson 0.67
+r_wp 6.51    r_exp 5.82    r_p 4.58    gof 1.12    Durbin-Watson 0.85
 ```
 
 with these cells and weights:
 
 | phase | refined cell (Å) | weight |
 |---|---|---|
-| Al₂O₃ | a 4.759064(25), c 12.992118(97) | 35.93 ± 0.18 % |
-| TiO₂ rutile | a 4.593753(30), c 2.958836(25) | 31.79 ± 0.19 % |
-| NaCl halite | a 5.641467(29) | 32.28 ± 0.25 % |
+| Al₂O₃ | a 4.758747(30), c 12.991268(103) | 35.20 ± 0.79 % |
+| TiO₂ rutile | a 4.593576(32), c 2.958587(27) | 34.74 ± 0.86 % |
+| NaCl halite | a 5.641129(35) | 30.07 ± 0.74 % |
 
 The cells land on their literature values to the fourth decimal — which is
 why, back in [tutorial 1](01-phase-identification.md), the search-match cell
 column asked almost nothing of the three phases, −0.01% to −0.03% — and the
-refined zero point is 0.0228(2)°.
+refined zero point is 0.0306(5)°.
 
 Now the comparison is worth making:
 
-| phase | prepared | RIR (Part A) | Rietveld (gof 1.25) |
+| phase | prepared | RIR (Part A) | Rietveld (gof 1.12) |
 |---|---|---|---|
-| Al₂O₃ | 33.3% | 35.90% | 35.93 ± 0.18% |
-| TiO₂ | 33.3% | 30.50% | 31.79 ± 0.19% |
-| NaCl | 33.3% | 33.61% | 32.28 ± 0.25% |
+| Al₂O₃ | 33.3% | 35.90% | 35.20 ± 0.79% |
+| TiO₂ | 33.3% | 30.53% | 34.74 ± 0.86% |
+| NaCl | 33.3% | 33.58% | 30.07 ± 0.74% |
 
-**The two-click RIR estimate agrees with the finished refinement to within 1.4
-points on every phase, and on corundum to 0.03.** Both say there is more
-corundum and less rutile than the 1:1:1 preparation implies.
-Two independent methods agreeing on the same departure from nominal is a
-stronger statement than either alone: it points at the specimen — preparation,
-microabsorption between a light and a heavy phase — rather than at the
-analysis.
+**Both routes land within 3.3 points of the prepared composition on every
+phase, and neither is the closer one throughout.** The refinement is nearer
+for corundum and rutile, the two-click RIR estimate for halite. Where they
+disagree most, rutile and halite, the phases differ most in how strongly they
+absorb and in how their crystallites pack and orient, which a single pattern
+cannot fully separate — the same effects that make the refinement's texture
+correction worth carrying.
 
 That is the calibration to carry away. RIR is not a poor substitute for
 Rietveld; on a well-identified mixture it is close enough to answer "is this

@@ -91,8 +91,11 @@ integrated area and refined position are plotted against temperature.
 ![Peak position and area against temperature](img/t05_peak_evolution.png)
 
 The dashed lines are position, the solid lines area. Both reflections move
-steadily to lower angle; neither loses significant area. That is the picture of
-two lattices expanding.
+steadily to lower angle. Corundum's area stays within 6% of its first value;
+halite's drifts down by about 10% up to 440 °C, as its atoms vibrate more with
+temperature, and scatters between 73% and 84% over the last three scans. Neither
+shows a step, in position or in area: that is the picture of two lattices
+expanding, not of a phase changing.
 
 ## Step 6 — Turn the shift into a number
 

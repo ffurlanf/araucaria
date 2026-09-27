@@ -48,7 +48,8 @@ all:
 Everything the microstructure analysis reports is what is left after that
 width is removed, so these three numbers are not a detail — they set the whole
 scale of the answer. The defaults shipped with the program came from a NIST Si
-standard on one particular instrument. **They are almost certainly not yours.**
+standard on one particular instrument, fitted on symmetric widths (Step 3
+explains). **They are almost certainly not yours.**
 
 Use **Fit U,V,W from a Standard...**, point it at a line-broadening standard
 measured on your own diffractometer, and let it fit. Watch the status line
@@ -87,8 +88,8 @@ Kα₂/Kα₁ ratio, its width and shape from its parent. A reflection costs the
 five parameters as before, and the width that comes out is the reflection's
 own.
 
-This is not cosmetic. Fitted as two free peaks instead, the widths come out
-like this:
+This is not cosmetic. Fitted as two free peaks instead, the full widths come
+out like this:
 
 | 2θ | free profiles | with the companion coupled | difference |
 |---|---|---|---|
@@ -116,6 +117,26 @@ wrong biases the size directly.
 If you would rather work on a stripped pattern, use **Apply Kα2 Stripping** in
 Tab 2 first; the program then sees no doublet and fits single profiles, as it
 should.
+
+**The peaks also lean, and that is the instrument too.** The fitted profile
+has its own width on each side of the maximum, and on a laboratory pattern the
+low-angle side is usually the wider one below 90° 2θ, most at the lowest
+angles — on the Al₂O₃/TiO₂/NaCl mixture of tutorial 1 by 29% of the full width
+at 25.6°, falling to 6% by 64°. That is axial divergence, with a share of
+specimen transparency — aberrations set by
+the slits and the specimen, not by the crystallites, whose broadening is
+symmetric. How far a pattern leans changes from one slit setting, holder or
+sample thickness to the next, so a standard measured one way and a sample
+another carry different amounts of it, and the full width then passes the
+difference off as size and strain. **Symmetric widths**, next to the
+subtraction model and on by default, measures every peak by its symmetric core
+— twice its narrower half-width — in the standard and the sample alike, which
+leaves that difference out. On four Si patterns from one diffractometer with
+different slits, it brings the widths of the settings together from 27–35%
+apart to within 9% over most of the range; analysed against a narrow-slit
+instrument function, a wide-slit Si pattern shows 450–520 nm crystallites from
+full widths and none from symmetric ones. Keep the option the same when you
+fit U, V, W from your standard and when you analyse the sample.
 
 ## Step 4 — Assign each peak to its phase
 

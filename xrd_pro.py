@@ -1783,6 +1783,42 @@ def pseudo_voigt(x, x0, I0, fwhm, eta, A=0.0):
     l = 1.0 / (1.0 + ((x - x0) / w) ** 2)
     return I0 * (eta * l + (1.0 - eta) * g)
 
+
+def symmetric_fwhm(fwhm, asym, sigma_fwhm=None, sigma_asym=None, cov_fwhm_asym=0.0):
+    """The width of a fitted profile's symmetric core -- twice its narrower
+    half-width, fwhm (1 - |A|) -- with its standard error (nan if unknown).
+
+    pseudo_voigt splits the width at the maximum: fwhm/2 (1 - A) below it and
+    fwhm/2 (1 + A) above it. The aberrations of a laboratory diffractometer
+    that are not symmetric -- axial divergence above all, and specimen
+    transparency -- all spread intensity to one side of the reflection,
+    towards low angle below 90 degrees 2theta, and they depend on the slits
+    and the specimen rather than on the sample's microstructure, whose size
+    and strain broadening is symmetric. The narrower half is the one they
+    leave (almost) alone, so twice it is the width of what the sample and the
+    symmetric part of the instrument do together.
+
+    Measured on four NIST Si patterns taken on one diffractometer with
+    different slit combinations: between 47 and 95 degrees the full widths
+    differ by 27-35% between settings at every reflection, the symmetric
+    widths by 1.5-9% at five of the six (17% at the sixth). Analysed against
+    the instrumental function of a narrow-slit setting, the two wide-slit
+    patterns show 0.017-0.019 degrees of excess full width -- apparent
+    crystallites of 450-520 nm, in a standard -- and no resolvable excess
+    symmetric width (mean -0.0003 and +0.0010 degrees).
+    """
+    a = abs(asym)
+    width = fwhm * (1.0 - a)
+    if sigma_fwhm is None or not np.isfinite(sigma_fwhm):
+        return width, float('nan')
+    sa = sigma_asym if sigma_asym is not None and np.isfinite(sigma_asym) else 0.0
+    cov = cov_fwhm_asym if cov_fwhm_asym is not None and np.isfinite(cov_fwhm_asym) else 0.0
+    sign = 1.0 if asym >= 0 else -1.0
+    # d(width)/d(fwhm) = 1 - |A|,  d(width)/dA = -fwhm sign(A)
+    var = ((1.0 - a) * sigma_fwhm) ** 2 + (fwhm * sa) ** 2 - 2.0 * (1.0 - a) * fwhm * sign * cov
+    return width, float(np.sqrt(max(var, 0.0)))
+
+
 def multi_pseudo_voigt(x, *params):
     y = np.zeros_like(x)
     n_peaks = (len(params) - 2) // 5
@@ -7156,19 +7192,19 @@ class XRDOriginPro(QMainWindow):
         self.spin_u = QDoubleSpinBox()
         self.spin_u.setRange(-10.0, 10.0)
         self.spin_u.setDecimals(6)
-        self.spin_u.setValue(0.003985)
+        self.spin_u.setValue(self.UVW_DEFAULT_SYMMETRIC[0])
         self.spin_u.setSingleStep(0.0001)
 
         self.spin_v = QDoubleSpinBox()
         self.spin_v.setRange(-10.0, 10.0)
         self.spin_v.setDecimals(6)
-        self.spin_v.setValue(-0.002134)
+        self.spin_v.setValue(self.UVW_DEFAULT_SYMMETRIC[1])
         self.spin_v.setSingleStep(0.0001)
 
         self.spin_w = QDoubleSpinBox()
         self.spin_w.setRange(-10.0, 10.0)
         self.spin_w.setDecimals(6)
-        self.spin_w.setValue(0.002643)
+        self.spin_w.setValue(self.UVW_DEFAULT_SYMMETRIC[2])
         self.spin_w.setSingleStep(0.0001)
 
         hl_uvw = QHBoxLayout()
@@ -7218,6 +7254,21 @@ class XRDOriginPro(QMainWindow):
         mic_f.addRow("", self.lbl_uvw_status)
         self.refresh_uvw_status()
         mic_f.addRow("Subtraction Model:", self.combo_profile_shape)
+        self.check_sym_width = QCheckBox("Symmetric widths (remove axial-divergence asymmetry)")
+        self.check_sym_width.setChecked(True)
+        self.check_sym_width.setToolTip(
+            "Measure each peak by its symmetric core, twice its narrower half-width, "
+            "rather than by its full width.\n"
+            "Axial divergence and specimen transparency spread every reflection to one "
+            "side, by amounts that depend on the slits and the specimen and not on the "
+            "sample's size or strain. On the narrower side they leave the profile almost "
+            "untouched, so the symmetric width carries the sample broadening without "
+            "them, and an instrumental function fitted from a standard applies even when "
+            "the sample was measured with different axial conditions.\n"
+            "The standard is fitted with the same definition; U, V, W from one "
+            "definition do not describe the other.")
+        self.check_sym_width.toggled.connect(self._on_width_mode_changed)
+        mic_f.addRow("", self.check_sym_width)
         mic_f.addRow(self.btn_calc_micro)
         mic_g.setLayout(mic_f)
 
@@ -12859,7 +12910,15 @@ class XRDOriginPro(QMainWindow):
         self.ax_wh.clear()
         phase_groups = {}
         any_anisotropic = False
+        # A fit whose asymmetry ended on its bound (+/-0.9) did not determine
+        # it, and without it there is no symmetric width: such a peak -- in
+        # practice a weak or overlapped one -- is left out and named, rather
+        # than entering the line at a width near zero.
+        pinned = []
         for fit in ds["fits"]:
+            if self.check_sym_width.isChecked() and abs(fit.get("A", 0.0)) >= 0.899:
+                pinned.append(fit["x0"])
+                continue
             p_name = fit.get("combo").currentText() if fit.get("combo") else "Unknown"
             direction = fit.get("combo_dir").currentText() if fit.get("combo_dir") else "Isotropic"
             if "Iso" not in direction:
@@ -12868,8 +12927,10 @@ class XRDOriginPro(QMainWindow):
             if group_key not in phase_groups:
                 phase_groups[group_key] = {"x": [], "y": [], "th2": [], "beta": [],
                                            "sy": [], "sx": []}
-            obs_fwhm, th2 = fit["fwhm"], fit["x0"]
-            sig_fwhm, sig_th2 = fit.get("sigma_fwhm"), fit.get("sigma_x0")
+            # The width and its error follow the chosen definition (see
+            # _fit_width); the instrumental function must share it.
+            (obs_fwhm, sig_fwhm), th2 = self._fit_width(fit), fit["x0"]
+            sig_th2 = fit.get("sigma_x0")
             th_rad = np.radians(th2 / 2.0)
             tan_th = np.tan(th_rad)
             inst_fwhm = np.sqrt(max(U * (tan_th**2) + V * tan_th + W, 1e-9))
@@ -12921,6 +12982,15 @@ class XRDOriginPro(QMainWindow):
             self.table_micro.setItem(r, 4, QTableWidgetItem(f"{x_val:.5f}"))
         if not phase_groups:
             return QMessageBox.warning(self, "Error", "No valid peaks for W-H.")
+        if pinned:
+            reading_pinned = (
+                f"<p><i>Left out: {len(pinned)} fitted peak{'s' if len(pinned) > 1 else ''} "
+                f"at {', '.join(f'{p:.2f}' for p in sorted(pinned))}° 2θ, whose asymmetry "
+                f"reached its limit in the fit, so that no symmetric width could be "
+                f"measured. Refit {'them' if len(pinned) > 1 else 'it'} with a narrower "
+                f"window, or untick symmetric widths to use full widths.</i></p>")
+        else:
+            reading_pinned = ""
         colors = ['blue', 'red', 'green', 'purple', 'orange', 'cyan', 'magenta']
         res_text = "<b>Results W-H:</b><br>"
         reading = []
@@ -13013,12 +13083,14 @@ class XRDOriginPro(QMainWindow):
         self.lbl_micro_res.setText(res_text)
         model = ("Lorentzian: β = FWHM − FWHM<sub>inst</sub>" if not is_gauss else
                  "Gaussian: β² = FWHM² − FWHM<sub>inst</sub>²")
+        model += ("; widths are each profile's symmetric core, twice its narrower half-width"
+                  if self.check_sym_width.isChecked() else "; widths are full widths")
         self.lbl_micro_reading.setText(
             "<b>Reading the fit</b><br><i>Each line is β cosθ = Kλ/D + ε·4 sinθ: the "
             "intercept is set by the crystallite size D, which broadens every reflection "
             "alike in these coordinates, and the slope by the microstrain ε, whose "
             f"broadening grows with angle. Instrument removed with U, V, W; {model}.</i>" +
-            "".join(reading))
+            reading_pinned + "".join(reading))
         self.lbl_micro_reading.show()
         self._wh_report = {
             "dataset": self.combo_micro_ds.currentText(),
@@ -13386,6 +13458,48 @@ class XRDOriginPro(QMainWindow):
             self.table_fits.setRowCount(0)
             self.update_plot_keep_zoom()
 
+    # Caglioti coefficients refined from the laboratory's NIST Si standard in
+    # its usual transmission geometry (Si_trans_FE_FL), once for each width
+    # definition: symmetric core widths (the default, see symmetric_fwhm)
+    # and full widths. Nine reflections from 28.4 to 114.1 degrees 2theta;
+    # both sets are positive at every angle. A set refined on one definition
+    # does not describe the other: at 28.4 degrees the full width of the
+    # standard is 0.049 degrees and its symmetric width 0.035.
+    UVW_DEFAULT_SYMMETRIC = (0.001223, 0.002649, 0.000345)
+    UVW_DEFAULT_FULL = (0.003985, -0.002134, 0.002643)
+
+    def _fit_width(self, fit):
+        """(width, standard error) of a fitted peak as size and strain use it:
+        its symmetric core with "Symmetric widths" ticked (see
+        symmetric_fwhm), its full width otherwise."""
+        fwhm, sig = fit["fwhm"], fit.get("sigma_fwhm")
+        if not self.check_sym_width.isChecked():
+            return fwhm, (sig if sig is not None else float('nan'))
+        return symmetric_fwhm(fwhm, fit.get("A", 0.0), sig,
+                              fit.get("sigma_A"), fit.get("cov_fwhm_A", 0.0))
+
+    def _on_width_mode_changed(self, checked):
+        """Keep the instrumental function on the width definition just chosen.
+
+        The shipped coefficients are swapped for the other definition's; ones
+        the user fitted cannot be converted, so they are left and the user is
+        told to refit them from the standard."""
+        new, other = ((self.UVW_DEFAULT_SYMMETRIC, self.UVW_DEFAULT_FULL) if checked
+                      else (self.UVW_DEFAULT_FULL, self.UVW_DEFAULT_SYMMETRIC))
+        current = tuple(round(s.value(), 6) for s in (self.spin_u, self.spin_v, self.spin_w))
+        if current == tuple(round(v, 6) for v in other):
+            for spin, val in zip((self.spin_u, self.spin_v, self.spin_w), new):
+                spin.setValue(val)
+            self._show_status("Default U, V, W switched to the set refined with this width "
+                              "definition.", 6000)
+        elif current != tuple(round(v, 6) for v in new):
+            QMessageBox.information(
+                self, "Refit U, V, W",
+                "The instrumental U, V, W in use were not refined with this width "
+                "definition, and cannot be converted to it. Run \"Fit U,V,W from a "
+                "Standard...\" again on your standard before calculating size and strain.")
+        self.recalc_scherrer()
+
     @staticmethod
     def caglioti_invalid_range(U, V, W):
         """The 2theta interval over which U tan^2(th) + V tan(th) + W < 0.
@@ -13457,7 +13571,8 @@ class XRDOriginPro(QMainWindow):
         if not self.datasets:
             QMessageBox.warning(self, "No Data", "Load the standard's pattern first.")
             return
-        names = [ds.get("legend") or ds.get("name") or f"Dataset {i+1}"
+        # Numbered, so two files with the same name can still be told apart.
+        names = [f"{i + 1}. {ds.get('label') or 'Dataset'}"
                  for i, ds in enumerate(self.datasets)]
         name, ok = QInputDialog.getItem(
             self, "Fit U, V, W from a Standard",
@@ -13484,8 +13599,10 @@ class XRDOriginPro(QMainWindow):
                     f"{bad[0]:.1f}° and {bad[1]:.1f}° 2θ, which usually means the "
                     f"standard's peaks were poorly fitted or span too narrow a range.")
         cur_U, cur_V, cur_W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
+        kind = ("symmetric widths (twice the narrower half-width)"
+                if self.check_sym_width.isChecked() else "full widths")
         msg = (f"Fitted to {npk} peaks of \"{name}\" over {lo2th:.1f}-{hi2th:.1f}° 2θ "
-               f"(λ = {lam:.5f} Å), whose widths run {fw_lo:.4f}-{fw_hi:.4f}°.\n\n"
+               f"(λ = {lam:.5f} Å), whose {kind} run {fw_lo:.4f}-{fw_hi:.4f}°.\n\n"
                f"    U = {U:+.6f}\n    V = {V:+.6f}\n    W = {W:+.6f}\n\n"
                f"Agreement: rms(observed − calculated FWHM) = {rms:.4f}°.\n\n"
                f"Current values are U = {cur_U:+.6f}, V = {cur_V:+.6f}, W = {cur_W:+.6f}."
@@ -13513,6 +13630,19 @@ class XRDOriginPro(QMainWindow):
         if not np.isfinite(net).any() or net.max() <= 0:
             return None
         idx, _ = find_peaks(net, height=0.02 * net.max(), distance=10)
+        # Widths on the definition size and strain will use (_fit_width), and
+        # on an unstripped Kalpha pattern each line with its own companion,
+        # as the interactive fit does -- fitted alone, the unresolved pair
+        # passed for one broader line and inflated the low-angle widths.
+        symmetric = self.check_sym_width.isChecked()
+        doublet = self._ds_doublet(ds)
+        if doublet is not None:
+            pair = make_kalpha_doublet_model(1, *doublet)
+
+            def model(xx, x0, I0, fwhm, eta, asym):
+                return pair(xx, x0, I0, fwhm, eta, asym, 0.0, 0.0)
+        else:
+            model = pseudo_voigt
         centres, widths = [], []
         for i in idx:
             c = x[i]
@@ -13521,7 +13651,7 @@ class XRDOriginPro(QMainWindow):
             if xs.size < 10 or ys.max() <= 0:
                 continue
             try:
-                q, _ = curve_fit(pseudo_voigt, xs, ys,
+                q, _ = curve_fit(model, xs, ys,
                                  p0=[c, ys.max(), 0.1, 0.5, 0.0],
                                  bounds=([c - 0.3, 0, 0.005, 0.0, -0.9],
                                          [c + 0.3, ys.max() * 2.0, 3.0, 1.0, 0.9]),
@@ -13531,7 +13661,7 @@ class XRDOriginPro(QMainWindow):
             if abs(q[0] - c) > 0.3 or not (0.005 < q[2] < 3.0):
                 continue
             centres.append(q[0])
-            widths.append(q[2])
+            widths.append(symmetric_fwhm(q[2], q[4])[0] if symmetric else q[2])
         if len(centres) < 3:
             return None
         t2 = np.asarray(centres)
@@ -13571,7 +13701,7 @@ class XRDOriginPro(QMainWindow):
                 continue
             lam = self._ds_lambda(ds)
             for fit in ds["fits"]:
-                pfwhm = fit["fwhm"]
+                pfwhm = self._fit_width(fit)[0]
                 px0 = fit["x0"]
                 th_rad = np.radians(px0 / 2.0)
                 tan_th = np.tan(th_rad)
@@ -13757,6 +13887,15 @@ class XRDOriginPro(QMainWindow):
                             sx0, sfwhm = perr[best_peak_idx * n_par], perr[best_peak_idx * n_par + 2]
                             if not (np.isfinite(sx0) and np.isfinite(sfwhm)):
                                 sx0 = sfwhm = float('nan')
+                            # The asymmetry's error and its covariance with the
+                            # width, for the error of the symmetric width.
+                            k_f, k_a = best_peak_idx * n_par + 2, best_peak_idx * n_par + 4
+                            try:
+                                sA, cov_fa = float(perr[k_a]), float(pcov[k_f, k_a])
+                            except (IndexError, TypeError, ValueError):
+                                sA = cov_fa = float('nan')
+                            if not (np.isfinite(sA) and np.isfinite(cov_fa)):
+                                sA = cov_fa = float('nan')
                             area = pI0 * (peta * (pfwhm / 2) * np.pi + (1 - peta) * (pfwhm / 2) * np.sqrt(np.pi / np.log(2)))
                             lam = self._ds_lambda(ds)
                             K_sch = self.spin_k_factor.value()
@@ -13765,10 +13904,11 @@ class XRDOriginPro(QMainWindow):
                             th_rad = np.radians(px0 / 2.0)
                             tan_th = np.tan(th_rad)
                             inst_fwhm = np.sqrt(max(U * (tan_th**2) + V * tan_th + W, 1e-9))
+                            width = self._fit_width({"fwhm": pfwhm, "A": pA})[0]
                             if is_gauss:
-                                beta_deg = np.sqrt(max(pfwhm**2 - inst_fwhm**2, 1e-6))
+                                beta_deg = np.sqrt(max(width**2 - inst_fwhm**2, 1e-6))
                             else:
-                                beta_deg = max(pfwhm - inst_fwhm, 1e-6)
+                                beta_deg = max(width - inst_fwhm, 1e-6)
                             beta_rad = np.radians(beta_deg)
                             size_nm = (K_sch * lam) / (beta_rad * np.cos(th_rad)) / 10.0 if beta_deg > 1e-5 and abs(np.cos(th_rad)) > 1e-9 else 0.0
                             best_phase = "Unknown"
@@ -13806,6 +13946,7 @@ class XRDOriginPro(QMainWindow):
                                 y_indiv_fit = pseudo_voigt(x_slice, px0, pI0, pfwhm, peta, pA)
                             ds["fits"].append({"x0": px0, "I0": pI0, "fwhm": pfwhm, "eta": peta, "A": pA, "area": area,
                                                "sigma_x0": sx0, "sigma_fwhm": sfwhm,
+                                               "sigma_A": sA, "cov_fwhm_A": cov_fa,
                                                "x_slice": x_slice, "y_fit": y_indiv_fit, "combo": cmb_phase,
                                                "combo_dir": cmb_dir})
                             r = self.table_fits.rowCount()
