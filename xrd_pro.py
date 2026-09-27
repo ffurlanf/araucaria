@@ -8660,6 +8660,10 @@ class XRDOriginPro(QMainWindow):
             self.combo_micro_ds.addItem(label)
         self.combo_search_ds.blockSignals(False)
         self.combo_micro_ds.blockSignals(False)
+        # Rebuilt with its signals blocked, so the banner is told directly:
+        # it used to go on saying "no dataset selected" after files were
+        # loaded, until the dataset was chosen again by hand.
+        self.update_peak_confirmation_banner()
 
     def _radiation_index_for_lambda(self, lam, kind="ka1"):
         """Index of the Radiation combo entry matching `lam`, or None.
@@ -9979,6 +9983,7 @@ class XRDOriginPro(QMainWindow):
         of -- dismissing it lets the next checkbox or index change raise it
         again, with the tab unusable in between. A dialog here is for someone
         who has just asked for the peaks by pressing Extract Peaks."""
+        self.update_peak_confirmation_banner()
         idx = self.combo_search_ds.currentIndex()
         if idx < 0 or idx >= len(self.datasets):
             return
