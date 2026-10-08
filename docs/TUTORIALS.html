@@ -991,10 +991,10 @@ than an empirical profile function. It describes one particular diffractometer
 The file says so itself, in a comment above the block. <strong>Check it against
 yours</strong> before believing any width the refinement reports;
 on a different machine the radius, the slit lengths and the monochromator angle
-all change. So does the width of the emission line: for a Kα₁ beam from
-this Ge(111) monochromator the file writes the <code>lh</code> measured on the
-instrument (0.29 mÅ for Cu) rather than the 0.50 of TOPAS&rsquo;s stock <code>.lam</code>
-files, which would otherwise be refined away as microstrain.</p>
+all change. So does the width of the emission line: <code>CuKa1(0.0001)</code> reads
+it from your <code>cuka1.lam</code>, and the comment beside it gives the <code>lh</code> measured
+on this instrument (0.29 mÅ), against about 0.50 in the file TOPAS ships with,
+a difference that would otherwise be refined away as microstrain.</p>
 <p><strong>Size and strain are refined from the fundamental-parameters shape</strong>, through
 <code>LVol_FWHM_CS_G_L</code> and <code>e0_from_Strain</code>, rather than by fitting an empirical
 TCHZ profile. Commented-out absorption corrections for capillary and

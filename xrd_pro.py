@@ -12111,21 +12111,19 @@ class XRDOriginPro(QMainWindow):
 
                 # Emission line widths (lh, mA) of the Kalpha1 that leaves the
                 # Ge(111) monochromator, measured on Si and LaB6 standards on
-                # this instrument (the laboratory's own cuka1/moka1/agka1.lam
-                # carry the same values). The .lam files shipped with TOPAS
-                # give about 0.50, and refining against that pushes the excess
-                # width into the microstrain. The line is written out rather
-                # than taken from the CuKa1/MoKa1/AgKa1 macros, so the file
-                # gives the same result whichever .lam files TOPAS finds.
-                MONO_KA1 = {"Cu": ("1.540596", "0.29"), "Mo": ("0.70930", "0.2695"), "Ag": ("0.559407", "0.26")}
+                # this instrument. The macros below read them from the
+                # laboratory's own cuka1/moka1/agka1.lam, as its TOPAS
+                # templates do; the .lam files shipped with TOPAS give about
+                # 0.50, and refined against that the excess width ends up as
+                # microstrain, so the value the file expects is stated beside
+                # the macro.
+                MONO_KA1_LH = {"Cu": "0.29", "Mo": "0.2695", "Ag": "0.26"}
 
                 def emission(anode):
                     if doublet is None:
-                        if anode in MONO_KA1:
-                            lo, lh = MONO_KA1[anode]
-                            return ("    'Kalpha1 from the Ge(111) monochromator; lh measured on Si/LaB6\n"
-                                    "    '(stock TOPAS .lam files: about 0.50 mA)\n"
-                                    f"    lam ymin_on_ymax 0.0001 la 1 lo {lo} lh {lh}\n")
+                        if anode in MONO_KA1_LH:
+                            return (f"    {anode}Ka1(0.0001)   ' expects {anode.lower()}ka1.lam with lh "
+                                    f"{MONO_KA1_LH[anode]} (measured; stock TOPAS: ~0.50)\n")
                         return f"    {anode}Ka1(0.0001)\n"
                     # An unmonochromated beam carries the tube's natural line
                     # widths; the narrower ones above belong to the
