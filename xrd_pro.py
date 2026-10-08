@@ -12109,59 +12109,65 @@ class XRDOriginPro(QMainWindow):
                 # where the doublet splits -- so the pair is written out.
                 doublet = self._ds_doublet(ds)
 
+                # Emission line widths (lh, mA) of the Kalpha1 that leaves the
+                # Ge(111) monochromator, measured on Si and LaB6 standards on
+                # this instrument (the laboratory's own cuka1/moka1/agka1.lam
+                # carry the same values). The .lam files shipped with TOPAS
+                # give about 0.50, and refining against that pushes the excess
+                # width into the microstrain. The line is written out rather
+                # than taken from the CuKa1/MoKa1/AgKa1 macros, so the file
+                # gives the same result whichever .lam files TOPAS finds.
+                MONO_KA1 = {"Cu": ("1.540596", "0.29"), "Mo": ("0.70930", "0.2695"), "Ag": ("0.559407", "0.26")}
+
                 def emission(anode):
                     if doublet is None:
+                        if anode in MONO_KA1:
+                            lo, lh = MONO_KA1[anode]
+                            return ("    'Kalpha1 from the Ge(111) monochromator; lh measured on Si/LaB6\n"
+                                    "    '(stock TOPAS .lam files: about 0.50 mA)\n"
+                                    f"    lam ymin_on_ymax 0.0001 la 1 lo {lo} lh {lh}\n")
                         return f"    {anode}Ka1(0.0001)\n"
+                    # An unmonochromated beam carries the tube's natural line
+                    # widths; the narrower ones above belong to the
+                    # monochromated Kalpha1 only.
                     lam1, lam2, ratio = doublet
                     return ("    'Kalpha1 + Kalpha2: this pattern was not Kalpha2-stripped\n"
                             "    lam ymin_on_ymax 0.0001\n"
                             f"        la 1.0 lo {lam1:.5f} lh 0.5\n"
                             f"        la {ratio:.4f} lo {lam2:.5f} lh 0.5\n")
 
-                if "Cu" in rad:
-                    f.write("    'Transmission Cu Ka1 Ge(111) incident beam mono Mythen 1K peak shape\n")
-                    f.write("    LP_Factor(!th2_monochromator, 27.26)\n")
-                    f.write(emission("Cu"))
-                    f.write("    Radius(191)\n")
-                    f.write("    axial_conv\n")
-                    f.write("        filament_length 12\n")
-                    f.write("        sample_length @ 3\n")
-                    f.write("        receiving_slit_length 8\n")
-                    f.write("        axial_n_beta  30\n")
-                    f.write("    Slit_Width(0.05)\n")
-                elif "Mo" in rad:
-                    f.write("    'Transmission Mo Ka1 Ge(111) incident beam mono Mythen 1K peak shape\n")
-                    f.write("    LP_Factor(!th2_monochromator, 12.54)\n")
-                    f.write(emission("Mo"))
-                    f.write("    Radius(191)\n")
-                    f.write("    axial_conv\n")
-                    f.write("        filament_length 12\n")
-                    f.write("        sample_length @ 3\n")
-                    f.write("        receiving_slit_length 8\n")
-                    f.write("        axial_n_beta  30\n")
-                    f.write("    Slit_Width(0.05)\n")
+                # Geometry of the STOE STADI-P (transmission, Ge(111), Mythen
+                # 1K, 191 mm). The monochromator angles were corrected in the
+                # laboratory's TOPAS templates -- Cu 27.26 -> 27.28 deg,
+                # Mo 12.54 -> 12.47 deg, Ag 9.82 unchanged -- and the axial
+                # lengths follow the same templates.
+                STADIP = {
+                    "Cu": ("'Transmission Cu Ka1 Ge(111) incident beam mono Mythen 1K peak shape", 27.28),
+                    "Mo": ("'Transmission Mo Ka1 Ge(111) incident beam mono Mythen 1K peak shape", 12.47),
+                    "Ag": ("'Transmission Ag Ka1 Ge(111) incident beam mono Mythen 1K peak shape", 9.82),
+                }
+
+                def axial(filament, sample, receiving):
+                    return ("    Radius(191)\n"
+                            "    axial_conv\n"
+                            f"        filament_length {filament}\n"
+                            f"        sample_length @ {sample}\n"
+                            f"        receiving_slit_length {receiving}\n"
+                            "        axial_n_beta  30\n"
+                            "    Slit_Width(0.05)\n")
+
+                anode = next((a for a in ("Cu", "Mo", "Ag") if a in rad), None)
+                if anode is not None:
+                    comment, mono_angle = STADIP[anode]
+                    f.write(f"    {comment}\n")
+                    f.write(f"    LP_Factor(!th2_monochromator, {mono_angle})\n")
+                    f.write(emission(anode))
+                    f.write(axial(10, 3, 8))
                 elif "Co" in rad:
                     f.write("    'Transmission Co Ka1 incident beam mono\n")
                     f.write("    LP_Factor(!th2_monochromator, 26.4)\n")
                     f.write(emission("Co"))
-                    f.write("    Radius(191)\n")
-                    f.write("    axial_conv\n")
-                    f.write("        filament_length 12\n")
-                    f.write("        sample_length @ 3\n")
-                    f.write("        receiving_slit_length 8\n")
-                    f.write("        axial_n_beta  30\n")
-                    f.write("    Slit_Width(0.05)\n")
-                elif "Ag" in rad:
-                    f.write("    'Transmission Ag Ka1 incident beam mono\n")
-                    f.write("    LP_Factor(!th2_monochromator, 9.82)\n")
-                    f.write(emission("Ag"))
-                    f.write("    Radius(191)\n")
-                    f.write("    axial_conv\n")
-                    f.write("        filament_length 9\n")
-                    f.write("        sample_length @ 5\n")
-                    f.write("        receiving_slit_length 7\n")
-                    f.write("        axial_n_beta  30\n")
-                    f.write("    Slit_Width(0.05)\n")
+                    f.write(axial(12, 3, 8))
                 else:
                     f.write(f"    'User Defined radiation: {rad}\n")
                     f.write(f"    lam ymin_on_ymax 0.0001 la 1.0 lo {lam:.5f} lh 0.5\n")
@@ -12183,6 +12189,26 @@ class XRDOriginPro(QMainWindow):
                 f.write("        'prm !linab = Get(mixture_MAC) Get(mixture_density_g_on_cm3);:  97.1149244`_0.0257935235\n")
                 f.write("        'prm muR  = (capdia/20)*linab*packing_density;:  1.21393656`_0.000322419043\n")
                 f.write("        'Cylindrical_I_Correction(muR)          ' capillary linear absorption \n")
+                f.write("    \n")
+                # The convergent-beam capillary convolution of Coelho & Rowles
+                # (2017) is the more complete alternative for a capillary: one
+                # or the other, never both. Its focal length was calibrated per
+                # tube in the laboratory's templates (Cu on Si, Ag on LaB6);
+                # for Mo, or any other anode, it defaults to the goniometer
+                # radius and is left commented twice.
+                focal = {"Cu": "        'capillary_focal_length_mm 280 ' calibrated on Si, 0.56 mm capillary\n",
+                         "Ag": "        'capillary_focal_length_mm 137 ' calibrated on LaB6, 0.5 mm capillary\n"}
+                cap_anode = next((a for a in ("Cu", "Mo", "Ag") if a in rad), None)
+                f.write("    '###Capillary aberration (Coelho & Rowles 2017), convergent beam -- CAPILLARY SAMPLES ONLY###\n")
+                f.write("    '(more accurate alternative to Cylindrical_I_Correction: use ONE of the two, not both)\n")
+                f.write("        'prm !packing_density_cap  0.50 min 0.1 max 1.0\n")
+                f.write("        'capillary_diameter_mm !capdia_mm 0.5\n")
+                f.write("        'capillary_u_cm_inv = Get(mixture_MAC) Get(mixture_density_g_on_cm3) packing_density_cap; ' Rietveld (str phases)\n")
+                f.write("        ''capillary_u_cm_inv @ 30 min 0.1 max 500 ' Peak fit / Pawley (no str phase): refine mu (cm-1)\n")
+                f.write("        'capillary_convergent_beam\n")
+                f.write(focal.get(cap_anode,
+                                  "        ''capillary_focal_length_mm 191 ' default = goniometer radius (not calibrated)\n"))
+                f.write("        'capillary_xy_n 40\n")
                 f.write("    \n")
                 f.write("    '###Absorption correction for transmission### \n")
                 f.write("        'Absorption_With_Sample_Thickness_mm_Shape_Intensity_Stoe (@, 10 , @ , 0.1)\n\n")

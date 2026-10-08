@@ -205,12 +205,18 @@ than an empirical profile function. It describes one particular diffractometer
 The file says so itself, in a comment above the block. **Check it against
 yours** before believing any width the refinement reports;
 on a different machine the radius, the slit lengths and the monochromator angle
-all change.
+all change. So does the width of the emission line: for a Kα₁ beam from
+this Ge(111) monochromator the file writes the `lh` measured on the
+instrument (0.29 mÅ for Cu) rather than the 0.50 of TOPAS's stock `.lam`
+files, which would otherwise be refined away as microstrain.
 
 **Size and strain are refined from the fundamental-parameters shape**, through
 `LVol_FWHM_CS_G_L` and `e0_from_Strain`, rather than by fitting an empirical
 TCHZ profile. Commented-out absorption corrections for capillary and
-transmission geometry are included for you to enable if they apply.
+transmission geometry are included for you to enable if they apply; for a
+capillary there are two, the cylindrical intensity correction and the
+convergent-beam capillary aberration of Coelho & Rowles (2017), with the
+focal length calibrated for the tube. Enable one of them, not both.
 
 ### Step 7 — Refine
 
