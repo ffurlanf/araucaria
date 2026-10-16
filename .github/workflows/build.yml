@@ -130,6 +130,19 @@ jobs:
           files: dist/${{ matrix.artifact_name }}.zip
           fail_on_unmatched_files: true
 
+      # Manual runs publish to a rolling pre-release instead: the artifact
+      # storage quota can be full, and release assets are not charged to it.
+      - name: Attach build to pre-release (manual run)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: manual-build
+          name: Manual build (not a release)
+          prerelease: true
+          target_commitish: ${{ github.sha }}
+          files: dist/${{ matrix.artifact_name }}.zip
+          fail_on_unmatched_files: true
+
       # Untagged pushes keep a short-lived artifact purely so a build can be
       # eyeballed without cutting a release. Best-effort: a full artifact
       # quota must not fail an otherwise good build.
