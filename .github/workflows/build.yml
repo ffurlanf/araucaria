@@ -111,10 +111,28 @@ jobs:
         run: |
           Compress-Archive -Path dist/XRD_Pro/* -DestinationPath dist/${{ matrix.artifact_name }}.zip
 
+      # Tag builds also ship an installer. Inno Setup is preinstalled on
+      # windows-latest; the choco line is a fallback if that ever changes.
+      - name: Build Windows installer
+        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DAppVersion=$($env:GITHUB_REF_NAME.TrimStart('v'))" installer\xrd_pro.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Package Linux build
         if: runner.os == 'Linux'
         run: |
           cd dist && zip -r ${{ matrix.artifact_name }}.zip XRD_Pro
+
+      - name: Attach installer to release
+        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/XRD_Pro-Windows-Setup.exe
+          fail_on_unmatched_files: true
 
       # Release builds publish straight from the job that produced them.
       # Routing them through actions/upload-artifact instead made every

@@ -31,8 +31,8 @@ Several commercial search-match tools ship with a COD mirror that is only update
 
 ### Windows
 
-1. Download the latest `XRD_Pro-Windows.zip` from [Releases](../../releases).
-2. Unzip anywhere (e.g. `C:\Program Files\XRD_Pro\`) and run `XRD_Pro.exe`.
+1. Download the latest `XRD_Pro-Windows-Setup.exe` from [Releases](../../releases) and run it (installs for the current user, no administrator rights needed), **or** download `XRD_Pro-Windows.zip`, unzip it anywhere and run `XRD_Pro.exe`. If you unzip, use a folder you can write to — the program keeps its log files next to the executable, so `C:\Program Files` is a poor choice.
+2. The installer script is `installer/xrd_pro.iss` (Inno Setup); the release workflow builds it on tag pushes.
 3. Windows SmartScreen may warn about an unrecognized publisher the first time — choose "More info" → "Run anyway".
 
 > **Testing inside a Parallels Desktop VM:** a Qt window-geometry warning (`QWindowsWindow::setGeometry: Unable to set geometry ...`) and an unresponsive "Update Options" dialog have been observed specifically inside a Parallels Windows 11 VM, tied to how its virtualized display reports DPI scaling. The same build ran without issue on physical Windows hardware. If you only have a Parallels VM to test with and hit this, try it on a real machine before assuming it's a bug in the app.
