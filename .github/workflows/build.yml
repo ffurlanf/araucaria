@@ -29,19 +29,41 @@ on:
         description: "Build with a console window (shows print()/DEBUG output) for diagnosing a silent hang -- do not use for a real release"
         type: boolean
         default: false
+      platform:
+        description: "Which platform to build by hand (tag pushes always build all three)"
+        type: choice
+        options: [all, windows, macos, linux]
+        default: all
 
 jobs:
+  # Picks the matrix entries so a manual run can build a single platform
+  # instead of paying for all three runners.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        shell: python
+        env:
+          PLATFORM: ${{ inputs.platform || 'all' }}
+        run: |
+          import json, os
+          entries = {
+              "macos": {"os": "macos-latest", "artifact_name": "XRD_Pro-macOS"},
+              "windows": {"os": "windows-latest", "artifact_name": "XRD_Pro-Windows"},
+              "linux": {"os": "ubuntu-latest", "artifact_name": "XRD_Pro-Linux"},
+          }
+          pick = os.environ["PLATFORM"]
+          chosen = list(entries.values()) if pick == "all" else [entries[pick]]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": chosen}) + "\n")
+
   build:
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            artifact_name: XRD_Pro-macOS
-          - os: windows-latest
-            artifact_name: XRD_Pro-Windows
-          - os: ubuntu-latest
-            artifact_name: XRD_Pro-Linux
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     # Needed by the release step below, which now runs inside this job.
     permissions:
