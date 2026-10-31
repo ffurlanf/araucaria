@@ -12454,10 +12454,10 @@ class XRDOriginPro(QMainWindow):
             lines.extend([l_area, l_shift])
         ax1.set_xlabel(series_axis_label(seen_units), fontsize=self.spin_f_label.value())
         if relative:
-            ax1.set_ylabel('Δ Peak Position (2θ, from first scan)', color='#555555', fontsize=self.spin_f_label.value(), fontweight='bold')
+            ax1.set_ylabel('Δ2θ from first scan (°)', color='#555555', fontsize=self.spin_f_label.value(), fontweight='bold')
             ax2.set_ylabel('Integrated Area (% of first scan)', color='#111111', fontsize=self.spin_f_label.value(), fontweight='bold')
         else:
-            ax1.set_ylabel('Peak Position (2θ)', color='#555555', fontsize=self.spin_f_label.value(), fontweight='bold')
+            ax1.set_ylabel('Peak position, 2θ (°)', color='#555555', fontsize=self.spin_f_label.value(), fontweight='bold')
             ax2.set_ylabel('Integrated Area (a.u.)', color='#111111', fontsize=self.spin_f_label.value(), fontweight='bold')
         if lines:
             labels = [l.get_label() for l in lines]
