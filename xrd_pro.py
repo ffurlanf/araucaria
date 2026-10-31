@@ -1,5 +1,5 @@
 """
-XRD Pro - Advanced Phase & Microstructure Analysis
+Araucaria X-ray Diffraction Analysis
 Full version with compact BLOB storage, fast search-match, incremental COD update, and TOPAS .str support.
 """
 import sys
@@ -12,13 +12,13 @@ import faulthandler
 
 
 def _log_dir():
-    """Directory that receives xrd_pro_output.log, xrd_pro_error.log and xrd_pro_crash.log.
+    """Directory that receives araucaria_output.log, araucaria_error.log and araucaria_crash.log.
 
-    A frozen macOS build must never write inside its own XRD_Pro.app: any file
+    A frozen macOS build must never write inside its own Araucaria.app: any file
     added to the bundle after it was signed breaks the code-signature seal
     (codesign reports "a sealed resource is missing or invalid"), and a copy in
     /Applications may not even be writable for a standard user. It logs to
-    ~/Library/Logs/XRD Pro instead, where Console.app also lists the files.
+    ~/Library/Logs/Araucaria instead, where Console.app also lists the files.
     Windows/Linux builds keep logging next to the executable, and running from
     source keeps logging next to this script.
     """
@@ -26,7 +26,7 @@ def _log_dir():
         return os.path.dirname(os.path.abspath(__file__))
     if sys.platform != 'darwin':
         return os.path.dirname(sys.executable)
-    path = os.path.join(os.path.expanduser('~'), 'Library', 'Logs', 'XRD Pro')
+    path = os.path.join(os.path.expanduser('~'), 'Library', 'Logs', 'Araucaria')
     try:
         os.makedirs(path, exist_ok=True)
     except OSError:
@@ -49,11 +49,11 @@ def setup_error_logging():
         return
     try:
         log_dir = _log_dir()
-        log_file = os.path.join(log_dir, 'xrd_pro_error.log')
+        log_file = os.path.join(log_dir, 'araucaria_error.log')
 
         # Redirect stderr to file
         sys.stderr = open(log_file, 'w')
-        sys.stdout = open(os.path.join(log_dir, 'xrd_pro_output.log'), 'w')
+        sys.stdout = open(os.path.join(log_dir, 'araucaria_output.log'), 'w')
 
         # A native crash (SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE -- e.g. a bug
         # in a C extension like Qt/PyQt6) produces only a native macOS crash
@@ -64,7 +64,7 @@ def setup_error_logging():
         # Qt/CoreGraphics frames.
         faulthandler.enable(file=sys.stderr, all_threads=True)
 
-        print("XRD Pro starting...")
+        print("Araucaria starting...")
         print(f"Python version: {sys.version}")
         print(f"Executable: {sys.executable}")
         print(f"Log directory: {log_dir}")
@@ -72,7 +72,7 @@ def setup_error_logging():
     except Exception as e:
         # If we can't create log files, at least try to write to a file in /tmp
         try:
-            with open('/tmp/xrd_pro_error.log', 'w') as f:
+            with open('/tmp/araucaria_error.log', 'w') as f:
                 f.write(f"Error in setup_error_logging: {e}\n")
         except Exception:
             pass
@@ -204,15 +204,15 @@ __version__ = "1.0.0"
 # Where the in-app update check looks for new releases. The build workflow
 # attaches one zip per platform to every tagged release, named exactly as
 # UPDATE_ASSET_BY_PLATFORM expects.
-GITHUB_OWNER_REPO = "ffurlanf/xrd-pro"
+GITHUB_OWNER_REPO = "ffurlanf/araucaria"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_OWNER_REPO}/releases/latest"
 GITHUB_ISSUES_PAGE = f"https://github.com/{GITHUB_OWNER_REPO}/issues"
 DATABASE_CONCEPT_DOI = "10.5281/zenodo.22129096"
 UPDATE_ASSET_BY_PLATFORM = {
-    "darwin": "XRD_Pro-macOS.zip",
-    "win32": "XRD_Pro-Windows.zip",
-    "linux": "XRD_Pro-Linux.zip",
+    "darwin": "Araucaria-macOS.zip",
+    "win32": "Araucaria-Windows.zip",
+    "linux": "Araucaria-Linux.zip",
 }
 
 
@@ -2092,6 +2092,25 @@ def parse_series_variable(label, fallback=None):
     return (float(fallback) if fallback is not None else 0.0), None
 
 
+def series_axis_label(units):
+    """Axis title for the series variable of an in-situ plot, from the units
+    read off the scans. A unit is named only when every scan agrees on it;
+    with none, or a mixture, the axis is the plain scan order."""
+    units = {u for u in units if u}
+    if len(units) != 1:
+        return "Scan index"
+    unit = units.pop()
+    if unit == "C":
+        return "Temperature (°C)"
+    if unit == "K":
+        return "Temperature (K)"
+    if unit in {"MIN", "MINS", "MINUTES"}:
+        return "Time (min)"
+    if unit in {"H", "HR", "HRS", "HOURS"}:
+        return "Time (h)"
+    return "Time (s)"
+
+
 def _is_doped_formula(name):
     """A fractional (non-integer) subscript is the standard signature of a
     non-stoichiometric solid-solution/doped composition as refined and
@@ -3602,7 +3621,7 @@ class UpdateCheckWorker(QThread):
                 # yet are indistinguishable from here. Say both rather than
                 # asserting the wrong one.
                 self.failed.emit(
-                    "No public release is available for XRD Pro yet.\n\n"
+                    "No public release is available for Araucaria yet.\n\n"
                     "This check reads the project's public GitHub releases; it will "
                     "start working once a release is published there."
                 )
@@ -4393,7 +4412,7 @@ class AboutDialog(QDialog):
 
     def __init__(self, parent=None, db_summary=""):
         super().__init__(parent)
-        self.setWindowTitle("About XRD Pro")
+        self.setWindowTitle("About Araucaria")
         self.setMinimumSize(560, 560)
         self._details = self._diagnostics(db_summary)
 
@@ -4452,7 +4471,7 @@ class AboutDialog(QDialog):
             qt = "Qt version unavailable"
         frozen = " (packaged build)" if getattr(sys, "frozen", False) else " (from source)"
         lines = [
-            f"XRD Pro {__version__}{frozen}",
+            f"Araucaria {__version__}{frozen}",
             f"{platform.platform()}  |  {platform.machine()}",
             f"Python {platform.python_version()}  |  {qt}",
         ]
@@ -4466,7 +4485,7 @@ class AboutDialog(QDialog):
 
     def _html(self):
         return f"""
-        <h2 style="margin-bottom:2px">XRD Pro <span style="font-weight:normal">
+        <h2 style="margin-bottom:2px">Araucaria X-ray Diffraction Analysis <span style="font-weight:normal">
         {__version__}</span></h2>
         <p style="margin-top:0;color:#555">Phase identification and
         microstructure analysis for X-ray powder diffraction, with a reference
@@ -5735,7 +5754,7 @@ class CheckpointFetchWorker(QThread):
 
 class XRDOriginPro(QMainWindow):
     """
-    Main application window for XRD Pro - Advanced Phase & Microstructure Analysis.
+    Main application window for Araucaria X-ray Diffraction Analysis.
     Handles data loading, processing, search-match, and TOPAS export.
     """
 
@@ -5743,14 +5762,14 @@ class XRDOriginPro(QMainWindow):
         """Initialize the main window and all components."""
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle(f"XRD Pro {__version__} - Advanced Phase & Microstructure Analysis")
+        self.setWindowTitle(f"Araucaria X-ray Diffraction Analysis {__version__}")
         # macOS puts About under the application menu, and that is where a Mac
         # user looks for it; the menu bar there is the global one, so this adds
         # nothing to the window itself. Elsewhere the program deliberately has
         # no menu bar -- every action lives in a tab -- so the button in Tab 3
         # is the only route.
         if sys.platform == "darwin":
-            about_action = QAction("About XRD Pro", self)
+            about_action = QAction("About Araucaria", self)
             about_action.setMenuRole(QAction.MenuRole.AboutRole)
             about_action.triggered.connect(self.show_about)
             self.menuBar().addMenu("&Help").addAction(about_action)
@@ -5798,7 +5817,7 @@ class XRDOriginPro(QMainWindow):
         # not buried inside the bundle:
         # - Windows/Linux --onedir: sys.executable's own directory IS that folder.
         # - macOS .app bundle: sys.executable lives inside Contents/MacOS/, three
-        #   levels below the folder that actually contains XRD_Pro.app (e.g.
+        #   levels below the folder that actually contains Araucaria.app (e.g.
         #   /Applications) -- walk up to it, otherwise a file placed next to the
         #   app icon in Finder would never be found.
         if not self.db_paths:
@@ -6688,7 +6707,7 @@ class XRDOriginPro(QMainWindow):
         self.btn_reset_sync.setStyleSheet("background-color: #F44336; color: white; font-weight: bold;")
         self.btn_reset_sync.clicked.connect(self.reset_sync_checkpoint)
 
-        self.btn_check_updates = QPushButton(f"Check for XRD Pro Updates (v{__version__})")
+        self.btn_check_updates = QPushButton(f"Check for Araucaria Updates (v{__version__})")
         self.btn_check_updates.setStyleSheet("background-color: #455A64; color: white; font-weight: bold;")
         self.btn_check_updates.setToolTip(
             "Check GitHub for a newer release of the application itself.\n"
@@ -6696,7 +6715,7 @@ class XRDOriginPro(QMainWindow):
         )
         self.btn_check_updates.clicked.connect(lambda: self.check_for_updates(silent=False))
 
-        self.btn_about = QPushButton("About XRD Pro")
+        self.btn_about = QPushButton("About Araucaria")
         self.btn_about.setStyleSheet("background-color: #607D8B; color: white; font-weight: bold;")
         self.btn_about.setToolTip(
             "Authors, licence, how to cite, and where to report a bug."
@@ -10361,10 +10380,10 @@ class XRDOriginPro(QMainWindow):
         if not available:
             if getattr(self, "_update_silent", False):
                 return
-            self._show_status("XRD Pro is up to date.", 5000)
+            self._show_status("Araucaria is up to date.", 5000)
             QMessageBox.information(
                 self, "Check for Updates",
-                f"XRD Pro {__version__} is the latest version."
+                f"Araucaria {__version__} is the latest version."
             )
             return
 
@@ -10377,7 +10396,7 @@ class XRDOriginPro(QMainWindow):
         box = QMessageBox(self)
         box.setWindowTitle("Update Available")
         box.setIcon(QMessageBox.Icon.Information)
-        box.setText(f"XRD Pro {version} is available (you have {__version__}).")
+        box.setText(f"Araucaria {version} is available (you have {__version__}).")
         box.setInformativeText(
             "Your databases, settings and workspace are untouched by an update: "
             "they live outside the application itself."
@@ -10403,14 +10422,14 @@ class XRDOriginPro(QMainWindow):
         running application is not something to do behind their back."""
         suggested = os.path.join(
             os.path.expanduser("~/Downloads"),
-            UPDATE_ASSET_BY_PLATFORM.get(sys.platform, f"XRD_Pro-{version}.zip"),
+            UPDATE_ASSET_BY_PLATFORM.get(sys.platform, f"Araucaria-{version}.zip"),
         )
         target, _ = QFileDialog.getSaveFileName(self, "Save Update Archive", suggested, "Zip archives (*.zip)")
         if not target:
             return
 
         set_busy_cursor()
-        self._show_status(f"Downloading XRD Pro {version}...")
+        self._show_status(f"Downloading Araucaria {version}...")
         # Written under a temporary name and renamed only once complete: an
         # interrupted download used to be left at the chosen name, a
         # truncated archive indistinguishable from the real one.
@@ -10428,7 +10447,7 @@ class XRDOriginPro(QMainWindow):
                         written += len(chunk)
                         if total:
                             self._show_status(
-                                f"Downloading XRD Pro {version}: {100 * written // total}%"
+                                f"Downloading Araucaria {version}: {100 * written // total}%"
                             )
                         QApplication.processEvents()
                 if total and written < total:
@@ -10445,11 +10464,11 @@ class XRDOriginPro(QMainWindow):
             return
         restore_busy_cursor()
 
-        self._show_status(f"XRD Pro {version} downloaded.", 8000)
+        self._show_status(f"Araucaria {version} downloaded.", 8000)
         QMessageBox.information(
             self, "Download Complete",
-            f"XRD Pro {version} was saved to:\n\n{target}\n\n"
-            "Quit XRD Pro, unzip the archive and replace your current "
+            f"Araucaria {version} was saved to:\n\n{target}\n\n"
+            "Quit Araucaria, unzip the archive and replace your current "
             "installation with the new one."
         )
         QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(target)))
@@ -12064,7 +12083,7 @@ class XRDOriginPro(QMainWindow):
             with open(inp_fp, 'w', encoding='utf-8') as f:
                 # Header
                 f.write("'Input file for Rietveld Refinement\n")
-                f.write(f"'Created {dt.now().strftime('%d-%b-%Y')} by XRD Pro\n")
+                f.write(f"'Created {dt.now().strftime('%d-%b-%Y')} by Araucaria\n")
                 f.write("'Phases found: "
                         + ', '.join(self._topas_phase_label(p) or p['name']
                                     for p in self.confirmed_phases) + "\n")
@@ -12407,7 +12426,7 @@ class XRDOriginPro(QMainWindow):
         self._last_kinetics_data = results
         # A series labelled in minutes/seconds is isothermal and supports an
         # Avrami fit; one labelled in C/K is a temperature ramp and does not.
-        self._kinetics_unit = seen_units.pop() if len(seen_units) == 1 else None
+        self._kinetics_unit = next(iter(seen_units)) if len(seen_units) == 1 else None
         self.fig_kin.clf()
         ax1 = self.fig_kin.add_subplot(111)
         ax2 = ax1.twinx()
@@ -12433,7 +12452,7 @@ class XRDOriginPro(QMainWindow):
             l_area, = ax2.plot(t_data['temps'], area_plot, 's-', color=c, label=area_label, linewidth=2)
             l_shift, = ax1.plot(t_data['temps'], shift_plot, 'o--', color=c, alpha=0.4, label=shift_label, linewidth=1)
             lines.extend([l_area, l_shift])
-        ax1.set_xlabel('Temperature / Scan Index', fontsize=self.spin_f_label.value())
+        ax1.set_xlabel(series_axis_label(seen_units), fontsize=self.spin_f_label.value())
         if relative:
             ax1.set_ylabel('Δ Peak Position (2θ, from first scan)', color='#555555', fontsize=self.spin_f_label.value(), fontweight='bold')
             ax2.set_ylabel('Integrated Area (% of first scan)', color='#111111', fontsize=self.spin_f_label.value(), fontweight='bold')
@@ -13180,7 +13199,7 @@ class XRDOriginPro(QMainWindow):
         # every normalised row.
         offset = self.spin_offset.value()
 
-        rows = []
+        rows, series_units = [], set()
         for i, ds in enumerate(self.datasets):
             if not self.is_visible(i):
                 continue
@@ -13192,9 +13211,10 @@ class XRDOriginPro(QMainWindow):
                 if z_max > 0:
                     z_row = z_row / z_max
             if ds.get("series_value") is not None:
-                y_val = float(ds["series_value"])
+                y_val, unit = float(ds["series_value"]), (ds.get("series_unit") or None)
             else:
-                y_val, _unit = parse_series_variable(ds['label'], fallback=i + 1)
+                y_val, unit = parse_series_variable(ds['label'], fallback=i + 1)
+            series_units.add(unit)
             # The colour travels with its own row. Indexing self.datasets by
             # the row counter instead gave every curve the colour of a
             # different scan as soon as any scan was unchecked.
@@ -13210,6 +13230,11 @@ class XRDOriginPro(QMainWindow):
         Z = np.array([r[1] for r in rows])
         row_colors = [r[2] for r in rows]
         X, Y = np.meshgrid(common_x, Y_indices)
+        # Axis titles name the quantities and their units, as a figure taken
+        # straight into a paper needs, rather than listing the alternatives.
+        x_mode = self.combo_xaxis.currentText()
+        x_title = "2θ (°)" if "2θ" in x_mode else ("1/Q (Å)" if "1/Q" in x_mode else "d (Å)")
+        y_title = series_axis_label(series_units)
         if "3D" in plot_type:
             ax = self.figure_insitu.add_subplot(111, projection='3d')
             # axlim_clip: unlike a 2D axes, a 3D one does not clip its data to
@@ -13236,14 +13261,14 @@ class XRDOriginPro(QMainWindow):
                     ax.plot(X[idx], Z[idx], zs=Y_indices[idx], zdir='y', color=row_colors[idx],
                             axlim_clip=True)
             ax.set_zlabel('Intensity' + (' (Norm)' if normalize else ''))
-            ax.set_ylabel('Scan / Temp')
-            ax.set_xlabel('2θ / d-spacing')
+            ax.set_ylabel(y_title)
+            ax.set_xlabel(x_title)
         else:
             ax = self.figure_insitu.add_subplot(111)
             c = ax.pcolormesh(X, Y, Z, cmap=cmap, shading='auto')
             self.figure_insitu.colorbar(c, ax=ax, label='Intensity' + (' (Norm)' if normalize else ''))
-            ax.set_ylabel('Scan Index / Temperature')
-            ax.set_xlabel('2θ / d-spacing')
+            ax.set_ylabel(y_title)
+            ax.set_xlabel(x_title)
         self.canvas_insitu.draw_idle()
         self._set_plot_tab(2)
 
@@ -16215,7 +16240,7 @@ if __name__ == "__main__":
 
     # macOS (and Linux) launch GUI apps via launchd with a default open-file
     # ceiling of just 256 (`launchctl limit maxfiles` -- confirmed directly),
-    # regardless of the much higher default a Terminal shell gets. XRD Pro's
+    # regardless of the much higher default a Terminal shell gets. Araucaria's
     # Incremental Update can have several concurrent HTTP connections, a
     # SQLite connection, and a multiprocessing.Pool's worker pipes open at
     # once, and after enough hours of heavy sync/retry activity in a single
@@ -16250,12 +16275,12 @@ if __name__ == "__main__":
         # window between installing the hook and the later assignment would
         # hit a NameError while trying to write the crash log, silently
         # swallowed by that hook's own except-block -- the crash would reach
-        # stderr but never xrd_pro_crash.log.
+        # stderr but never araucaria_crash.log.
         if getattr(sys, 'frozen', False):
             base_dir = os.path.dirname(sys.executable)
         else:
             base_dir = os.path.dirname(os.path.abspath(__file__))
-        crash_log = os.path.join(_log_dir(), "xrd_pro_crash.log")
+        crash_log = os.path.join(_log_dir(), "araucaria_crash.log")
 
         # PyQt6's default behavior for an unhandled Python exception raised
         # inside a Qt slot (e.g. a button click handler) is to call qFatal(),
@@ -16303,7 +16328,7 @@ if __name__ == "__main__":
         # xrd_icon.* is bundled into the executable's own directory by the
         # PyInstaller spec (datas), so unlike starter_db.sqlite this should NOT
         # walk up to the folder containing the .app -- it lives inside
-        # Contents/MacOS/ on macOS, or next to XRD_Pro.exe on Windows.
+        # Contents/MacOS/ on macOS, or next to Araucaria.exe on Windows.
         # (base_dir was already computed above, before the excepthook install.)
 
         # Try multiple icon formats for better compatibility
@@ -16345,8 +16370,8 @@ if __name__ == "__main__":
         traceback.print_exc()
         try:
             QMessageBox.critical(
-                None, "XRD Pro - Fatal Error",
-                "XRD Pro could not start.\n\n"
+                None, "Araucaria - Fatal Error",
+                "Araucaria could not start.\n\n"
                 f"{traceback.format_exc().strip().splitlines()[-1]}\n\n"
                 "Details were written to the log file next to the application."
             )

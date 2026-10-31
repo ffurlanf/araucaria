@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>XRD Pro — Tutorials</title>
+<title>Araucaria — Tutorials</title>
 <style>
 :root { color-scheme: light; }
 body { max-width: 52rem; margin: 2rem auto; padding: 0 1.5rem;
@@ -38,7 +38,7 @@ hr { border: none; border-top: 1px solid #e4e4e4; margin: 2em 0; }
 <body>
 <nav class="toc"><strong>The five tutorials</strong><ol><li><a href="#t01">1. Identifying the phases in a mixture</a></li><li><a href="#t02">2. When a phase refuses to surface</a></li><li><a href="#t03">3. Crystallite size and microstrain</a></li><li><a href="#t04">4. Semi-quantitative analysis and Rietveld handover</a></li><li><a href="#t05">5. Following a reaction in situ</a></li></ol><p class="toc-data">and <a href="#data">the measurements they use</a>.</p></nav>
 <section id="index">
-<h1>XRD Pro tutorials</h1>
+<h1>Araucaria tutorials</h1>
 <p>Five worked examples, each one a complete analysis from a real measurement to a
 result you can check. They are meant to be followed in front of the program,
 and they are separate from <a href="MANUAL.html">the manual</a>: the manual describes
@@ -60,31 +60,31 @@ each tutorial says what the common causes are.</p>
 <td>1</td>
 <td><a href="#t01">Identifying the phases in a mixture</a></td>
 <td>The whole path from a raw file to confirmed phases</td>
-<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/mixture-al2o3-tio2-nacl">Al₂O₃ / TiO₂ / NaCl, 1:1:1</a></td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/mixture-al2o3-tio2-nacl">Al₂O₃ / TiO₂ / NaCl, 1:1:1</a></td>
 </tr>
 <tr>
 <td>2</td>
 <td><a href="#t02">When a phase refuses to surface</a></td>
 <td>Iterative search, composition filters, why a real phase can rank seventh</td>
-<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/cpd-1e">CPD-1e round robin</a></td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/cpd-1e">CPD-1e round robin</a></td>
 </tr>
 <tr>
 <td>3</td>
 <td><a href="#t03">Crystallite size and microstrain</a></td>
 <td>Profile fitting, the instrument function, Williamson-Hall</td>
-<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/cpd-y2o3">CPD Y₂O₃ width standard</a></td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/cpd-y2o3">CPD Y₂O₃ width standard</a></td>
 </tr>
 <tr>
 <td>4</td>
 <td><a href="#t04">Semi-quantitative analysis and Rietveld handover</a></td>
 <td>RIR from the structures, exporting to TOPAS-Academic</td>
-<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/mixture-al2o3-tio2-nacl">Al₂O₃ / TiO₂ / NaCl, 1:1:1</a></td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/mixture-al2o3-tio2-nacl">Al₂O₃ / TiO₂ / NaCl, 1:1:1</a></td>
 </tr>
 <tr>
 <td>5</td>
 <td><a href="#t05">Following a reaction in situ</a></td>
 <td>Loading a series, the temperature map, tracking a reflection</td>
-<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/insitu-al2o3-nacl">Al₂O₃ / NaCl heated 200–500 °C</a></td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/insitu-al2o3-nacl">Al₂O₃ / NaCl heated 200–500 °C</a></td>
 </tr>
 </tbody>
 </table>
@@ -94,7 +94,7 @@ measured. Nothing has to be downloaded separately except the reference
 database.</p>
 <h2>Before you start</h2>
 <p>You need a reference database. Either download the pre-built one linked from
-the <a href="https://github.com/ffurlanf/xrd-pro">README</a> — it comes as a single zip archive; unzip it
+the <a href="https://github.com/ffurlanf/araucaria">README</a> — it comes as a single zip archive; unzip it
 first — and point the program at the <code>.sqlite</code> file with <strong>Add Database</strong>
 in the Phase ID tab, or build your own with <strong>Incremental Update from COD</strong>,
 which takes hours. Tutorials 1, 2 and 4 cannot be done without one; tutorial 5
@@ -112,7 +112,7 @@ teaches you nothing about the day it does not.</p>
 <p><strong>Sample.</strong> A laboratory powder made from equal masses of α-Al₂O₃, TiO₂ and
 NaCl, measured with Cu Kα₁ from 24° to 131.5° 2θ in 0.015° steps. You know
 three phases are present; the program does not.</p>
-<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/xrd-pro/blob/main/docs/tutorials/data/mixture-al2o3-tio2-nacl/X.xy"><code>data/mixture-al2o3-tio2-nacl/X.xy</code></a></p>
+<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/araucaria/blob/main/docs/tutorials/data/mixture-al2o3-tio2-nacl/X.xy"><code>data/mixture-al2o3-tio2-nacl/X.xy</code></a></p>
 <p><strong>Result to aim for.</strong> All three identified, and every detected peak accounted
 for.</p>
 <p><strong>Time.</strong> About five minutes.</p>
@@ -364,7 +364,7 @@ which continues from here with the three phases confirmed.</p>
 <p><strong>Sample.</strong> CPD-1e, one of the IUCr Commission on Powder Diffraction&rsquo;s
 quantitative-analysis round-robin mixtures: 55.12% α-Al₂O₃, 29.62% CaF₂ and
 15.25% ZnO by mass, as prepared. Measured with unstripped Cu Kα, 5° to 150° 2θ.</p>
-<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/xrd-pro/blob/main/docs/tutorials/data/cpd-1e/CPD-1E.RAW"><code>data/cpd-1e/CPD-1E.RAW</code></a></p>
+<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/araucaria/blob/main/docs/tutorials/data/cpd-1e/CPD-1E.RAW"><code>data/cpd-1e/CPD-1E.RAW</code></a></p>
 <p><strong>The problem.</strong> Two of the three phases come out at the top immediately. The
 third does not, and no amount of re-running the same search will change that.</p>
 <p><strong>What you learn.</strong> Why a genuinely present phase can rank seventh, and the three
@@ -584,7 +584,7 @@ Commission on Powder Diffraction with its quantitative-analysis round robin: a
 single phase, measured with unstripped Cu Kα from 5° to 150° 2θ. A single-phase
 standard is the right thing to learn on, because you can tell immediately when
 something has gone wrong.</p>
-<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/xrd-pro/blob/main/docs/tutorials/data/cpd-y2o3/CPD-Y2O3.RAW"><code>data/cpd-y2o3/CPD-Y2O3.RAW</code></a></p>
+<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/araucaria/blob/main/docs/tutorials/data/cpd-y2o3/CPD-Y2O3.RAW"><code>data/cpd-y2o3/CPD-Y2O3.RAW</code></a></p>
 <p><strong>What you learn.</strong> How a measured peak width becomes a crystallite size, why
 the instrument has to be subtracted before it means anything, and what the
 unstripped Kα₂ does to the answer if it is not handled.</p>
@@ -804,7 +804,7 @@ obvious once you look.</p>
 <p><strong>Starting point.</strong> The end of <a href="#t01">tutorial 1</a>: the
 1:1:1 Al₂O₃ / TiO₂ / NaCl mixture with all three phases confirmed and all 63
 peaks explained.</p>
-<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/xrd-pro/blob/main/docs/tutorials/data/mixture-al2o3-tio2-nacl/X.xy"><code>data/mixture-al2o3-tio2-nacl/X.xy</code></a>,
+<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/araucaria/blob/main/docs/tutorials/data/mixture-al2o3-tio2-nacl/X.xy"><code>data/mixture-al2o3-tio2-nacl/X.xy</code></a>,
 the same file as tutorial 1.</p>
 <p><strong>What you learn.</strong> How to get weight fractions without a Rietveld refinement,
 how far to trust them, and how to hand the same analysis to TOPAS-Academic when
@@ -937,7 +937,7 @@ TOPAS during refinement.</p>
 <p>The file is a starting point, not a finished refinement. It opens with the
 phases it contains and the usual refinement bookkeeping:</p>
 <pre><code>'Input file for Rietveld Refinement
-'Created 12-Sep-2026 by XRD Pro
+'Created 12-Sep-2026 by Araucaria
 'Phases found: Al2O3 [ID 1000032], Rutile - TiO2 [ID 9007432], Halite - NaCl [ID 9008678]
 r_wp 0  r_exp 0  r_p 0  gof 0
 iters 1000
@@ -1138,7 +1138,7 @@ intensity. Overriding that phase&rsquo;s RIR does not fix an intensity problem.<
 <h1>5. Following a reaction in situ</h1>
 <p><strong>Sample.</strong> An Al₂O₃ / NaCl mixture measured at sixteen temperatures from
 200 °C to 500 °C in 20 °C steps, one scan per temperature, 24° to 80.7° 2θ.</p>
-<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/insitu-al2o3-nacl"><code>data/insitu-al2o3-nacl/</code></a> — sixteen <code>.xy</code>
+<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/insitu-al2o3-nacl"><code>data/insitu-al2o3-nacl/</code></a> — sixteen <code>.xy</code>
 files, <code>CS_t200C.xy</code> through <code>CS_t500C.xy</code>.</p>
 <p><strong>What you learn.</strong> How to load a series so the program knows the temperatures,
 how to see the whole run at once, and how to pull a quantitative trend out of
@@ -1302,25 +1302,25 @@ compare against the same result.</p>
 </thead>
 <tbody>
 <tr>
-<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/mixture-al2o3-tio2-nacl"><code>mixture-al2o3-tio2-nacl/</code></a></td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/mixture-al2o3-tio2-nacl"><code>mixture-al2o3-tio2-nacl/</code></a></td>
 <td>1 and 4</td>
 <td>α-Al₂O₃ + TiO₂ + NaCl, equal masses</td>
 <td>Cu Kα₁, 24.000–131.535° 2θ, 0.015° step, 7170 points</td>
 </tr>
 <tr>
-<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/cpd-1e"><code>cpd-1e/</code></a></td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/cpd-1e"><code>cpd-1e/</code></a></td>
 <td>2</td>
 <td>CPD-1e: α-Al₂O₃ + CaF₂ + ZnO</td>
 <td>Cu Kα (unstripped), 5.00–150.00° 2θ, 0.02° step, 7251 points</td>
 </tr>
 <tr>
-<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/cpd-y2o3"><code>cpd-y2o3/</code></a></td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/cpd-y2o3"><code>cpd-y2o3/</code></a></td>
 <td>3</td>
 <td>CPD Y₂O₃, the instrumental-width standard</td>
 <td>Cu Kα (unstripped), 5.00–150.00° 2θ, 0.02° step, 7251 points</td>
 </tr>
 <tr>
-<td><a href="https://github.com/ffurlanf/xrd-pro/tree/main/docs/tutorials/data/insitu-al2o3-nacl"><code>insitu-al2o3-nacl/</code></a></td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/insitu-al2o3-nacl"><code>insitu-al2o3-nacl/</code></a></td>
 <td>5</td>
 <td>α-Al₂O₃ + NaCl heated in situ</td>
 <td>16 scans, 200–500 °C in 20 °C steps, 24.000–80.685° 2θ, 0.015° step</td>
@@ -1328,7 +1328,7 @@ compare against the same result.</p>
 </tbody>
 </table>
 <h2>File formats</h2>
-<p><code>.xy</code> files are two columns, 2θ and counts, with no header — the format XRD Pro
+<p><code>.xy</code> files are two columns, 2θ and counts, with no header — the format Araucaria
 writes and the one every other program reads. They carry no wavelength, so the
 <strong>Confirm Radiation</strong> dialog appears when you load them; the table above says
 what to choose.</p>
@@ -1354,7 +1354,7 @@ third of the specimen.</p>
 <p><strong>CPD Y₂O₃</strong> is not one of the mixtures. The organisers added it for
 participants who needed to determine instrumental peak widths on their own
 equipment. Note what that does <em>not</em> make it: it is not the source of the
-Caglioti coefficients XRD Pro ships, which were fitted from a NIST Si standard
+Caglioti coefficients Araucaria ships, which were fitted from a NIST Si standard
 measured on the authors&rsquo; diffractometer, and it is not a width standard for
 anyone whose data came from another machine. Tutorial 3 uses it as a clean
 single-phase pattern to learn profile fitting on.</p>

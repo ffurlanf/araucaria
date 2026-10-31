@@ -1,7 +1,7 @@
-; Inno Setup script for the XRD Pro Windows installer.
+; Inno Setup script for the Araucaria Windows installer.
 ;
-; Wraps the PyInstaller --onedir output (dist\XRD_Pro\) into a single
-; XRD_Pro-Windows-Setup.exe. Build it AFTER `python build.py` with:
+; Wraps the PyInstaller --onedir output (dist\Araucaria\) into a single
+; Araucaria-Windows-Setup.exe. Build it AFTER `python build.py` with:
 ;
 ;     ISCC.exe /DAppVersion=1.0.0 installer\xrd_pro.iss
 ;
@@ -19,8 +19,8 @@
 #ifndef AppVersion
   #define AppVersion "1.0.0"
 #endif
-#define AppName "XRD Pro"
-#define AppExe  "XRD_Pro.exe"
+#define AppName "Araucaria"
+#define AppExe  "Araucaria.exe"
 
 [Setup]
 ; Never change this GUID: it is how upgrades find the previous installation.
@@ -28,7 +28,7 @@ AppId={{6D0B7E52-3C1A-4B8E-9F57-2A4C81E0D9B3}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher=LCCEM
-AppPublisherURL=https://github.com/ffurlanf/xrd-pro
+AppPublisherURL=https://github.com/ffurlanf/araucaria
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 PrivilegesRequired=lowest
@@ -36,7 +36,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
-OutputBaseFilename=XRD_Pro-Windows-Setup
+OutputBaseFilename=Araucaria-Windows-Setup
 SetupIconFile=..\xrd_icon.ico
 UninstallDisplayIcon={app}\{#AppExe}
 LicenseFile=..\LICENSE
@@ -56,7 +56,7 @@ Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortugue
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "..\dist\XRD_Pro\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "..\dist\Araucaria\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"

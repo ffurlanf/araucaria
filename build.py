@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-Build script for XRD Pro. Thin wrapper around `pyinstaller xrd_pro.spec`:
+Build script for Araucaria. Thin wrapper around `pyinstaller xrd_pro.spec`:
 cleans previous build artifacts, sanity-checks the environment isn't
 contaminated with unrelated packages, then runs PyInstaller.
 
@@ -15,7 +15,7 @@ jupyter/sklearn/dask/etc. installed alongside the real dependencies is the
 single biggest cause of a bloated build -- much bigger than any spec setting.
 
 Windows executables cannot be cross-compiled from macOS/Linux: this script
-must be run natively on Windows to produce XRD_Pro.exe.
+must be run natively on Windows to produce Araucaria.exe.
 """
 
 import os
@@ -67,7 +67,7 @@ def check_environment():
         print()
         print("WARNING: the following unrelated packages are importable in this")
         print("environment and WILL be considered for bundling by PyInstaller,")
-        print("even though XRD Pro never imports them:")
+        print("even though Araucaria never imports them:")
         for pkg in found:
             print(f"  - {pkg}")
         print()
@@ -115,24 +115,24 @@ def print_next_steps():
     print("BUILD COMPLETE")
     print("=" * 60)
     if system == 'Darwin':
-        target = 'dist/XRD_Pro.app'
+        target = 'dist/Araucaria.app'
         size = subprocess.run(['du', '-sh', target], capture_output=True, text=True).stdout.strip()
         print(f"App bundle: {target}  ({size.split()[0] if size else '?'})")
-        print(f"Copy starter_db.sqlite next to it, i.e. into dist/ alongside XRD_Pro.app")
+        print(f"Copy starter_db.sqlite next to it, i.e. into dist/ alongside Araucaria.app")
         print(f"(NOT inside the .app bundle) -- the app looks for it there on first launch.")
         print()
         print("Sanity check before distributing:")
         print(f"  open {target}")
-        print("  then check ~/Library/Logs/XRD Pro/xrd_pro_error.log if it doesn't open")
+        print("  then check ~/Library/Logs/Araucaria/araucaria_error.log if it doesn't open")
         print("  (the app never writes inside its own bundle, which would break its signature).")
     elif system == 'Windows':
-        target = os.path.join('dist', 'XRD_Pro')
-        print(f"App folder: {target}\\XRD_Pro.exe")
-        print(f"Copy starter_db.sqlite into {target}\\ (same folder as XRD_Pro.exe).")
+        target = os.path.join('dist', 'Araucaria')
+        print(f"App folder: {target}\\Araucaria.exe")
+        print(f"Copy starter_db.sqlite into {target}\\ (same folder as Araucaria.exe).")
     elif system == 'Linux':
-        target = os.path.join('dist', 'XRD_Pro')
-        print(f"App folder: {target}/XRD_Pro")
-        print(f"Copy starter_db.sqlite into {target}/ (same folder as the XRD_Pro binary).")
+        target = os.path.join('dist', 'Araucaria')
+        print(f"App folder: {target}/Araucaria")
+        print(f"Copy starter_db.sqlite into {target}/ (same folder as the Araucaria binary).")
         print("Runtime dependencies (Qt's xcb platform plugin): on a minimal install,")
         print("`sudo apt install libxcb-cursor0 libxkbcommon-x11-0 libegl1` (Debian/Ubuntu)")
         print("or the equivalent packages for your distro.")
@@ -141,7 +141,7 @@ def print_next_steps():
     print()
     print("Reminder: Windows builds cannot be produced on macOS. Run this same")
     print("script (`python build.py`) on an actual Windows machine, from a venv")
-    print("matching requirements.txt, to get XRD_Pro.exe.")
+    print("matching requirements.txt, to get Araucaria.exe.")
 
 
 def main():
@@ -153,7 +153,7 @@ def main():
         sys.exit(1)
 
     print("=" * 60)
-    print("XRD PRO BUILD")
+    print("ARAUCARIA BUILD")
     print(f"Platform: {platform.system()} {platform.machine()}")
     print("=" * 60)
     print()

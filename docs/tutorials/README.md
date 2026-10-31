@@ -1,4 +1,4 @@
-# XRD Pro tutorials
+# Araucaria tutorials
 
 Five worked examples, each one a complete analysis from a real measurement to a
 result you can check. They are meant to be followed in front of the program,

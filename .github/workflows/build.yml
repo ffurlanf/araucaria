@@ -1,6 +1,6 @@
 name: Build
 
-# Builds standalone XRD Pro executables for macOS, Windows, and Linux via
+# Builds standalone Araucaria executables for macOS, Windows, and Linux via
 # PyInstaller. Windows and Linux binaries cannot be cross-compiled from
 # macOS (or each other), which is why this runs on native runners for each
 # platform instead of a single job.
@@ -50,9 +50,9 @@ jobs:
         run: |
           import json, os
           entries = {
-              "macos": {"os": "macos-latest", "artifact_name": "XRD_Pro-macOS"},
-              "windows": {"os": "windows-latest", "artifact_name": "XRD_Pro-Windows"},
-              "linux": {"os": "ubuntu-latest", "artifact_name": "XRD_Pro-Linux"},
+              "macos": {"os": "macos-latest", "artifact_name": "Araucaria-macOS"},
+              "windows": {"os": "windows-latest", "artifact_name": "Araucaria-Windows"},
+              "linux": {"os": "ubuntu-latest", "artifact_name": "Araucaria-Linux"},
           }
           pick = os.environ["PLATFORM"]
           chosen = list(entries.values()) if pick == "all" else [entries[pick]]
@@ -103,13 +103,13 @@ jobs:
       - name: Package macOS app bundle
         if: runner.os == 'macOS'
         run: |
-          ditto -c -k --sequesterRsrc --keepParent dist/XRD_Pro.app dist/${{ matrix.artifact_name }}.zip
+          ditto -c -k --sequesterRsrc --keepParent dist/Araucaria.app dist/${{ matrix.artifact_name }}.zip
 
       - name: Package Windows build
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path dist/XRD_Pro/* -DestinationPath dist/${{ matrix.artifact_name }}.zip
+          Compress-Archive -Path dist/Araucaria/* -DestinationPath dist/${{ matrix.artifact_name }}.zip
 
       # Tag builds also ship an installer. Inno Setup is preinstalled on
       # windows-latest; the choco line is a fallback if that ever changes.
@@ -125,13 +125,13 @@ jobs:
       - name: Package Linux build
         if: runner.os == 'Linux'
         run: |
-          cd dist && zip -r ${{ matrix.artifact_name }}.zip XRD_Pro
+          cd dist && zip -r ${{ matrix.artifact_name }}.zip Araucaria
 
       - name: Attach installer to release
         if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/XRD_Pro-Windows-Setup.exe
+          files: dist/Araucaria-Windows-Setup.exe
           fail_on_unmatched_files: true
 
       # Release builds publish straight from the job that produced them.

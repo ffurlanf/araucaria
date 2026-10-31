@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-PyInstaller spec for XRD Pro.
+PyInstaller spec for Araucaria.
 
 One spec file for both macOS and Windows (branches on sys.platform at the
 bottom). Build with:
@@ -10,12 +10,12 @@ bottom). Build with:
 Run this from a virtual environment that matches requirements.txt exactly.
 A build environment with extra unrelated packages installed (jupyter,
 sklearn, dask, sphinx, ...) will get bundled into the executable even though
-XRD Pro never imports them -- that is what made previous builds balloon to
+Araucaria never imports them -- that is what made previous builds balloon to
 over a gigabyte. See build.py for an environment sanity check.
 
 starter_db.sqlite is NOT bundled here on purpose: it is a multi-GB research
 database, not application code. Copy it next to the built executable
-(dist/XRD_Pro/ on Windows, next to XRD_Pro.app on macOS) after building --
+(dist/Araucaria/ on Windows, next to Araucaria.app on macOS) after building --
 the app auto-detects it there on first launch.
 """
 import os
@@ -90,7 +90,7 @@ if os.path.exists('xrd_icon.ico'):
 #    even when using a clean venv).
 # 2. PyQt6 ships as ONE monolithic wheel containing every Qt6 module
 #    (WebEngine, 3D, Multimedia, Bluetooth, QML/Quick, ...) whether you use
-#    them or not -- there is no "install only QtWidgets" option. XRD Pro only
+#    them or not -- there is no "install only QtWidgets" option. Araucaria only
 #    uses QtCore/QtGui/QtWidgets/QtPrintSupport, so everything else is
 #    excluded here to avoid bundling hundreds of MB of unused Qt binaries.
 excludes = [
@@ -107,7 +107,7 @@ excludes = [
     # runtime even though the app never calls it directly -- excluding it
     # crashes the app at startup with ModuleNotFoundError. Confirmed by an
     # actual build+launch test, not just reasoning about it.
-    # PyQt6 submodules XRD Pro never imports
+    # PyQt6 submodules Araucaria never imports
     'PyQt6.QtWebEngineCore', 'PyQt6.QtWebEngineWidgets', 'PyQt6.QtWebEngineQuick',
     'PyQt6.QtMultimedia', 'PyQt6.QtMultimediaWidgets',
     'PyQt6.QtBluetooth', 'PyQt6.QtNfc', 'PyQt6.QtPositioning', 'PyQt6.QtSensors',
@@ -159,7 +159,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='XRD_Pro',
+    name='Araucaria',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -181,26 +181,26 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name='XRD_Pro',
+    name='Araucaria',
 )
 
 if sys.platform == 'darwin':
     app = BUNDLE(
         coll,
-        name='XRD_Pro.app',
+        name='Araucaria.app',
         icon='xrd_icon.icns' if os.path.exists('xrd_icon.icns') else None,
-        bundle_identifier='com.lccem.xrdpro',
+        bundle_identifier='com.lccem.araucaria',
         info_plist={
             'NSHighResolutionCapable': 'True',
-            'CFBundleName': 'XRD Pro',
-            'CFBundleDisplayName': 'XRD Pro - Advanced Phase & Microstructure Analysis',
+            'CFBundleName': 'Araucaria',
+            'CFBundleDisplayName': 'Araucaria X-ray Diffraction Analysis',
             'CFBundleVersion': APP_VERSION,
             'CFBundleShortVersionString': APP_VERSION,
             'NSHumanReadableCopyright': 'LCCEM',
             'LSMinimumSystemVersion': '11.0.0',
             # Deliberately NOT registering CFBundleDocumentTypes for extensions like
             # .txt/.csv/.dat/.raw: those are far too generic. Declaring them as a
-            # "Viewer" role made macOS treat XRD Pro as a candidate app for opening
+            # "Viewer" role made macOS treat Araucaria as a candidate app for opening
             # such files system-wide, which caused a storm of instances (10+ seen)
             # each launched with a file path in argv, each hitting `if len(sys.argv)
             # > 1` at startup and popping the radiation dialog unprompted. Users load

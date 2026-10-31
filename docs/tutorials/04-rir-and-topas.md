@@ -141,7 +141,7 @@ phases it contains and the usual refinement bookkeeping:
 
 ```
 'Input file for Rietveld Refinement
-'Created 12-Sep-2026 by XRD Pro
+'Created 12-Sep-2026 by Araucaria
 'Phases found: Al2O3 [ID 1000032], Rutile - TiO2 [ID 9007432], Halite - NaCl [ID 9008678]
 r_wp 0  r_exp 0  r_p 0  gof 0
 iters 1000

@@ -14,7 +14,7 @@ compare against the same result.
 
 ## File formats
 
-`.xy` files are two columns, 2θ and counts, with no header — the format XRD Pro
+`.xy` files are two columns, 2θ and counts, with no header — the format Araucaria
 writes and the one every other program reads. They carry no wavelength, so the
 **Confirm Radiation** dialog appears when you load them; the table above says
 what to choose.
@@ -46,7 +46,7 @@ third of the specimen.
 **CPD Y₂O₃** is not one of the mixtures. The organisers added it for
 participants who needed to determine instrumental peak widths on their own
 equipment. Note what that does *not* make it: it is not the source of the
-Caglioti coefficients XRD Pro ships, which were fitted from a NIST Si standard
+Caglioti coefficients Araucaria ships, which were fitted from a NIST Si standard
 measured on the authors' diffractometer, and it is not a width standard for
 anyone whose data came from another machine. Tutorial 3 uses it as a clean
 single-phase pattern to learn profile fitting on.
