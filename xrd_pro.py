@@ -6950,6 +6950,42 @@ class XRDOriginPro(QMainWindow):
         self.combo_ys.addItems(["Linear", "Log10", "Square Root (sqrt)"])
         self.combo_ys.currentIndexChanged.connect(self.update_plot)
 
+        # Normalization puts patterns measured with different counting times,
+        # sample amounts or sources on one intensity scale for comparative
+        # figures. It changes only what is drawn: peak detection, fitting,
+        # search-match, RIR and microstructure all keep the measured counts,
+        # whose Poisson noise the peak detector's threshold is stated in.
+        self.combo_norm = QComboBox()
+        self.combo_norm.addItems(["None", "Maximum = 1", "Integrated area (mean = 1)", "Reference peak = 1"])
+        self.combo_norm.setToolTip(
+            "Scales each pattern for display only, so patterns can be compared in one figure.\n"
+            "Maximum: the strongest point becomes 1.\n"
+            "Integrated area: the mean intensity over the whole pattern becomes 1.\n"
+            "Reference peak: the highest point within the window around the chosen 2θ becomes 1,\n"
+            "e.g. a reflection of an internal standard.\n"
+            "Uses the background-subtracted intensity when 'Apply Background' is on.")
+        self.spin_norm_ref = QDoubleSpinBox()
+        self.spin_norm_ref.setRange(0.0, 180.0)
+        self.spin_norm_ref.setDecimals(3)
+        self.spin_norm_ref.setSuffix(" °")
+        self.spin_norm_ref.setValue(31.7)
+        self.spin_norm_win = QDoubleSpinBox()
+        self.spin_norm_win.setRange(0.01, 5.0)
+        self.spin_norm_win.setDecimals(2)
+        self.spin_norm_win.setSingleStep(0.05)
+        self.spin_norm_win.setPrefix("± ")
+        self.spin_norm_win.setSuffix(" °")
+        self.spin_norm_win.setValue(0.30)
+        norm_ref_row = QHBoxLayout()
+        norm_ref_row.addWidget(self.spin_norm_ref)
+        norm_ref_row.addWidget(self.spin_norm_win)
+        self.combo_norm.currentIndexChanged.connect(self._on_normalization_changed)
+        self.spin_norm_ref.valueChanged.connect(self.update_plot_keep_zoom)
+        self.spin_norm_win.valueChanged.connect(self.update_plot_keep_zoom)
+        self.spin_norm_ref.setEnabled(False)
+        self.spin_norm_win.setEnabled(False)
+        self._norm_mode_shown = "None"
+
         self.spin_offset = QDoubleSpinBox()
         self.spin_offset.setRange(0, 1e9)
         self.spin_offset.setSingleStep(500)
@@ -6972,6 +7008,8 @@ class XRDOriginPro(QMainWindow):
         self.y_range.editingFinished.connect(self.update_plot)
 
         ef.addRow("Y-Axis Transform:", self.combo_ys)
+        ef.addRow("Normalization:", self.combo_norm)
+        ef.addRow("Reference 2θ:", norm_ref_row)
         ef.addRow("Vertical Offset:", self.spin_offset)
         ef.addRow("Line Width:", self.spin_line_w)
         ef.addRow("Axis Line Width:", self.spin_axis_w)
@@ -13809,13 +13847,7 @@ class XRDOriginPro(QMainWindow):
                     for j, (r_x, r_y) in enumerate(ds["bg_anchors"]):
                         sort_idx = np.argsort(x_raw)
                         px = np.interp(r_x, x_raw[sort_idx], x_p[sort_idx])
-                        if "Log10" in y_trans:
-                            py = np.log10(max(r_y, 1e-6))
-                        elif "sqrt" in y_trans:
-                            py = np.sqrt(max(r_y, 0))
-                        else:
-                            py = r_y
-                        py += (i * offset)
+                        py = self._y_to_display(r_y, ds.get("_norm_factor", 1.0)) + (i * offset)
                         screen_pt = self.ax.transData.transform((px, py))
                         dist = np.sqrt((screen_pt[0] - mouse_x) ** 2 + (screen_pt[1] - mouse_y) ** 2)
                         if dist < min_pixel_dist:
@@ -13844,12 +13876,7 @@ class XRDOriginPro(QMainWindow):
                 click_x_raw = np.interp(event.xdata, ds["current_x_plot"][sort_idx], x_raw[sort_idx])
                 if is_bg_mode:
                     clicked_trans_y = event.ydata - (best_ds_idx * offset)
-                    if "Log10" in y_trans:
-                        raw_y = 10 ** clicked_trans_y
-                    elif "sqrt" in y_trans:
-                        raw_y = max(clicked_trans_y, 0) ** 2
-                    else:
-                        raw_y = clicked_trans_y
+                    raw_y = self._y_from_display(clicked_trans_y, ds.get("_norm_factor", 1.0))
                     ds["bg_anchors"].append((click_x_raw, raw_y))
                     self.update_plot_keep_zoom()
                 elif is_peak_mode:
@@ -14033,13 +14060,7 @@ class XRDOriginPro(QMainWindow):
                     for j, (r_x, r_y) in enumerate(ds["bg_anchors"]):
                         sort_idx = np.argsort(x_raw)
                         px = np.interp(r_x, x_raw[sort_idx], x_p[sort_idx])
-                        if "Log10" in y_trans:
-                            py = np.log10(max(r_y, 1e-6))
-                        elif "sqrt" in y_trans:
-                            py = np.sqrt(max(r_y, 0))
-                        else:
-                            py = r_y
-                        py += (i * offset)
+                        py = self._y_to_display(r_y, ds.get("_norm_factor", 1.0)) + (i * offset)
                         screen_pt = self.ax.transData.transform((px, py))
                         dist = np.sqrt((screen_pt[0] - mouse_x) ** 2 + (screen_pt[1] - mouse_y) ** 2)
                         if dist < min_pixel_dist:
@@ -14116,12 +14137,8 @@ class XRDOriginPro(QMainWindow):
             sort_idx = np.argsort(ds["current_x_plot"])
             raw_x = np.interp(event.xdata, ds["current_x_plot"][sort_idx], ds["current_x_raw"][sort_idx])
             clicked_trans_y = event.ydata - (ds_idx * offset)
-            if "Log10" in y_trans:
-                raw_y = 10 ** clicked_trans_y
-            elif "sqrt" in y_trans:
-                raw_y = max(clicked_trans_y, 0) ** 2
-            else:
-                raw_y = clicked_trans_y
+            norm = ds.get("_norm_factor", 1.0)
+            raw_y = self._y_from_display(clicked_trans_y, norm)
             ds["bg_anchors"][anchor_idx] = (raw_x, raw_y)
             bg_method = self.combo_bg_method.currentText()
             bg_deg = self.spin_bg_deg.value()
@@ -14146,11 +14163,7 @@ class XRDOriginPro(QMainWindow):
                 bg_line = np.ones_like(x_raw) * ya[0]
             ds["current_bg_line"] = bg_line
             if "_bg_line_artist" in ds and ds["_bg_line_artist"]:
-                new_y = bg_line
-                if "Log10" in y_trans:
-                    new_y = np.log10(np.where(new_y <= 0, 1e-6, new_y))
-                elif "sqrt" in y_trans:
-                    new_y = np.sqrt(np.where(new_y < 0, 0, new_y))
+                new_y = self._y_to_display(bg_line, norm)
                 ds["_bg_line_artist"].set_ydata(new_y + (ds_idx * offset))
             if "_bg_scat_artist" in ds and ds["_bg_scat_artist"]:
                 anchor_plot_x, anchor_plot_y = [], []
@@ -14158,12 +14171,7 @@ class XRDOriginPro(QMainWindow):
                 for ax_raw, ay_raw in bg_anchors:
                     s_idx = np.argsort(x_raw)
                     px = np.interp(ax_raw, x_raw[s_idx], x_plot[s_idx])
-                    if "Log10" in y_trans:
-                        py = np.log10(max(ay_raw, 1e-6))
-                    elif "sqrt" in y_trans:
-                        py = np.sqrt(max(ay_raw, 0))
-                    else:
-                        py = ay_raw
+                    py = self._y_to_display(ay_raw, norm)
                     anchor_plot_x.append(px)
                     anchor_plot_y.append(py + (ds_idx * offset))
                 ds["_bg_scat_artist"].set_data(anchor_plot_x, anchor_plot_y)
@@ -14491,6 +14499,92 @@ class XRDOriginPro(QMainWindow):
     # Main Update Plot Method
     # ============================================================
 
+    def _norm_basis(self, ds):
+        """The 2-theta and intensity a dataset is drawn from: its measured
+        counts, or the background-subtracted ones when that is applied."""
+        mask = ds["x"] > 0.001
+        x_raw = np.asarray(ds["x"], dtype=float)[mask]
+        y = np.asarray(ds["y"], dtype=float)[mask]
+        if self.check_apply_bg.isChecked() and ds.get("bg_anchors") \
+                and len(ds.get("current_bg_subtracted_y", ())) == len(y):
+            y = np.asarray(ds["current_bg_subtracted_y"], dtype=float)
+        return x_raw, y
+
+    def _norm_factor(self, x_raw, y, mode=None):
+        """Factor that brings a pattern to the selected normalization; 1.0
+        for none, or when the quantity it divides by is not positive (an
+        empty reference window, a pattern of zeros)."""
+        mode = mode or self.combo_norm.currentText()
+        if len(y) == 0 or mode.startswith("None"):
+            return 1.0
+        if mode.startswith("Maximum"):
+            ref = float(np.max(y))
+        elif mode.startswith("Integrated"):
+            # Mean intensity over the pattern, as the integral over its
+            # angular span: unlike a sum of points it does not depend on the
+            # step size, so patterns measured with different steps compare.
+            order = np.argsort(x_raw)
+            xs, ys = x_raw[order], y[order]
+            span = xs[-1] - xs[0]
+            ref = float(np.trapezoid(ys, xs) / span) if span > 0 else float(np.mean(ys))
+        else:
+            c, w = self.spin_norm_ref.value(), self.spin_norm_win.value()
+            sel = (x_raw >= c - w) & (x_raw <= c + w)
+            ref = float(np.max(y[sel])) if np.any(sel) else 0.0
+        return 1.0 / ref if ref > 0 else 1.0
+
+    def _y_to_display(self, y, factor=1.0):
+        """Measured intensity (array or scalar) to the plotted value: scaled
+        by the normalization factor, then the Y-axis transform. The waterfall
+        offset is added by the caller."""
+        y_trans = self.combo_ys.currentText()
+        yv = np.asarray(y, dtype=float) * factor
+        if "Log10" in y_trans:
+            yv = np.log10(np.where(yv <= 0, 1e-6, yv))
+        elif "sqrt" in y_trans:
+            yv = np.sqrt(np.where(yv < 0, 0, yv))
+        return yv if np.ndim(y) else float(yv)
+
+    def _y_from_display(self, yd, factor=1.0):
+        """Inverse of _y_to_display, for a point clicked or dragged on the
+        plot (offset already removed)."""
+        y_trans = self.combo_ys.currentText()
+        if "Log10" in y_trans:
+            y = 10 ** yd
+        elif "sqrt" in y_trans:
+            y = max(yd, 0) ** 2
+        else:
+            y = yd
+        return y / factor if factor else y
+
+    def _on_normalization_changed(self, *args):
+        """Switch normalization, keeping the stacked patterns as far apart on
+        screen as they were: the vertical offset is in plotted units, so it is
+        rescaled by the change in the first visible pattern's factor rather
+        than left at a value that would now be thousands of times too large,
+        or too small."""
+        new_mode = self.combo_norm.currentText()
+        is_ref = new_mode.startswith("Reference")
+        self.spin_norm_ref.setEnabled(is_ref)
+        self.spin_norm_win.setEnabled(is_ref)
+        old_mode = getattr(self, "_norm_mode_shown", "None")
+        first = next((ds for i, ds in enumerate(self.datasets) if self.is_visible(i)), None)
+        offset = self.spin_offset.value()
+        normalized = not new_mode.startswith("None")
+        self.spin_offset.blockSignals(True)
+        # Precision first: set after the value, a two-decimal box would round
+        # an offset of 0.19 to 0.2, and the trip back to counts would land
+        # visibly off the spacing the user had.
+        self.spin_offset.setDecimals(5 if normalized else 2)
+        self.spin_offset.setSingleStep(0.1 if normalized else 500)
+        if first is not None and offset > 0 and "Linear" in self.combo_ys.currentText():
+            x_raw, y = self._norm_basis(first)
+            f_old, f_new = self._norm_factor(x_raw, y, old_mode), self._norm_factor(x_raw, y, new_mode)
+            self.spin_offset.setValue(offset * f_new / f_old)
+        self.spin_offset.blockSignals(False)
+        self._norm_mode_shown = new_mode
+        self.update_plot()
+
     def update_plot(self):
         """Update the main XRD plot with zoom preservation."""
         # Save current limits before clearing
@@ -14575,14 +14669,11 @@ class XRDOriginPro(QMainWindow):
                 if apply_bg and len(bg_anchors) > 0:
                     y_val = data["current_bg_subtracted_y"]
 
-                if "Log10" in y_trans:
-                    y_val = np.log10(np.where(y_val <= 0, 1e-6, y_val))
-                    if not apply_bg and len(bg_anchors) > 0:
-                        bg_line = np.log10(np.where(bg_line <= 0, 1e-6, bg_line))
-                elif "sqrt" in y_trans:
-                    y_val = np.sqrt(np.where(y_val < 0, 0, y_val))
-                    if not apply_bg and len(bg_anchors) > 0:
-                        bg_line = np.sqrt(np.where(bg_line < 0, 0, bg_line))
+                norm = self._norm_factor(x_raw, y_val)
+                data["_norm_factor"] = norm
+                y_val = self._y_to_display(y_val, norm)
+                if not apply_bg and len(bg_anchors) > 0:
+                    bg_line = self._y_to_display(bg_line, norm)
 
                 # Each dataset converts with its OWN wavelength (see
                 # _ds_lambda) rather than the single Tab 1 value, since two
@@ -14624,12 +14715,7 @@ class XRDOriginPro(QMainWindow):
                     for ax_raw, ay_raw in bg_anchors:
                         sort_idx = np.argsort(x_raw)
                         px = np.interp(ax_raw, x_raw[sort_idx], x_plot[sort_idx])
-                        if "Log10" in y_trans:
-                            py = np.log10(max(ay_raw, 1e-6))
-                        elif "sqrt" in y_trans:
-                            py = np.sqrt(max(ay_raw, 0))
-                        else:
-                            py = ay_raw
+                        py = self._y_to_display(ay_raw, norm)
                         anchor_plot_x.append(px)
                         anchor_plot_y.append(py + (i * offset))
                     scat_artist, = self.ax.plot(anchor_plot_x, anchor_plot_y, 's', color='#2196F3', markersize=6)
@@ -14659,20 +14745,13 @@ class XRDOriginPro(QMainWindow):
                         if not apply_bg and len(bg_anchors) > 0:
                             f_bg = interp1d(x_raw, bg_line, bounds_error=False, fill_value="extrapolate")
                             fy_raw = fy_raw + f_bg(fx_raw)
-                        if "Log10" in y_trans:
-                            fy_raw = np.log10(np.where(fy_raw <= 0, 1e-6, fy_raw))
-                        elif "sqrt" in y_trans:
-                            fy_raw = np.sqrt(np.where(fy_raw < 0, 0, fy_raw))
+                        fy_raw = self._y_to_display(fy_raw, norm)
                         fy_plot = fy_raw + (i * offset)
                         self.ax.plot(fx_plot, fy_plot, color='#E91E63', linewidth=2.0)
                         if apply_bg or f_bg is None:
                             fill_base = np.full_like(fy_raw, i * offset, dtype=float)
                         else:
-                            base_raw = f_bg(fx_raw)
-                            if "Log10" in y_trans:
-                                base_raw = np.log10(np.where(base_raw <= 0, 1e-6, base_raw))
-                            elif "sqrt" in y_trans:
-                                base_raw = np.sqrt(np.where(base_raw < 0, 0, base_raw))
+                            base_raw = self._y_to_display(f_bg(fx_raw), norm)
                             fill_base = base_raw + (i * offset)
                         self.ax.fill_between(fx_plot, fill_base, fy_plot, color='#E91E63', alpha=0.3)
 
@@ -14875,13 +14954,17 @@ class XRDOriginPro(QMainWindow):
 
             # Axis labels and formatting
             self.ax.set_xlabel(xlabel, fontsize=self.spin_f_label.value())
+            normalized = not self.combo_norm.currentText().startswith("None")
             unit_str = "arb. units" if (offset > 0 and visible_count > 1) else "counts"
+            base_lbl = "Normalized intensity" if normalized else "Intensity"
+            unit_part = f" ({unit_str})" if not normalized or (offset > 0 and visible_count > 1) else ""
+            lbl = base_lbl.lower() if normalized else base_lbl
             if "Log10" in y_trans:
-                ylbl_final = f"Log10 Intensity ({unit_str})"
+                ylbl_final = f"Log10 {lbl}{unit_part}"
             elif "sqrt" in y_trans:
-                ylbl_final = f"Sqrt Intensity ({unit_str})"
+                ylbl_final = f"Sqrt {lbl}{unit_part}"
             else:
-                ylbl_final = f"Intensity ({unit_str})"
+                ylbl_final = f"{base_lbl}{unit_part}"
             self.ax.set_ylabel(ylbl_final, fontsize=self.spin_f_label.value())
 
             aw = self.spin_axis_w.value()

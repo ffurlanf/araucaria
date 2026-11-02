@@ -229,6 +229,7 @@ Controls for how the plot looks when displayed and when exported, plus the two e
 
 **Plot Settings**
 - **Y-Axis Transform** — Linear, Log10, or Square Root intensity scaling.
+- **Normalization** — puts patterns on one intensity scale for comparative figures: **Maximum = 1** (each pattern's strongest point becomes 1), **Integrated area (mean = 1)** (the mean intensity over the pattern, computed as its integral over the angular span so that different step sizes compare, becomes 1), or **Reference peak = 1** (the highest point within the **Reference 2θ** window — a centre and a ± half-width — becomes 1, e.g. a reflection of an internal standard). It uses the background-subtracted intensity when **Apply Background** is on, and is applied before the Y-axis transform and the vertical offset; switching it rescales the offset so stacked patterns stay as far apart on screen as they were. It changes only what is drawn and exported as a figure: peak detection, profile fitting, search-match, RIR and the microstructure analysis all keep using the measured counts, since the peak detector's threshold is stated in units of their counting noise.
 - **Vertical Offset** — stacks datasets vertically by this amount × their index (a waterfall look) — set to 0 to overlay them all at the same baseline.
 - **Line Width / Axis Line Width** — plot line and axis border thickness.
 - **X Range / Y Range** — type `min, max` and press Enter/click away to manually fix the plotted axis limits.
