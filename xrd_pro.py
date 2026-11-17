@@ -9320,6 +9320,14 @@ class XRDOriginPro(QMainWindow):
                 if not self.is_visible(i):
                     continue
                 if len(ds["y"]) > window:
+                    # A smooth removes the point-to-point scatter the noise
+                    # estimate is read from, and leaves non-integer values that
+                    # no longer pass for counts: peak detection would then take
+                    # the noise to be a fifth of what it is (0.16-0.29 of the
+                    # counting noise on the tutorial patterns) and accept
+                    # scatter as peaks. The scale of the data as they were
+                    # before the first smoothing is kept for it.
+                    ds.setdefault("noise_c_unsmoothed", self.noise_scale(ds["y"]))
                     ds["y"] = savgol_filter(ds["y"].flatten(), window_length=window, polyorder=poly)
             self.update_plot_keep_zoom()
         except Exception as e:
@@ -9496,6 +9504,7 @@ class XRDOriginPro(QMainWindow):
             # The doublet is back with the raw counts, and with it the
             # radiation the data were loaded with (see apply_ka2_stripping).
             ds.pop("ka2_stripped", None)
+            ds.pop("noise_c_unsmoothed", None)
             pre_strip = ds.pop("pre_strip_radiation", None)
             if pre_strip is not None:
                 rad_index, lam = pre_strip
@@ -9961,7 +9970,7 @@ class XRDOriginPro(QMainWindow):
         prom = props["prominences"]
         top = raw[idx]
         base = np.maximum(top - prom, 0.0)
-        c = self.noise_scale(raw)
+        c = (ds.get("noise_c_unsmoothed") if ds is not None else None) or self.noise_scale(raw)
         sigma = c * np.sqrt(np.maximum(top + base, 1e-12))
         keep = prom >= k_sigma * sigma
         if ds is not None:
