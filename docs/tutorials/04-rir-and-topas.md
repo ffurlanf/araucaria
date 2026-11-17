@@ -264,41 +264,43 @@ export is valid input, not that the refinement is finished.
 ### Step 8 — Work it up, then compare
 
 The refinement reported in the paper was worked up from an export of the same
-three phases, from COD 9007498 (corundum), 9009083 (rutile) and 9003308
-(halite). Released in stages — background, scale, zero point and cell
-parameters first, then the sample length in the axial convolution and an
-absorption correction for the transmission specimen, then displacement
-parameters, the rutile titanium occupancy, size and strain, and finally an
-order-8 spherical-harmonics texture correction on each phase — it reaches:
+three phases made with the current program (corundum COD 1000032, rutile
+9004141, halite 4300180). The instrument block was left at its calibrated
+values, the Stoe STADI-P with Cu Kα₁ and the 8 mm holder mask, and the
+powder-layer thickness was fixed at 0.15 mm, a value the data cannot decide:
+the Rwp is flat between 0.10 and 0.15 mm. Released in stages — background,
+scale, zero point and cell parameters first, then the absorption (μt) of the
+transmission specimen, then size and strain, and finally an order-8
+spherical-harmonics texture correction on halite — it reaches:
 
 ```
-r_wp 6.51    r_exp 5.82    r_p 4.58    gof 1.12    Durbin-Watson 0.85
+r_wp 7.36    r_exp 5.82    r_p 5.55    gof 1.26    Durbin-Watson 0.69
 ```
 
 with these cells and weights:
 
 | phase | refined cell (Å) | weight |
 |---|---|---|
-| Al₂O₃ | a 4.758747(30), c 12.991268(103) | 35.20 ± 0.79 % |
-| TiO₂ rutile | a 4.593576(32), c 2.958587(27) | 34.74 ± 0.86 % |
-| NaCl halite | a 5.641129(35) | 30.07 ± 0.74 % |
+| Al₂O₃ | a 4.758683(25), c 12.991084(99) | 36.78 ± 0.34 % |
+| TiO₂ rutile | a 4.593502(30), c 2.958579(26) | 32.97 ± 0.32 % |
+| NaCl halite | a 5.641089(30) | 30.25 ± 0.33 % |
 
-The cells land on their literature values to the fourth decimal — which is
-why, back in [tutorial 1](01-phase-identification.md), the search-match cell
-column asked almost nothing of the three phases, −0.01% to −0.03% — and the
-refined zero point is 0.0306(5)°.
+The cells land close to their literature values — which is why, back in
+[tutorial 1](01-phase-identification.md), the search-match cell column asked
+almost nothing of the three phases, −0.01% to −0.03% — and the refined zero
+point is 0.0172(2)°.
 
 Now the comparison is worth making:
 
-| phase | prepared | RIR (Part A) | Rietveld (gof 1.12) |
+| phase | prepared | RIR (Part A) | Rietveld (gof 1.26) |
 |---|---|---|---|
-| Al₂O₃ | 33.3% | 35.90% | 35.20 ± 0.79% |
-| TiO₂ | 33.3% | 30.53% | 34.74 ± 0.86% |
-| NaCl | 33.3% | 33.58% | 30.07 ± 0.74% |
+| Al₂O₃ | 33.3% | 35.90% | 36.78 ± 0.34% |
+| TiO₂ | 33.3% | 30.53% | 32.97 ± 0.32% |
+| NaCl | 33.3% | 33.58% | 30.25 ± 0.33% |
 
-**Both routes land within 3.3 points of the prepared composition on every
+**Both routes land within 3.5 points of the prepared composition on every
 phase, and neither is the closer one throughout.** The refinement is nearer
-for corundum and rutile, the two-click RIR estimate for halite. Where they
+for rutile, the two-click RIR estimate for corundum and halite. Where they
 disagree most, rutile and halite, the phases differ most in how strongly they
 absorb and in how their crystallites pack and orient, which a single pattern
 cannot fully separate — the same effects that make the refinement's texture
