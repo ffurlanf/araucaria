@@ -200,15 +200,30 @@ the second silently forbids the one angle that must move.
 
 **The instrument section is a fundamental-parameters description**, with a
 monochromator, a goniometer radius, axial divergence and a slit width, rather
-than an empirical profile function. It describes one particular diffractometer
-— the transmission Cu Kα₁ Ge(111) instrument these example data came from.
-The file says so itself, in a comment above the block. **Check it against
-yours** before believing any width the refinement reports;
-on a different machine the radius, the slit lengths and the monochromator angle
-all change. So does the width of the emission line: `CuKa1(0.0001)` reads
-it from your `cuka1.lam`, and the comment beside it gives the `lh` measured
-on this instrument (0.29 mÅ), against about 0.50 in the file TOPAS ships with,
-a difference that would otherwise be refined away as microstrain.
+than an empirical profile function. The program knows one diffractometer, the
+Stoe STADI-P of the LCCEM, and chooses its calibrated block from the data
+file name: `Li2CO3_capill05mm_FL.raw` is a 0.5 mm capillary read with the
+8 mm detector mask, `Si_trans_FE_FL.raw` a film with the 3 mm holder and the
+8 mm detector masks. A comment above the block says which was chosen. The
+selector above the export button changes this: *Automatic* writes that block
+only for a name that follows the convention, *LCCEM STADI-P* always writes
+it, and *My own (template)* writes no calibrated values at all.
+
+**With your own instrument, use the template.** For a file that does not
+carry the laboratory's masks (anything measured elsewhere) the export writes a
+template instead: the goniometer radius, the monochromator angle, the axial
+lengths, the slit width and the zero error are commented lines, each with a
+note on where to find the value and a `<…>` to replace. Uncomment them and fill
+them in before refining; on a different machine all of them change, and so
+does the width of the emission line, which `CuKa1(0.0001)` reads from your
+`cuka1.lam`. The laboratory's file carries the width measured on the STADI-P
+(0.29 mÅ for Cu), against about 0.50 in the one TOPAS ships with, a difference
+that would otherwise be refined away as microstrain.
+
+The calibrated blocks call four macros (`SS`, `SS_Capillary`, `Film_Thickness`,
+`Film_Absorption`) kept in the laboratory's `lccem_stadip.inc`. Leave *Write the
+STADI-P macros into the .inp* off where that include is installed; tick it to
+write the definitions into the file, as `LCCEM_…` macros, so it runs anywhere.
 
 **Size and strain are refined from the fundamental-parameters shape**, through
 `LVol_FWHM_CS_G_L` and `e0_from_Strain`, rather than by fitting an empirical

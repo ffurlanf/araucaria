@@ -103,6 +103,7 @@ import numpy as np
 import requests
 import sqlite3
 
+import stadip_instrument
 from PyQt6.QtCore import Qt, QSettings, QThread, QUrl, pyqtSignal, QTimer
 from PyQt6.QtGui import QAction, QColor, QCursor, QDesktopServices, QIcon, QPixmap
 from PyQt6.QtWidgets import (
@@ -6887,6 +6888,37 @@ class XRDOriginPro(QMainWindow):
         cv.addWidget(hint_label)
         cv.addWidget(self.list_confirmed)
         cv.addWidget(self.btn_clear_confirmed)
+
+        # The laboratory's instrument blocks call four macros it keeps in
+        # lccem_stadip.inc. Where that include is installed the file is cleaner
+        # without their definitions, so writing them is a choice, off by default.
+        self.combo_instrument = QComboBox()
+        self.combo_instrument.addItem("Instrument: automatic", "auto")
+        self.combo_instrument.addItem("Instrument: LCCEM STADI-P", "stadip")
+        self.combo_instrument.addItem("Instrument: my own (template)", "blank")
+        self.combo_instrument.setToolTip(
+            "Which instrument the exported .inp describes.\n"
+            "Automatic: the calibrated Stoe STADI-P block of the LCCEM when the data file name follows\n"
+            "the laboratory's convention (holder_detector masks fe/fl, capillXXmm), otherwise a template.\n"
+            "LCCEM STADI-P: always that block (the nearest one when the name has no masks).\n"
+            "My own: a template with every instrument line commented and explained, to complete with\n"
+            "the radius, monochromator angle, axial lengths and slit of your diffractometer.")
+        self.combo_instrument.setCurrentIndex(max(0, self.combo_instrument.findData(
+            self.settings.value("instrument_block_mode", "auto"))))
+        self.combo_instrument.currentIndexChanged.connect(
+            lambda _i: self.settings.setValue("instrument_block_mode", self.combo_instrument.currentData()))
+        cv.addWidget(self.combo_instrument)
+        self.check_embed_stadip = QCheckBox("Write the STADI-P macros into the .inp")
+        self.check_embed_stadip.setChecked(self.settings.value("embed_stadip_macros", False, type=bool))
+        self.check_embed_stadip.setToolTip(
+            "The calibrated Stoe STADI-P blocks (chosen from the data file name) use the macros SS,\n"
+            "SS_Capillary, Film_Thickness and Film_Absorption of lccem_stadip.inc.\n"
+            "Leave this off where that file is included from TOPAS's local.inc: the .inp then\n"
+            "carries only the block. Tick it to write the definitions into the .inp, under an\n"
+            "LCCEM_ prefix, so it also runs where the include is not installed.")
+        self.check_embed_stadip.toggled.connect(
+            lambda on: self.settings.setValue("embed_stadip_macros", on))
+        cv.addWidget(self.check_embed_stadip)
         cv.addWidget(self.btn_export_topas)
 
         h3.addLayout(v3, 2)
@@ -12103,6 +12135,22 @@ class XRDOriginPro(QMainWindow):
             rad, lam = self._ds_radiation_text(ds), self._ds_lambda(ds)
             U, V, W = self.spin_u.value(), self.spin_v.value(), self.spin_w.value()
 
+            # The laboratory's calibrated instrument blocks (Stoe STADI-P), picked
+            # from the data file name. Only a monochromated Kalpha1 of Cu, Mo or
+            # Ag belongs to that instrument: a pattern that still carries its
+            # Kalpha2, or any other radiation, keeps the generic block below.
+            anode = next((a for a in ("Cu", "Mo", "Ag") if a in rad), None)
+            stadip_block = None
+            inst_mode = self.combo_instrument.currentData()
+            if inst_mode != "blank" and anode is not None and self._ds_doublet(ds) is None:
+                parsed_name = stadip_instrument.parse_name(o_fn)
+                stadip_block = stadip_instrument.pick_block(
+                    anode.lower(), "cap" if parsed_name["kind"] == "cap" else "trans", parsed_name)
+                # Automatic: the laboratory's block only for a name that follows
+                # the laboratory's convention; any other file gets the template.
+                if inst_mode == "auto" and stadip_block is not None and stadip_block[2]:
+                    stadip_block = None
+
             def get_tchz_profile(filename):
                 """Get TCHZ profile based on filename pattern."""
                 default_tchz = "TCHZ_Peak_Type(pku, 0.00039,pkv, -0.00221,pkw, -0.00146,!pkz, 0.0000,pkx, 0.00957, pky, 0.0001)"
@@ -12136,6 +12184,9 @@ class XRDOriginPro(QMainWindow):
                 # CIF macro
                 cif_filename = f"{base_name}.cif"
                 f.write(f"macro ciffile {{ \"{cif_filename}\" }}\n\n")
+                embed_macros = stadip_block is not None and self.check_embed_stadip.isChecked()
+                if embed_macros:
+                    f.write(stadip_instrument.MACROS + "\n")
 
                 # Data file information
                 f.write("'Information on data file here\n")
@@ -12151,13 +12202,22 @@ class XRDOriginPro(QMainWindow):
                 # sensible starting value. The banner below says so inside
                 # the .inp itself, where whoever refines it will see it.
                 f.write("    '--------------------------------------------------------------\n")
-                f.write("    'The instrument block below describes ONE SPECIFIC DIFFRACTOMETER:\n")
-                f.write("    'a transmission geometry, Ge(111) incident-beam monochromator,\n")
-                f.write("    'Mythen 1K detector, 191 mm goniometer radius. Widths refined\n")
-                f.write("    'against it are meaningless on another machine. Check the radius,\n")
-                f.write("    'the monochromator angle, the axial lengths and the slit width\n")
-                f.write("    'against your own instrument before trusting any size or strain\n")
-                f.write("    'this refinement reports.\n")
+                if stadip_block is not None:
+                    text_, note_, warn_ = stadip_block
+                    f.write("    'The instrument block below describes ONE SPECIFIC DIFFRACTOMETER:\n")
+                    f.write("    'the Stoe STADI-P of the LCCEM (UFABC), Ge(111) incident-beam\n")
+                    f.write("    'monochromator, Mythen detector, 191 mm goniometer radius, with\n")
+                    f.write("    'lengths, 2theta scale and monochromator angle calibrated on\n")
+                    f.write("    'NIST SRM 640d (Cu) and LaB6 660c (Mo, Ag). Widths refined against\n")
+                    f.write("    'it are meaningless on another machine: replace the block with\n")
+                    f.write("    'your own instrument before trusting any size or strain this\n")
+                    f.write("    'refinement reports.\n")
+                    f.write(f"    '{'WARNING' if warn_ else 'Block chosen from the data file name'}: {note_}\n")
+                else:
+                    f.write("    'INSTRUMENT: TO BE FILLED IN. The data file name does not follow the\n")
+                    f.write("    'LCCEM convention (or a template was requested), so no calibrated\n")
+                    f.write("    'block is written. Complete the commented lines below with the\n")
+                    f.write("    'values of YOUR diffractometer before refining.\n")
                 f.write("    '--------------------------------------------------------------\n")
                 # The emission profile must match what reached the detector.
                 # A "weighted avg" radiation that was never Kalpha2-stripped
@@ -12174,11 +12234,11 @@ class XRDOriginPro(QMainWindow):
                 # 0.50, and refined against that the excess width ends up as
                 # microstrain, so the value the file expects is stated beside
                 # the macro.
-                MONO_KA1_LH = {"Cu": "0.29", "Mo": "0.2695", "Ag": "0.26"}
+                MONO_KA1_LH = {"Cu": "0.29", "Mo": "0.412", "Ag": "0.117"}
 
                 def emission(anode):
                     if doublet is None:
-                        if anode in MONO_KA1_LH:
+                        if anode in MONO_KA1_LH and stadip_block is not None:
                             return (f"    {anode}Ka1(0.0001)   ' expects {anode.lower()}ka1.lam with lh "
                                     f"{MONO_KA1_LH[anode]} (measured; stock TOPAS: ~0.50)\n")
                         return f"    {anode}Ka1(0.0001)\n"
@@ -12191,82 +12251,65 @@ class XRDOriginPro(QMainWindow):
                             f"        la 1.0 lo {lam1:.5f} lh 0.5\n"
                             f"        la {ratio:.4f} lo {lam2:.5f} lh 0.5\n")
 
-                # Geometry of the STOE STADI-P (transmission, Ge(111), Mythen
-                # 1K, 191 mm). The monochromator angles were corrected in the
-                # laboratory's TOPAS templates -- Cu 27.26 -> 27.28 deg,
-                # Mo 12.54 -> 12.47 deg, Ag 9.82 unchanged -- and the axial
-                # lengths follow the same templates.
-                STADIP = {
-                    "Cu": ("'Transmission Cu Ka1 Ge(111) incident beam mono Mythen 1K peak shape", 27.28),
-                    "Mo": ("'Transmission Mo Ka1 Ge(111) incident beam mono Mythen 1K peak shape", 12.47),
-                    "Ag": ("'Transmission Ag Ka1 Ge(111) incident beam mono Mythen 1K peak shape", 9.82),
-                }
-
-                def axial(filament, sample, receiving):
-                    return ("    Radius(191)\n"
-                            "    axial_conv\n"
-                            f"        filament_length {filament}\n"
-                            f"        sample_length @ {sample}\n"
-                            f"        receiving_slit_length {receiving}\n"
-                            "        axial_n_beta  30\n"
-                            "    Slit_Width(0.05)\n")
-
-                anode = next((a for a in ("Cu", "Mo", "Ag") if a in rad), None)
-                if anode is not None:
-                    comment, mono_angle = STADIP[anode]
-                    f.write(f"    {comment}\n")
-                    f.write(f"    LP_Factor(!th2_monochromator, {mono_angle})\n")
-                    f.write(emission(anode))
-                    f.write(axial(10, 3, 8))
-                elif "Co" in rad:
-                    f.write("    'Transmission Co Ka1 incident beam mono\n")
-                    f.write("    LP_Factor(!th2_monochromator, 26.4)\n")
-                    f.write(emission("Co"))
-                    f.write(axial(12, 3, 8))
+                if stadip_block is not None:
+                    block_text = (stadip_instrument.uses_embedded_macros(stadip_block[0]) if embed_macros
+                                  else stadip_block[0])
+                    for line_ in block_text.strip("\n").split("\n"):
+                        f.write(("    " + line_ if line_.strip() else "") + "\n")
+                    if not embed_macros:
+                        f.write("    'Needs SS, SS_Capillary, Film_Thickness and Film_Absorption of lccem_stadip.inc "
+                                "(TOPAS LCCEM); where it is not included, export again with the macros ticked.\n")
+                    f.write(f"    'Kalpha1 line width: {anode}Ka1(0.0001) reads lh from {anode.lower()}ka1.lam, "
+                            f"{MONO_KA1_LH[anode]} mA in the laboratory's file (about 0.50 in the one TOPAS ships)\n")
                 else:
-                    f.write(f"    'User Defined radiation: {rad}\n")
-                    f.write(f"    lam ymin_on_ymax 0.0001 la 1.0 lo {lam:.5f} lh 0.5\n")
-                    f.write("    LP_Factor(0)\n")
-                    f.write("    axial_conv\n")
-                    f.write("        filament_length 12\n")
-                    f.write("        sample_length @ 3\n")
-                    f.write("        receiving_slit_length 3\n")
-                    f.write("        axial_n_beta  30\n")
-                    f.write("    Slit_Width(0.05)\n")
+                    # No calibrated block applies: a template, not values. Every
+                    # line that describes the instrument is commented, so the
+                    # file cannot be refined by accident with someone else's
+                    # geometry; the emission line, which the radiation fixes, is live.
+                    em_anode = anode or ("Co" if "Co" in rad else None)
+                    if em_anode is not None:
+                        f.write(emission(em_anode))
+                        f.write("    '(emission profile: check it against your tube and monochromator)\n")
+                    else:
+                        f.write(f"    'User Defined radiation: {rad}\n")
+                        f.write(f"    lam ymin_on_ymax 0.0001 la 1.0 lo {lam:.5f} lh 0.5\n")
+                    for line_ in stadip_instrument.TEMPLATE.strip("\n").split("\n"):
+                        f.write(("    " + line_ if line_.strip() else "") + "\n")
 
-                f.write("    'SS(shift, 0)\n")
-                f.write("    ZE(zero, 0) \n\n")
+                f.write("\n")
 
-                # Absorption correction comments
-                f.write("    '###Absorption correction for capillaries###\n")
-                f.write("        'prm !packing_density  0.50 min 0.1 max 1.0\n")
-                f.write("        'prm !capdia 0.5 'capillary diameter in mm\n")
-                f.write("        'prm !linab = Get(mixture_MAC) Get(mixture_density_g_on_cm3);:  97.1149244`_0.0257935235\n")
-                f.write("        'prm muR  = (capdia/20)*linab*packing_density;:  1.21393656`_0.000322419043\n")
-                f.write("        'Cylindrical_I_Correction(muR)          ' capillary linear absorption \n")
-                f.write("    \n")
-                # The convergent-beam capillary convolution of Coelho & Rowles
-                # (2017) is the more complete alternative for a capillary: one
-                # or the other, never both. Its focal length was calibrated per
-                # tube in the laboratory's templates (Cu on Si, Ag on LaB6);
-                # for Mo, or any other anode, it defaults to the goniometer
-                # radius and is left commented twice.
-                focal = {"Cu": "        'capillary_focal_length_mm 280 ' calibrated on Si, 0.56 mm capillary\n",
-                         "Ag": "        'capillary_focal_length_mm 137 ' calibrated on LaB6, 0.5 mm capillary\n"}
-                cap_anode = next((a for a in ("Cu", "Mo", "Ag") if a in rad), None)
-                f.write("    '###Capillary aberration (Coelho & Rowles 2017), convergent beam -- CAPILLARY SAMPLES ONLY###\n")
-                f.write("    '(more accurate alternative to Cylindrical_I_Correction: use ONE of the two, not both)\n")
-                f.write("        'prm !packing_density_cap  0.50 min 0.1 max 1.0\n")
-                f.write("        'capillary_diameter_mm !capdia_mm 0.5\n")
-                f.write("        'capillary_u_cm_inv = Get(mixture_MAC) Get(mixture_density_g_on_cm3) packing_density_cap; ' Rietveld (str phases)\n")
-                f.write("        ''capillary_u_cm_inv @ 30 min 0.1 max 500 ' Peak fit / Pawley (no str phase): refine mu (cm-1)\n")
-                f.write("        'capillary_convergent_beam\n")
-                f.write(focal.get(cap_anode,
-                                  "        ''capillary_focal_length_mm 191 ' default = goniometer radius (not calibrated)\n"))
-                f.write("        'capillary_xy_n 40\n")
-                f.write("    \n")
-                f.write("    '###Absorption correction for transmission### \n")
-                f.write("        'Absorption_With_Sample_Thickness_mm_Shape_Intensity_Stoe (@, 10 , @ , 0.1)\n\n")
+                # Absorption corrections written as commented options for the generic block;
+                # the calibrated blocks carry their own, active ones.
+                if stadip_block is None:
+                    f.write("    '###Absorption correction for capillaries###\n")
+                    f.write("        'prm !packing_density  0.50 min 0.1 max 1.0\n")
+                    f.write("        'prm !capdia 0.5 'capillary diameter in mm\n")
+                    f.write("        'prm !linab = Get(mixture_MAC) Get(mixture_density_g_on_cm3);:  97.1149244`_0.0257935235\n")
+                    f.write("        'prm muR  = (capdia/20)*linab*packing_density;:  1.21393656`_0.000322419043\n")
+                    f.write("        'Cylindrical_I_Correction(muR)          ' capillary linear absorption \n")
+                    f.write("    \n")
+                    # The convergent-beam capillary convolution of Coelho & Rowles
+                    # (2017) is the more complete alternative for a capillary: one
+                    # or the other, never both. Its focal length was calibrated per
+                    # tube in the laboratory's templates (Cu on Si, Ag on LaB6);
+                    # for Mo, or any other anode, it defaults to the goniometer
+                    # radius and is left commented twice.
+                    focal = {"Cu": "        'capillary_focal_length_mm 280 ' calibrated on Si, 0.56 mm capillary\n",
+                             "Ag": "        'capillary_focal_length_mm 137 ' calibrated on LaB6, 0.5 mm capillary\n"}
+                    cap_anode = next((a for a in ("Cu", "Mo", "Ag") if a in rad), None)
+                    f.write("    '###Capillary aberration (Coelho & Rowles 2017), convergent beam -- CAPILLARY SAMPLES ONLY###\n")
+                    f.write("    '(more accurate alternative to Cylindrical_I_Correction: use ONE of the two, not both)\n")
+                    f.write("        'prm !packing_density_cap  0.50 min 0.1 max 1.0\n")
+                    f.write("        'capillary_diameter_mm !capdia_mm 0.5\n")
+                    f.write("        'capillary_u_cm_inv = Get(mixture_MAC) Get(mixture_density_g_on_cm3) packing_density_cap; ' Rietveld (str phases)\n")
+                    f.write("        ''capillary_u_cm_inv @ 30 min 0.1 max 500 ' Peak fit / Pawley (no str phase): refine mu (cm-1)\n")
+                    f.write("        'capillary_convergent_beam\n")
+                    f.write(focal.get(cap_anode,
+                                      "        ''capillary_focal_length_mm 191 ' default = goniometer radius (not calibrated)\n"))
+                    f.write("        'capillary_xy_n 40\n")
+                    f.write("    \n")
+                    f.write("    '###Absorption correction for transmission### \n")
+                    f.write("        'Absorption_With_Sample_Thickness_mm_Shape_Intensity_Stoe (@, 10 , @ , 0.1)\n\n")
 
                 # Process each confirmed phase
                 for i, ph in enumerate(self.confirmed_phases, start=1):
