@@ -13774,6 +13774,39 @@ class XRDOriginPro(QMainWindow):
         if not np.isfinite(net).any() or net.max() <= 0:
             return None
         idx, _ = find_peaks(net, height=0.02 * net.max(), distance=10)
+        # A pattern that carries its Kalpha2 shows every reflection twice, and a
+        # stripped one still keeps a few per cent of each Kalpha2 where the
+        # Rachinger subtraction leaves it. Those maxima are not reflections:
+        # fitted as if they were, each with a companion of its own, they gave
+        # widths from 0.01 to 0.8 degrees on a corundum standard and a
+        # resolution function that described nothing. A maximum that sits where
+        # a clearly stronger one has its Kalpha2 (within 0.04 degrees, and below
+        # 70% of its height, the Kalpha2/Kalpha1 ratio being about 0.5) is
+        # skipped.
+        pair = None
+        dbl = self._ds_doublet(ds)
+        if dbl is not None:
+            pair = (dbl[0], dbl[1])
+        elif ds.get("ka2_stripped"):
+            el = next((e for e in self.KALPHA_PAIRS if e in self._ds_radiation_text(ds)), None)
+            if el is not None:
+                pair = self.KALPHA_PAIRS[el]
+        if pair is not None and idx.size > 1:
+            lam1_p, lam2_p = pair
+            heights = net[idx]
+            drop = set()
+            for a in np.argsort(heights)[::-1]:
+                if idx[a] in drop:
+                    continue
+                sin2 = (lam2_p / lam1_p) * np.sin(np.radians(x[idx[a]] / 2.0))
+                if sin2 >= 1.0:
+                    continue
+                echo = 2.0 * np.degrees(np.arcsin(sin2))
+                for b in range(idx.size):
+                    if b != a and idx[b] not in drop and abs(x[idx[b]] - echo) <= 0.04 \
+                            and heights[b] < 0.7 * heights[a]:
+                        drop.add(idx[b])
+            idx = np.array([i for i in idx if i not in drop], dtype=int)
         # Widths on the definition size and strain will use (_fit_width), and
         # on an unstripped Kalpha pattern each line with its own companion,
         # as the interactive fit does -- fitted alone, the unresolved pair
@@ -13804,6 +13837,11 @@ class XRDOriginPro(QMainWindow):
                 continue
             if abs(q[0] - c) > 0.3 or not (0.005 < q[2] < 3.0):
                 continue
+            # An asymmetry that ended on its bound was not determined, and
+            # without it there is no symmetric width (the same rule the
+            # Williamson-Hall analysis applies to a fitted peak).
+            if symmetric and abs(q[4]) >= 0.899:
+                continue
             centres.append(q[0])
             widths.append(symmetric_fwhm(q[2], q[4])[0] if symmetric else q[2])
         if len(centres) < 3:
@@ -13812,14 +13850,29 @@ class XRDOriginPro(QMainWindow):
         fw = np.asarray(widths)
         tn = np.tan(np.radians(t2 / 2.0))
         A = np.vstack([tn ** 2, tn, np.ones_like(tn)]).T
+        # Least squares with outlier rejection: a weak or overlapped line fits
+        # badly, and one such width bends a three-parameter parabola over the
+        # rest. Widths further than three robust standard deviations from the
+        # curve (never less than 0.003 degrees) are left out and the curve is
+        # refitted, until the set stops changing.
+        keep = np.ones(fw.size, dtype=bool)
+        sol = None
         try:
-            sol, *_ = np.linalg.lstsq(A, fw ** 2, rcond=None)
+            for _ in range(8):
+                sol, *_ = np.linalg.lstsq(A[keep], fw[keep] ** 2, rcond=None)
+                pred = np.sqrt(np.clip(A @ sol, 1e-12, None))
+                resid = fw - pred
+                mad = 1.4826 * float(np.median(np.abs(resid[keep] - np.median(resid[keep]))))
+                new = np.abs(resid) <= max(3.0 * mad, 0.003)
+                if new.sum() < 3 or np.array_equal(new, keep):
+                    break
+                keep = new
         except np.linalg.LinAlgError:
             return None
         pred = np.sqrt(np.clip(A @ sol, 1e-12, None))
-        rms = float(np.sqrt(np.mean((fw - pred) ** 2)))
-        return (float(sol[0]), float(sol[1]), float(sol[2]), rms, len(centres),
-                float(t2.min()), float(t2.max()), float(fw.min()), float(fw.max()))
+        rms = float(np.sqrt(np.mean((fw[keep] - pred[keep]) ** 2)))
+        return (float(sol[0]), float(sol[1]), float(sol[2]), rms, int(keep.sum()),
+                float(t2[keep].min()), float(t2[keep].max()), float(fw[keep].min()), float(fw[keep].max()))
 
     def recalc_scherrer(self):
         """Recalculate Scherrer size for all fitted peaks."""
