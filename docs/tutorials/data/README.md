@@ -7,9 +7,8 @@ compare against the same result.
 
 | Folder | Tutorials | Sample | Scan |
 |---|---|---|---|
-| [`mixture-al2o3-tio2-nacl/`](mixture-al2o3-tio2-nacl) | 1 and 4 | α-Al₂O₃ + TiO₂ + NaCl, equal masses | Cu Kα₁, 24.000–131.535° 2θ, 0.015° step, 7170 points |
-| [`cpd-1e/`](cpd-1e) | 2 | CPD-1e: α-Al₂O₃ + CaF₂ + ZnO | Cu Kα (unstripped), 5.00–150.00° 2θ, 0.02° step, 7251 points |
-| [`cpd-y2o3/`](cpd-y2o3) | 3 | CPD Y₂O₃, the instrumental-width standard | Cu Kα (unstripped), 5.00–150.00° 2θ, 0.02° step, 7251 points |
+| [`mixture-al2o3-tio2-nacl/`](mixture-al2o3-tio2-nacl) | 1, 2 and 4 | α-Al₂O₃ + TiO₂ + NaCl, equal masses | Cu Kα₁, 24.000–131.535° 2θ, 0.015° step, 7170 points |
+| [`corundum-a13-b77/`](corundum-a13-b77) | 3 | Corundum reference sample A13-B77, single-phase α-Al₂O₃ | Cu Kα (unstripped), 20.000–99.999° 2θ, 0.0057° step, 14023 points |
 | [`insitu-al2o3-nacl/`](insitu-al2o3-nacl) | 5 | α-Al₂O₃ + NaCl heated in situ | 16 scans, 200–500 °C in 20 °C steps, 24.000–80.685° 2θ, 0.015° step |
 
 ## File formats
@@ -29,37 +28,17 @@ and the program offers to load the whole series.
 
 ## Provenance
 
-`CPD-1E.RAW` and `CPD-Y2O3.RAW` are two of the **standard data sets of the IUCr
-Commission on Powder Diffraction's round robin on quantitative phase analysis**,
-circulated to participants in January 1998 and still published on the round
-robin's [data kit page](https://www.iucr.org/__data/iucr/powder/QARR/data-kit.htm).
-The files here are byte-for-byte the ones distributed there, in the Bruker RAW
-conversion the organisers provide. The round robin is reported by Madsen,
-Scarlett, Cranswick & Lwin, *J. Appl. Cryst.* **34** (2001) 409–426.
-
-**CPD-1e** is one of eight corundum / fluorite / zincite mixtures making up
-Sample 1 of that study. Its composition as prepared is 55.12% corundum, 29.62%
-fluorite and 15.25% zincite by mass, which is what makes it a useful test: the
-phase that is hard to identify in it is not a trace of anything, it is nearly a
-third of the specimen.
-
-**CPD Y₂O₃** is not one of the mixtures. The organisers added it for
-participants who needed to determine instrumental peak widths on their own
-equipment. Note what that does *not* make it: it is not the source of the
-Caglioti coefficients Araucaria ships, which were fitted from a NIST Si standard
-measured on the authors' diffractometer, and it is not a width standard for
-anyone whose data came from another machine. Tutorial 3 uses it as a clean
-single-phase pattern to learn profile fitting on.
-
-Both were collected on the same instrument under the conditions the organisers
-state for the whole set: a Philips PW3020 goniometer with a PW3710 controller,
-17.3 cm radius; a copper long-fine-focus tube at 40 kV and 40 mA; flat-plate
-Bragg-Brentano reflection geometry with the sample back-packed and unspun; 1°
-divergence and scatter slits, a 0.3 mm receiving slit, incident- and
-diffracted-beam Soller slits; a diffracted-beam curved graphite monochromator
-and a proportional counter; 5 to 150° 2θ in 0.02° steps at 3 s per step. The
-monochromator passes both Kα components, which is why these two patterns are
-unstripped Kα.
+`Al2O3_A13-B77_D8Focus.xy` is a measurement of the corundum reference sample
+A13-B77, a well-crystallised α-Al₂O₃ supplied by Bruker, made on the Bruker D8
+Focus of the Multi-User Experimental Central (CEM) of UFABC: Bragg–Brentano
+reflection geometry with a 200.5 mm goniometer radius; a copper tube with a
+nickel filter for the Cu Kβ line; a 0.6 mm divergence slit with a knife-edge
+close to the sample surface, an 8 mm anti-scatter slit and 2.5° primary and
+secondary Soller slits; a LynxEye detector; 20 to 100° 2θ in 0.0057° steps. The
+nickel filter leaves both Cu Kα components, which is why the pattern is
+unstripped Kα — choose **Cu Kα (1.54184 Å, weighted avg)** when the radiation is
+asked. Tutorial 3 uses it as a clean single-phase pattern to learn profile
+fitting on, and as the line-width standard of this instrument.
 
 The three-phase mixture and the in-situ series are laboratory measurements from
 the Laboratory of Crystallography and Structural Characterization of Materials

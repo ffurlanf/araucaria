@@ -66,13 +66,13 @@ each tutorial says what the common causes are.</p>
 <td>2</td>
 <td><a href="#t02">When a phase refuses to surface</a></td>
 <td>Iterative search, composition filters, why a real phase can rank seventh</td>
-<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/cpd-1e">CPD-1e round robin</a></td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/mixture-al2o3-tio2-nacl">Al₂O₃ / TiO₂ / NaCl, 1:1:1</a></td>
 </tr>
 <tr>
 <td>3</td>
 <td><a href="#t03">Crystallite size and microstrain</a></td>
 <td>Profile fitting, the instrument function, Williamson-Hall</td>
-<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/cpd-y2o3">CPD Y₂O₃ width standard</a></td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/corundum-a13-b77">Corundum A13-B77 on a D8 Focus</a></td>
 </tr>
 <tr>
 <td>4</td>
@@ -97,7 +97,7 @@ database.</p>
 the <a href="https://github.com/ffurlanf/araucaria">README</a> — it comes as a single zip archive; unzip it
 first — and point the program at the <code>.sqlite</code> file with <strong>Add Database</strong>
 in the Phase ID tab, or build your own with <strong>Incremental Update from COD</strong>,
-which takes hours. Tutorials 1, 2 and 4 cannot be done without one; tutorial 5
+which takes hours. Tutorials 1 to 4 cannot be done without one; tutorial 5
 can, since it never searches.</p>
 <p>Tutorials 1 and 4 are two halves of the same session: 4 starts where 1 stops,
 with the three phases confirmed. The others stand alone.</p>
@@ -361,20 +361,18 @@ which continues from here with the three phases confirmed.</p>
 </section>
 <section id="t02">
 <h1>2. When a phase refuses to surface</h1>
-<p><strong>Sample.</strong> CPD-1e, one of the IUCr Commission on Powder Diffraction&rsquo;s
-quantitative-analysis round-robin mixtures: 55.12% α-Al₂O₃, 29.62% CaF₂ and
-15.25% ZnO by mass, as prepared. Measured with unstripped Cu Kα, 5° to 150° 2θ.</p>
-<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/araucaria/blob/main/docs/tutorials/data/cpd-1e/CPD-1E.RAW"><code>data/cpd-1e/CPD-1E.RAW</code></a></p>
+<p><strong>Sample.</strong> The same laboratory powder as <a href="#t01">tutorial 1</a>:
+α-Al₂O₃, TiO₂ (rutile) and NaCl in equal masses, 1:1:1. Cu Kα₁, 24° to 131.5° 2θ.</p>
+<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/araucaria/blob/main/docs/tutorials/data/mixture-al2o3-tio2-nacl/X.xy"><code>data/mixture-al2o3-tio2-nacl/X.xy</code></a></p>
 <p><strong>The problem.</strong> Two of the three phases come out at the top immediately. The
 third does not, and no amount of re-running the same search will change that.</p>
 <p><strong>What you learn.</strong> Why a genuinely present phase can rank seventh, and the three
 things that fix it.</p>
 <hr>
 <h2>The starting point</h2>
-<p>Load, subtract the background (which also finds the peaks — <strong>60</strong> at the
-default 5σ), extract, and search, exactly as in
-<a href="#t01">tutorial 1</a>. The search takes about five seconds
-and returns 97 candidates:</p>
+<p>Load, subtract the background (which also finds the peaks — <strong>63</strong> at the
+default 5σ), extract, and search, exactly as in tutorial 1. The search takes
+about two seconds and returns 100 candidates:</p>
 <table>
 <thead>
 <tr>
@@ -387,99 +385,135 @@ and returns 97 candidates:</p>
 <tbody>
 <tr>
 <td>1</td>
-<td>ZnO</td>
-<td>48.4%</td>
-<td>+0.03%</td>
-</tr>
-<tr>
-<td>2</td>
 <td>Al₂O₃</td>
-<td>45.3%</td>
-<td>+0.03%</td>
-</tr>
-<tr>
-<td>3</td>
-<td>NiMo</td>
-<td>44.9%</td>
-<td>+0.04%</td>
-</tr>
-<tr>
-<td>4</td>
-<td>NaYF₄</td>
-<td>43.0%</td>
+<td>46.1%</td>
 <td>−0.03%</td>
 </tr>
 <tr>
+<td>2</td>
+<td>Rutile — TiO₂</td>
+<td>45.2%</td>
+<td>−0.02%</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Ba₂FeReO₆</td>
+<td>38.7%</td>
+<td>−0.73%</td>
+</tr>
+<tr>
+<td>4</td>
+<td>EuNbO₃</td>
+<td>37.7%</td>
+<td>−0.80%</td>
+</tr>
+<tr>
 <td>5</td>
-<td>ZnS</td>
-<td>43.0%</td>
-<td>−0.12%</td>
+<td>SrSnO₃</td>
+<td>37.6%</td>
+<td>−1.00%</td>
 </tr>
 <tr>
 <td>6</td>
-<td>Si</td>
-<td>41.2%</td>
-<td>−0.01%</td>
+<td>BaLaMnInO₆</td>
+<td>36.6%</td>
+<td>−0.91%</td>
 </tr>
 <tr>
 <td><strong>7</strong></td>
-<td><strong>Fluorite — CaF₂</strong></td>
-<td><strong>40.8%</strong></td>
-<td>+0.09%</td>
+<td><strong>Halite — NaCl</strong></td>
+<td><strong>36.4%</strong></td>
+<td>−0.01%</td>
 </tr>
 </tbody>
 </table>
-<p>Fluorite is there. It is seventh, behind four phases that are not in the sample.</p>
-<p>Note what it is not: a trace. Fluorite is 29.62% of this specimen by mass, the
-second most abundant phase in it, and it still ranks below NiMo. A phase can be
-plentiful and still be hard to identify — how much of it is present and how
-distinctive its pattern is are two different questions.</p>
+<p>Halite is there. It is seventh, behind four phases that are not in the sample.</p>
+<p>Note what it is not: a trace. Halite is a third of this specimen by mass, as
+much as either of the two phases above it, and it still ranks below four
+perovskites. A phase can be plentiful and still be hard to identify — how much
+of it is present and how distinctive its pattern is are two different
+questions.</p>
 <h2>Why this happens</h2>
-<p>Look at what outranks it: NiMo, ZnS, NaYF₄, Si. They are all cubic, and
-several are fluorite- or sphalerite-structured — NaYF₄ in its cubic form <em>is</em> a
-fluorite-type structure.</p>
-<p>Fluorite contributes few reflections, and for a high-symmetry phase with few
-lines the cell parameter carries most of the identifying information. The
-search is allowed to scale each candidate&rsquo;s cell by up to 1.5% to absorb the
+<p>Look at the Cell column. The two phases at the top need almost nothing, −0.02%
+and −0.03%. The four strangers need −0.73% to −1.00%: each of them fits only
+after its cell has been squeezed by nearly a per cent.</p>
+<p>The search is allowed to scale each candidate&rsquo;s cell by up to 1.5% to absorb the
 difference between a reference measured at some other temperature or
-composition and your specimen. That freedom is what makes the search work at
-all on real samples, and it is also what lets a different cubic compound be
-squeezed onto the same handful of lines.</p>
-<p>This is not a defect that can be tuned away. It is the information content of
-the measurement: eight reflections and a free lattice parameter do not
-distinguish CaF₂ from a dozen other cubic phases. What you can do is add
-information the pattern alone does not carry.</p>
+composition and your specimen. That freedom is what makes the search work at all
+on real samples, and it is also what lets an unrelated compound be stretched
+onto a handful of lines.</p>
+<p>Halite is a cubic phase with eleven reflections in this scan, and for a
+high-symmetry phase with few lines the cell parameter carries most of the
+identifying information. Eleven reflections and a free lattice parameter do not
+distinguish NaCl from a dozen other phases that can be made to fit. This is not
+a defect that can be tuned away. It is the information content of the
+measurement. What you can do is add information the pattern alone does not
+carry.</p>
 <h2>Fix 1 — Work the mixture iteratively</h2>
-<p>Confirm ZnO, then search again. Only the peaks ZnO does not explain are
+<p>Confirm Al₂O₃, then search again. Only the peaks it does not explain are
 searched.</p>
 <blockquote>
-<p>23 of 60 peaks explained · fluorite now rank 5, score 44.6%</p>
+<p>29 of 63 peaks explained · halite now rank 4, score 43.0%</p>
 </blockquote>
-<p>Confirm Al₂O₃ from the new list and search once more.</p>
-<blockquote>
-<p>49 of 60 peaks explained · fluorite now rank 4, score 55.7%</p>
-</blockquote>
-<p>Better each round, and this costs nothing but two clicks. But fluorite is still
-fourth, behind Cu₂SnS₃, FeCuSe₂ and NaYF₄, which fit the eleven remaining peaks
-about as well as it does. Iteration alone is not enough here.</p>
+<table>
+<thead>
+<tr>
+<th>rank</th>
+<th>phase</th>
+<th>score</th>
+<th>cell</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Rutile — TiO₂</td>
+<td>44.7%</td>
+<td>−0.02%</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Ba₂FeReO₆</td>
+<td>43.5%</td>
+<td>−0.73%</td>
+</tr>
+<tr>
+<td>3</td>
+<td>LaFeO₃</td>
+<td>43.1%</td>
+<td>+1.00%</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Halite — NaCl</td>
+<td>43.0%</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<p>Better, and this costs nothing but two clicks. But halite is still fourth,
+behind two perovskites that fit the thirty-four remaining peaks about as well as
+it does — at −0.73% and +1.00% of cell adjustment, where halite needs none. The
+score alone does not settle it; the Cell column does.</p>
 <p><strong>A warning about iterating.</strong> Confirm only phases you actually believe. If you
 confirm whatever sits at the top each round, a wrong phase absorbs peaks that
-belonged to a real one, and the search never recovers. On this sample,
-confirming the top candidate blindly in round two takes Cu₂SnS₃ — a phase
-containing no element of the sample — and it explains 42 of 60 peaks
-convincingly enough to look right.</p>
+belonged to a real one, and the search never recovers. Nor is more iteration
+always better: once only halite&rsquo;s eleven peaks are left, a third search ranks it
+fourteenth, behind perovskites whose cell adjustments say they were fitted to
+the peaks rather than found in them. Confirm from the list in which the phase
+first stood out.</p>
 <h2>Fix 2 — Tell the search what the sample contains</h2>
 <p>This is the strongest lever, and it is one line of typing. In <strong>Include
 Elements</strong>, the syntax is:</p>
 <ul>
 <li><strong>comma is and</strong> — <code>Ti, O</code> keeps only phases containing both</li>
-<li><strong><code>|</code> is or</strong> — <code>Al|Zn|Ca</code> keeps a phase containing any of the three</li>
+<li><strong><code>|</code> is or</strong> — <code>Al|Ti|Na</code> keeps a phase containing any of the three</li>
 <li><strong>minus is not</strong> — <code>Ti, O, -Fe</code> requires Ti and O, forbids Fe</li>
 </ul>
 <p>The words <code>and</code>, <code>or</code> and <code>not</code> work in place of the symbols. A hint line under
 the two boxes says so, and hovering either box spells it out.</p>
 <p>For a mixture whose phases share no element, the alternation is what you want.
-Type <code>Al|Zn|Ca</code> and search again:</p>
+Type <code>Al|Ti|Na</code> and search again:</p>
 <table>
 <thead>
 <tr>
@@ -491,31 +525,32 @@ Type <code>Al|Zn|Ca</code> and search again:</p>
 <tbody>
 <tr>
 <td>1</td>
-<td>ZnO</td>
-<td>48.4%</td>
+<td>Al₂O₃</td>
+<td>46.1%</td>
 </tr>
 <tr>
 <td>2</td>
-<td>Al₂O₃</td>
-<td>45.3%</td>
+<td>Rutile — TiO₂</td>
+<td>45.2%</td>
 </tr>
 <tr>
 <td>3</td>
-<td>ZnS</td>
-<td>43.0%</td>
+<td>TiVO₄</td>
+<td>41.4%</td>
 </tr>
 <tr>
 <td><strong>4</strong></td>
-<td><strong>Fluorite — CaF₂</strong></td>
-<td><strong>40.8%</strong></td>
+<td><strong>Halite — NaCl</strong></td>
+<td><strong>36.4%</strong></td>
 </tr>
 </tbody>
 </table>
 <p>Seventh to fourth, with the three real phases in the top four, from one line of
-input.</p>
+input. The one intruder, TiVO₄, contains one of the three elements and needs
++0.27%.</p>
 <p>If you are confident about the phase you are hunting, name its elements alone.
-<code>Ca, F</code> returns eight candidates with fluorite first; all but one, NaCaYCdF₈,
-are CaF₂ entries.</p>
+<code>Na, Cl</code> returns 25 candidates with halite first; apart from Na₆MnCl₈ (31.7%),
+the leading ones are NaCl entries scoring 36.1% to 36.4%.</p>
 <p>This filter does more than trim the list afterwards. It restricts which entries
 are retrieved from the search index in the first place, so the whole retrieval
 budget is spent on entries that can be accepted. Naming elements makes a minor
@@ -525,12 +560,39 @@ phase <em>more</em> likely to be found, not less.</p>
 temperature against room-temperature references, it does not need that much.
 Set it to 0.3% and the candidates that only fit after a large adjustment
 disappear.</p>
-<p>On the first search that changes nothing here: fluorite stays seventh, because
-the cubic phases above it need no large adjustment — NiMo +0.04%, NaYF₄ −0.03%,
-ZnS −0.12%, Si −0.01%. It pays off combined with Fix 1. In the third round,
-the two phases ahead of fluorite were Cu₂SnS₃ at +0.63% and FeCuSe₂ at −1.10%;
-at 0.3% both go, and fluorite moves from fourth to second, behind only NaYF₄ —
-itself a fluorite-type structure.</p>
+<p>Here that removes the four strangers above halite, Ba₂FeReO₆, EuNbO₃, SrSnO₃
+and BaLaMnInO₆, which all needed −0.73% or more. It is not enough on its own:
+halite moves only from seventh to sixth, because phases that fit within 0.3%
+take their places — TiVO₄ at +0.27%, MnV(Co₂Si)₂ at +0.18% and SrLaTa₂(NO)₃ at
+−0.14%. It pays off combined with Fix 1: confirm Al₂O₃, search again at 0.3%,
+and the two perovskites ahead of halite, at −0.73% and +1.00%, are gone with
+the rest.</p>
+<table>
+<thead>
+<tr>
+<th>rank</th>
+<th>phase</th>
+<th>score</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Rutile — TiO₂</td>
+<td>44.7%</td>
+</tr>
+<tr>
+<td><strong>2</strong></td>
+<td><strong>Halite — NaCl</strong></td>
+<td><strong>43.0%</strong></td>
+</tr>
+<tr>
+<td>3</td>
+<td>TiVO₄</td>
+<td>40.1%</td>
+</tr>
+</tbody>
+</table>
 <p>It is not free — if the sample really is far from the reference conditions,
 tightening this loses the phase entirely. Use it when you know the cells should
 agree.</p>
@@ -538,13 +600,13 @@ agree.</p>
 <h2>What to take away</h2>
 <p>A phase ranking low is not the same as a phase being absent. Before concluding
 anything, check whether it is in the list at all and where.</p>
-<p>The three levers, and the one combination worth knowing, by how much they gave
-on this sample:</p>
+<p>The three levers, and the combination worth knowing, by how much they gave on
+this sample:</p>
 <table>
 <thead>
 <tr>
 <th>lever</th>
-<th>fluorite&rsquo;s rank</th>
+<th>halite&rsquo;s rank</th>
 </tr>
 </thead>
 <tbody>
@@ -554,22 +616,22 @@ on this sample:</p>
 </tr>
 <tr>
 <td>tighter cell scaling alone</td>
-<td>7</td>
+<td>6</td>
 </tr>
 <tr>
-<td>confirm the other two phases first</td>
+<td>confirm Al₂O₃ first</td>
 <td>4</td>
 </tr>
 <tr>
-<td>element filter <code>Al\|Zn\|Ca</code></td>
+<td>element filter <code>Al\|Ti\|Na</code></td>
 <td>4</td>
 </tr>
 <tr>
-<td>confirm the other two <em>and</em> tighter scaling</td>
+<td>confirm Al₂O₃ <em>and</em> tighter scaling</td>
 <td>2</td>
 </tr>
 <tr>
-<td>element filter <code>Ca, F</code></td>
+<td>element filter <code>Na, Cl</code></td>
 <td>1</td>
 </tr>
 </tbody>
@@ -579,36 +641,45 @@ on this sample:</p>
 </section>
 <section id="t03">
 <h1>3. Crystallite size and microstrain</h1>
-<p><strong>Sample.</strong> CPD Y₂O₃, a well-crystallised yttria distributed by the IUCr
-Commission on Powder Diffraction with its quantitative-analysis round robin: a
-single phase, measured with unstripped Cu Kα from 5° to 150° 2θ. A single-phase
-standard is the right thing to learn on, because you can tell immediately when
-something has gone wrong.</p>
-<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/araucaria/blob/main/docs/tutorials/data/cpd-y2o3/CPD-Y2O3.RAW"><code>data/cpd-y2o3/CPD-Y2O3.RAW</code></a></p>
+<p><strong>Sample.</strong> A corundum reference sample (A13-B77), well-crystallised α-Al₂O₃
+supplied by Bruker, measured on the Bruker D8 Focus of the Multi-User
+Experimental Central (CEM) of UFABC: Bragg–Brentano geometry, 200.5 mm
+goniometer radius, 0.6 mm divergence slit with a knife-edge close to the sample
+surface, 8 mm anti-scatter slit, 2.5° primary and secondary Soller slits, a
+nickel filter for Cu Kβ and a LynxEye detector. Unstripped Cu Kα, from 20° to
+100° 2θ in 0.0057° steps. A single-phase standard is the right thing to learn
+on, because you can tell immediately when something has gone wrong.</p>
+<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/araucaria/blob/main/docs/tutorials/data/corundum-a13-b77/Al2O3_A13-B77_D8Focus.xy"><code>data/corundum-a13-b77/Al2O3_A13-B77_D8Focus.xy</code></a></p>
 <p><strong>What you learn.</strong> How a measured peak width becomes a crystallite size, why
 the instrument has to be subtracted before it means anything, and what the
 unstripped Kα₂ does to the answer if it is not handled.</p>
 <hr>
 <h2>Step 1 — Identify the phase first</h2>
 <p>Size and strain are reported per phase, so the microstructure tab needs to know
-which reflection belongs to what. Run the identification of
-<a href="#t01">tutorial 1</a> on this pattern: load, SNIP, find
-peaks, extract, search, confirm.</p>
-<p>Y₂O₃ comes first at 73.5%, and after confirming it:</p>
+which reflection belongs to what. Load the pattern — it is a <code>.xy</code> file, so
+<strong>Confirm Radiation</strong> asks for the wavelength: choose <strong>Cu Kα (1.54184 Å,
+weighted avg)</strong>, because this pattern still carries the Kα₂ of every reflection
+— and run the identification of <a href="#t01">tutorial 1</a>: SNIP,
+find peaks, extract, search, confirm.</p>
+<p>Al₂O₃ comes first at 52.4%, with the next candidate at 23.1%, and after
+confirming it:</p>
 <blockquote>
-<p>Success! All 76 extracted peaks have been explained by the confirmed phases.</p>
+<p>Success! All 20 extracted peaks have been explained by the confirmed phases.</p>
 </blockquote>
-<p><strong>Note the peak count.</strong> Detection finds 77 maxima and reports 76. The one
-skipped, at 26.34°, is the Kβ satellite of the strongest reflection. Neither a filter nor a
-monochromator — this pattern was collected through a diffracted-beam graphite
-monochromator — removes Kβ entirely, so a residue of a few tenths of a percent
-still diffracts and places a satellite of every strong reflection at lower
-angle. Those satellites belong to no phase and would be reported as
-unexplained for ever. <strong>Skip Kβ satellites</strong> in Tab 2 is on by default; untick
-it and re-detect if you want to see them. It skips only what the residue can
-explain: this satellite stands at 0.20% of its parent, and the program measures
-that residue under the strongest reflections, so a weak Y₂O₃ reflection that
-merely sits where the satellite of some weaker line would fall is kept.</p>
+<p>The status bar says the phase was confirmed as <strong>Al₂O₃ [ID 1000032]</strong>, a 1990
+refinement with displacement parameters, rather than the row you selected
+(ID 1010914, from 1925, with none): the same phase, better determined.</p>
+<p><strong>Note the peak count.</strong> Detection finds 20 maxima. The Kα₂ of each reflection
+is there in the pattern, but with the radiation set to the Kα weighted average
+the program recognises each companion and does not report it; had you chosen
+Cu Kα₁ instead, the same pattern would have given 40, half of them companions.
+The Kβ line needs no handling here either. Neither a filter nor a monochromator
+removes it entirely — this pattern was collected through a nickel filter — so a
+residue of a fraction of a per cent can place a satellite of every strong
+reflection at lower angle. <strong>Skip Kβ satellites</strong> in Tab 2 is on by default and
+skips only what that residue can explain; the program measures it under the
+strongest reflections, here 0.57% of their height, and finds no peak at a
+satellite position, so it skips nothing.</p>
 <h2>Step 2 — Set the instrument function</h2>
 <p>Tab 5, section 3. The three Caglioti coefficients describe how wide a peak your
 diffractometer produces for a specimen with no size or strain broadening at
@@ -618,7 +689,7 @@ all:</p>
 <p>Everything the microstructure analysis reports is what is left after that
 width is removed, so these three numbers are not a detail — they set the whole
 scale of the answer. The defaults shipped with the program came from a NIST Si
-standard on one particular instrument, fitted on symmetric widths (Step 3
+standard measured on a Stoe STADI-P, fitted on symmetric widths (Step 3
 explains). <strong>They are almost certainly not yours.</strong></p>
 <p>Use <strong>Fit U,V,W from a Standard&hellip;</strong>, point it at a line-broadening standard
 measured on your own diffractometer, and let it fit. Watch the status line
@@ -628,14 +699,21 @@ and any size you extract in that range is meaningless.</p>
 <p><strong>The standard has to be a different measurement from the one you are
 analysing, made on the same diffractometer.</strong> Fitting the instrument function
 from the pattern whose broadening you are about to extract is circular: it
-guarantees that nothing is left over, whatever the specimen. The coefficients
-shipped with the program were fitted from a NIST Si standard measured on the
-authors&rsquo; own instrument; this yttria was collected on the round robin&rsquo;s Philips
-diffractometer, which is not that instrument. So on this pattern, follow the
-steps for the procedure and for how to read the plot, and treat the size and
-strain that come out as an exercise rather than as a property of the yttria.
-The numbers become a result the day you supply both a specimen and a standard
-from your own machine.</p>
+guarantees that nothing is left over, whatever the specimen. Here there is only
+one pattern, so the corundum is the standard and the specimen at once, and
+nothing can be left over by construction. That is what this tutorial is for: the
+procedure, how to read the plot, and how much the answer depends on the function
+you use (Step 6 shows it). The numbers become a result the day you supply both a
+specimen and a standard from your own machine.</p>
+<p>Run <strong>Fit U,V,W from a Standard&hellip;</strong> on this pattern, with <strong>Symmetric widths</strong>
+ticked. It fits the standard&rsquo;s peaks automatically, each with its Kα₂ companion
+and leaving the companions out as peaks of their own, and reports:</p>
+<blockquote>
+<p>Fitted to 18 peaks over 25.6–89.0° 2θ, whose symmetric widths run 0.0516–0.0797°.
+U = +0.005075 V = −0.001394 W = +0.002817 — rms 0.0015°</p>
+</blockquote>
+<p>Accept them. They are the function of this D8 Focus under these slits, and they
+are not the program&rsquo;s defaults (0.001223, 0.002649, 0.000345).</p>
 <h2>Step 3 — Fit the peaks</h2>
 <p>Turn on <strong>Interactive Peak Fitting</strong> and click on a peak. The program fits a
 pseudo-Voigt in a window around your click and adds a row to the table with the
@@ -651,75 +729,94 @@ companion&rsquo;s position follows from the wavelength ratio, its intensity from
 Kα₂/Kα₁ ratio, its width and shape from its parent. A reflection costs the same
 five parameters as before, and the width that comes out is the reflection&rsquo;s
 own.</p>
-<p>This is not cosmetic. Fitted as two free peaks instead, the full widths come
-out like this:</p>
+<p>Compare three ways of fitting the same reflections: as free profiles, with the
+companion coupled, and on a pattern whose Kα₂ was first removed with <strong>Apply
+Kα2 Stripping</strong>. The full widths:</p>
 <table>
 <thead>
 <tr>
 <th>2θ</th>
 <th>free profiles</th>
-<th>with the companion coupled</th>
-<th>difference</th>
+<th>companion coupled</th>
+<th>Kα₂ stripped</th>
+<th>free − coupled</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>20.52°</td>
-<td>0.1307</td>
-<td>0.1107</td>
-<td>−15.3%</td>
+<td>25.55°</td>
+<td>0.0621</td>
+<td>0.0601</td>
+<td>0.0595</td>
+<td>+3.3%</td>
 </tr>
 <tr>
-<td>29.18°</td>
-<td>0.1419</td>
-<td>0.1098</td>
-<td>−22.6%</td>
+<td>35.11°</td>
+<td>0.0604</td>
+<td>0.0591</td>
+<td>0.0594</td>
+<td>+2.3%</td>
 </tr>
 <tr>
-<td>33.80°</td>
-<td>0.1516</td>
-<td>0.1096</td>
-<td>−27.8%</td>
+<td>43.31°</td>
+<td>0.0603</td>
+<td>0.0602</td>
+<td>0.0605</td>
+<td>+0.0%</td>
 </tr>
 <tr>
-<td>48.56°</td>
-<td>0.1176</td>
-<td>0.1057</td>
-<td>−10.1%</td>
+<td>52.50°</td>
+<td>0.0629</td>
+<td>0.0637</td>
+<td>0.0634</td>
+<td>−1.2%</td>
 </tr>
 <tr>
-<td>99.30°</td>
-<td>0.1275</td>
-<td>0.1285</td>
-<td>+0.8%</td>
+<td>57.44°</td>
+<td>0.0648</td>
+<td>0.0652</td>
+<td>0.0652</td>
+<td>−0.6%</td>
 </tr>
 <tr>
-<td>118.50°</td>
-<td>0.1472</td>
-<td>0.1516</td>
-<td>+3.0%</td>
+<td>61.24°</td>
+<td>0.0651</td>
+<td>0.0651</td>
+<td>0.0648</td>
+<td>−0.0%</td>
+</tr>
+<tr>
+<td>76.79°</td>
+<td>0.0721</td>
+<td>0.0703</td>
+<td>0.0722</td>
+<td>+2.6%</td>
 </tr>
 </tbody>
 </table>
-<p>Below about 40° the doublet is unresolved, so a single free profile spans the
-whole pair and its width is inflated by up to 28%. Above 90° the pair separates
-and the two treatments agree.</p>
-<p>The clearest check that this is right is the shape of the width-against-angle
-curve. Fitted with the companion coupled, it falls smoothly to a minimum near
-50° and rises again — the Caglioti form. Fitted freely, it has a bump at low
-angle, 0.152° at 33.8° against 0.118° at 48.6°, which no instrument function
-can produce.</p>
-<p>Those low-angle points are the ones with the smallest 4·sinθ, and they anchor
-the Williamson-Hall intercept, which is the crystallite size. Getting them
-wrong biases the size directly.</p>
+<p>On this standard the three agree closely. The reflections are about 0.06° wide,
+as wide as the 0.06° by which the two components of the doublet are apart at
+25° 2θ, so the pair is nearly resolved even at low angle and a free profile
+finds the line&rsquo;s own width almost as well as a coupled one: it is 3% wider at
+25.6° and 2% at 35.1°.</p>
+<p>That is the easy case. The inflation grows as the lines broaden compared with
+the separation — a nanocrystalline sample, a wide-slit pattern — because the
+pair then merges and a single free profile spans both components. The
+low-angle points are the ones with the smallest 4·sinθ, and they anchor the
+Williamson-Hall intercept, which is the crystallite size, so on a broad pattern
+getting them wrong biases the size directly. A check that does not need the
+numbers: fitted with the companion coupled, width against angle follows the
+smooth Caglioti form, where free profiles on merged doublets leave a bump at low
+angle that no instrument function can reproduce.</p>
 <p>If you would rather work on a stripped pattern, use <strong>Apply Kα2 Stripping</strong> in
 Tab 2 first; the program then sees no doublet and fits single profiles, as it
 should.</p>
 <p><strong>The peaks also lean, and that is the instrument too.</strong> The fitted profile
 has its own width on each side of the maximum, and on a laboratory pattern the
 low-angle side is usually the wider one below 90° 2θ, most at the lowest
-angles — on the Al₂O₃/TiO₂/NaCl mixture of tutorial 1 by 29% of the full width
-at 25.6°, falling to 6% by 64°. That is axial divergence, with a share of
+angles — on this corundum by 14% of the full width at 25.6°, 8% at 35.1° and
+4% by 57.5°; on the Al₂O₃/TiO₂/NaCl mixture of tutorial 1, 29% at 25.6°,
+falling to 6% by 64°. That is axial divergence, with a share of
 specimen transparency — aberrations set by
 the slits and the specimen, not by the crystallites, whose broadening is
 symmetric. How far a pattern leans changes from one slit setting, holder or
@@ -740,7 +837,9 @@ confirmed phase whose reflection lies nearest. Check it rather than trusting
 it, especially in a mixture. The <strong>hkl Dir</strong> column lets you group reflections
 by direction if you expect anisotropic broadening; leave it Isotropic to start.</p>
 <h2>Step 5 — Run the Williamson-Hall analysis</h2>
-<p>Section 2, <strong>Analyse</strong>. The plot is β·cosθ against 4·sinθ, one series per
+<p>Fit the strongest isolated reflections, spread over the scan — twelve here,
+from 25.6° to 90.7° 2θ — assign them all to Al₂O₃ and use <strong>Analyse</strong> in
+section 2. The plot is β·cosθ against 4·sinθ, one series per
 phase, with a weighted straight line through each:</p>
 <ul>
 <li>the <strong>intercept</strong> gives the volume-weighted crystallite size, Kλ/intercept</li>
@@ -771,8 +870,24 @@ of small strain.</p>
 zero-within-error intercept means the peaks are no broader than the instrument.
 The correct conclusion is that the crystallites are larger than this experiment
 can resolve, not that they are enormous. For a well-crystallised standard like
-this yttria, that is the expected outcome, and seeing it is how you know the
-instrument function is set correctly.</p>
+this corundum, that is the expected outcome, and seeing it is how you know the
+instrument function is set correctly. With the function of Step 2 the result is</p>
+<blockquote>
+<p>Al₂O₃: Size: N/A | Strain: 0.002 ± 0.003 % (χ²red = 10.8)</p>
+</blockquote>
+<p>Of the twelve fitted reflections only three are wider than the instrument at
+all, the others being no broader than the function fitted from them, so the
+intercept is not resolved from zero: the crystallites are too large for their
+size to broaden these peaks, at least about 1200 nm, and a strain of up to about
+0.009% would go unnoticed.</p>
+<p><strong>Now set the defaults back</strong> (0.001223, 0.002649, 0.000345), which belong to
+another instrument, and analyse the same twelve widths again:</p>
+<blockquote>
+<p>Al₂O₃: Size: 324 ± 24 nm | Strain: −0.011 ± 0.002 % (χ²red = 7.1)</p>
+</blockquote>
+<p>Same pattern, same fits — and now it has 324 nm crystallites and a negative
+microstrain, which no physical strain can be. Both numbers are the difference
+between two instruments, nothing in the sample.</p>
 <p>The <strong>Reading the fit</strong> paragraph under the results makes these checks for
 you, phase by phase, in words: whether the slope and the intercept are
 resolved, what bound each sets when it is not, how the broadening divides
@@ -784,14 +899,17 @@ pivot about them, trading size for strain. A slope that is zero within its
 error then says little: on synthetic widths, four reflections between 28° and
 35° 2θ left a 0.10% strain at 0.10 ± 0.07%, unresolved, where seven reaching
 118° with the same uncertainties give 0.100 ± 0.006%. The panel flags it when
-the correlation exceeds 0.95.</p>
+the correlation exceeds 0.95. On this corundum it does: the three reflections
+wider than the instrument span only 35.1–61.3° 2θ (r = −0.98).</p>
 <hr>
 <h2>When it does not go like this</h2>
 <p><strong>Every size comes out implausibly small.</strong> The instrument function is too
 narrow — most likely the defaults, from someone else&rsquo;s diffractometer. Fit your
 own.</p>
-<p><strong>Sizes are enormous or negative.</strong> The instrument function is wider than your
-peaks. Same fix.</p>
+<p><strong>Sizes are enormous or negative, or the strain comes out negative.</strong> The
+instrument function is wider than your peaks. Same fix — on the corundum of this
+tutorial, the program&rsquo;s defaults alone turned a standard into 324 nm
+crystallites with a strain of −0.011%.</p>
 <p><strong>A warning that the Caglioti parabola is negative over part of the range.</strong>
 Those coefficients cannot describe an instrument there. Refit from a standard;
 do not use the numbers from that range.</p>
@@ -1318,21 +1436,15 @@ compare against the same result.</p>
 <tbody>
 <tr>
 <td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/mixture-al2o3-tio2-nacl"><code>mixture-al2o3-tio2-nacl/</code></a></td>
-<td>1 and 4</td>
+<td>1, 2 and 4</td>
 <td>α-Al₂O₃ + TiO₂ + NaCl, equal masses</td>
 <td>Cu Kα₁, 24.000–131.535° 2θ, 0.015° step, 7170 points</td>
 </tr>
 <tr>
-<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/cpd-1e"><code>cpd-1e/</code></a></td>
-<td>2</td>
-<td>CPD-1e: α-Al₂O₃ + CaF₂ + ZnO</td>
-<td>Cu Kα (unstripped), 5.00–150.00° 2θ, 0.02° step, 7251 points</td>
-</tr>
-<tr>
-<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/cpd-y2o3"><code>cpd-y2o3/</code></a></td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/corundum-a13-b77"><code>corundum-a13-b77/</code></a></td>
 <td>3</td>
-<td>CPD Y₂O₃, the instrumental-width standard</td>
-<td>Cu Kα (unstripped), 5.00–150.00° 2θ, 0.02° step, 7251 points</td>
+<td>Corundum reference sample A13-B77, single-phase α-Al₂O₃</td>
+<td>Cu Kα (unstripped), 20.000–99.999° 2θ, 0.0057° step, 14023 points</td>
 </tr>
 <tr>
 <td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/insitu-al2o3-nacl"><code>insitu-al2o3-nacl/</code></a></td>
@@ -1354,34 +1466,17 @@ is not cosmetic: the temperature in the filename is where the series axis of
 every plot in tutorial 5 comes from. Select any one of them in <strong>Add Files</strong>
 and the program offers to load the whole series.</p>
 <h2>Provenance</h2>
-<p><code>CPD-1E.RAW</code> and <code>CPD-Y2O3.RAW</code> are two of the <strong>standard data sets of the IUCr
-Commission on Powder Diffraction&rsquo;s round robin on quantitative phase analysis</strong>,
-circulated to participants in January 1998 and still published on the round
-robin&rsquo;s <a href="https://www.iucr.org/__data/iucr/powder/QARR/data-kit.htm">data kit page</a>.
-The files here are byte-for-byte the ones distributed there, in the Bruker RAW
-conversion the organisers provide. The round robin is reported by Madsen,
-Scarlett, Cranswick &amp; Lwin, <em>J. Appl. Cryst.</em> <strong>34</strong> (2001) 409–426.</p>
-<p><strong>CPD-1e</strong> is one of eight corundum / fluorite / zincite mixtures making up
-Sample 1 of that study. Its composition as prepared is 55.12% corundum, 29.62%
-fluorite and 15.25% zincite by mass, which is what makes it a useful test: the
-phase that is hard to identify in it is not a trace of anything, it is nearly a
-third of the specimen.</p>
-<p><strong>CPD Y₂O₃</strong> is not one of the mixtures. The organisers added it for
-participants who needed to determine instrumental peak widths on their own
-equipment. Note what that does <em>not</em> make it: it is not the source of the
-Caglioti coefficients Araucaria ships, which were fitted from a NIST Si standard
-measured on the authors&rsquo; diffractometer, and it is not a width standard for
-anyone whose data came from another machine. Tutorial 3 uses it as a clean
-single-phase pattern to learn profile fitting on.</p>
-<p>Both were collected on the same instrument under the conditions the organisers
-state for the whole set: a Philips PW3020 goniometer with a PW3710 controller,
-17.3 cm radius; a copper long-fine-focus tube at 40 kV and 40 mA; flat-plate
-Bragg-Brentano reflection geometry with the sample back-packed and unspun; 1°
-divergence and scatter slits, a 0.3 mm receiving slit, incident- and
-diffracted-beam Soller slits; a diffracted-beam curved graphite monochromator
-and a proportional counter; 5 to 150° 2θ in 0.02° steps at 3 s per step. The
-monochromator passes both Kα components, which is why these two patterns are
-unstripped Kα.</p>
+<p><code>Al2O3_A13-B77_D8Focus.xy</code> is a measurement of the corundum reference sample
+A13-B77, a well-crystallised α-Al₂O₃ supplied by Bruker, made on the Bruker D8
+Focus of the Multi-User Experimental Central (CEM) of UFABC: Bragg–Brentano
+reflection geometry with a 200.5 mm goniometer radius; a copper tube with a
+nickel filter for the Cu Kβ line; a 0.6 mm divergence slit with a knife-edge
+close to the sample surface, an 8 mm anti-scatter slit and 2.5° primary and
+secondary Soller slits; a LynxEye detector; 20 to 100° 2θ in 0.0057° steps. The
+nickel filter leaves both Cu Kα components, which is why the pattern is
+unstripped Kα — choose <strong>Cu Kα (1.54184 Å, weighted avg)</strong> when the radiation is
+asked. Tutorial 3 uses it as a clean single-phase pattern to learn profile
+fitting on, and as the line-width standard of this instrument.</p>
 <p>The three-phase mixture and the in-situ series are laboratory measurements from
 the Laboratory of Crystallography and Structural Characterization of Materials
 (LCCEM) at UFABC, prepared as teaching examples.</p>
