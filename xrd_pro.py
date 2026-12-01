@@ -9029,6 +9029,15 @@ class XRDOriginPro(QMainWindow):
             if (not 0 < count <= 10_000_000 or not (0.0 <= start < 180.0)
                     or not (1e-5 < step < 10.0) or off + 4 * count > len(b)):
                 raise ValueError("Bruker RAW1.01 file: header values are not usable.")
+            # A single-range file ends with its counts. Some instrument
+            # programs (position-sensitive detector scans, for instance) write
+            # extra bytes after the range header that its length field does
+            # not include; the data then start at the end of the file minus
+            # count x 4, not right after the stated header. Only taken when
+            # the file holds one range, so a multi-range file is unaffected.
+            n_ranges_hdr = struct.unpack_from('<I', b, cls.RAW1_OFF_RANGE_COUNT)[0]
+            if n_ranges_hdr == 1 and off + 4 * count < len(b):
+                off = len(b) - 4 * count
             counts = np.frombuffer(b, dtype='<f4', count=count, offset=off).astype(float)
             two_theta = start + np.arange(count, dtype=float) * step
             for key, o in (("lambda_avg", cls.RAW1_OFF_LAMBDA_AVG),

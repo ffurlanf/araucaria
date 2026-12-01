@@ -6,10 +6,10 @@ Experimental Central (CEM) of UFABC: Bragg–Brentano geometry, 200.5 mm
 goniometer radius, 0.6 mm divergence slit with a knife-edge close to the sample
 surface, 8 mm anti-scatter slit, 2.5° primary and secondary Soller slits, a
 nickel filter for Cu Kβ and a LynxEye detector. Unstripped Cu Kα, from 20° to
-100° 2θ in 0.0057° steps. A single-phase standard is the right thing to learn
+120° 2θ in 0.01° steps. A single-phase standard is the right thing to learn
 on, because you can tell immediately when something has gone wrong.
 
-**Data.** [`data/corundum-a13-b77/Al2O3_A13-B77_D8Focus.xy`](data/corundum-a13-b77/Al2O3_A13-B77_D8Focus.xy)
+**Data.** [`data/corundum-a13-b77/Al2O3_A13-B77_D8Focus_20-120.raw`](data/corundum-a13-b77/Al2O3_A13-B77_D8Focus_20-120.raw)
 
 **What you learn.** How a measured peak width becomes a crystallite size, why
 the instrument has to be subtracted before it means anything, and what the
@@ -20,32 +20,36 @@ unstripped Kα₂ does to the answer if it is not handled.
 ## Step 1 — Identify the phase first
 
 Size and strain are reported per phase, so the microstructure tab needs to know
-which reflection belongs to what. Load the pattern — it is a `.xy` file, so
-**Confirm Radiation** asks for the wavelength: choose **Cu Kα (1.54184 Å,
-weighted avg)**, because this pattern still carries the Kα₂ of every reflection
-— and run the identification of [tutorial 1](01-phase-identification.md): SNIP,
+which reflection belongs to what. Load the pattern — it is a Bruker `.raw` file,
+whose header records the wavelengths, so the program selects **Cu Kα (1.54184 Å,
+weighted avg)** by itself, which is what this pattern needs because it still
+carries the Kα₂ of every reflection — and run the identification of [tutorial 1](01-phase-identification.md): SNIP,
 find peaks, extract, search, confirm.
 
-Al₂O₃ comes first at 52.4%, with the next candidate at 23.1%, and after
+Al₂O₃ comes first at 45.7%, with the next candidate at 27.3%, and after
 confirming it:
 
-> Success! All 20 extracted peaks have been explained by the confirmed phases.
+> 32 out of 34 peaks explained.
+> 2 peak(s) remaining - may belong to minor phases or noise.
 
 The status bar says the phase was confirmed as **Al₂O₃ [ID 1000032]**, a 1990
 refinement with displacement parameters, rather than the row you selected
-(ID 1010914, from 1925, with none): the same phase, better determined.
+(ID 9009783): the same phase, better determined.
 
-**Note the peak count.** Detection finds 20 maxima. The Kα₂ of each reflection
+**Note the peak count.** Detection finds 34 maxima. The Kα₂ of each reflection
 is there in the pattern, but with the radiation set to the Kα weighted average
 the program recognises each companion and does not report it; had you chosen
-Cu Kα₁ instead, the same pattern would have given 40, half of them companions.
+Cu Kα₁ instead, the same pattern would have given 66, about half of them
+companions.
 The Kβ line needs no handling here either. Neither a filter nor a monochromator
 removes it entirely — this pattern was collected through a nickel filter — so a
 residue of a fraction of a per cent can place a satellite of every strong
 reflection at lower angle. **Skip Kβ satellites** in Tab 2 is on by default and
 skips only what that residue can explain; the program measures it under the
-strongest reflections, here 0.57% of their height, and finds no peak at a
-satellite position, so it skips nothing.
+strongest reflections, here 0.29% of their height, and finds no peak it can
+attribute to a satellite, so it skips nothing. The two peaks left over, at
+33.94° and 55.38° 2θ, are weak and belong to no corundum line; leave them
+unassigned.
 
 ## Step 2 — Set the instrument function
 
@@ -81,11 +85,12 @@ Run **Fit U,V,W from a Standard...** on this pattern, with **Symmetric widths**
 ticked. It fits the standard's peaks automatically, each with its Kα₂ companion
 and leaving the companions out as peaks of their own, and reports:
 
-> Fitted to 18 peaks over 25.6–89.0° 2θ, whose symmetric widths run 0.0516–0.0797°.
-> U = +0.005075 V = −0.001394 W = +0.002817 — rms 0.0015°
+> Fitted to 18 peaks over 25.6–116.6° 2θ, whose symmetric widths run 0.0380–0.1040°.
+> U = +0.002919 V = +0.001791 W = +0.000799 — rms 0.0046°
 
 Accept them. They are the function of this D8 Focus under these slits, and they
-are not the program's defaults (0.001223, 0.002649, 0.000345).
+are not the program's defaults (0.001223, 0.002649, 0.000345), though not far
+from them: at 35° 2θ the two functions give 0.041° and 0.036°.
 
 ## Step 3 — Fit the peaks
 
@@ -112,19 +117,21 @@ Kα2 Stripping**. The full widths:
 
 | 2θ | free profiles | companion coupled | Kα₂ stripped | free − coupled |
 |---|---|---|---|---|
-| 25.55° | 0.0621 | 0.0601 | 0.0595 | +3.3% |
-| 35.11° | 0.0604 | 0.0591 | 0.0594 | +2.3% |
-| 43.31° | 0.0603 | 0.0602 | 0.0605 | +0.0% |
-| 52.50° | 0.0629 | 0.0637 | 0.0634 | −1.2% |
-| 57.44° | 0.0648 | 0.0652 | 0.0652 | −0.6% |
-| 61.24° | 0.0651 | 0.0651 | 0.0648 | −0.0% |
-| 76.79° | 0.0721 | 0.0703 | 0.0722 | +2.6% |
+| 25.55° | 0.0517 | 0.0492 | 0.0489 | +5.2% |
+| 35.11° | 0.0482 | 0.0482 | 0.0483 | −0.0% |
+| 43.31° | 0.0504 | 0.0505 | 0.0508 | −0.2% |
+| 52.49° | 0.0549 | 0.0551 | 0.0552 | −0.4% |
+| 57.43° | 0.0563 | 0.0566 | 0.0564 | −0.5% |
+| 61.23° | 0.0563 | 0.0568 | 0.0564 | −0.9% |
+| 76.78° | 0.0661 | 0.0649 | 0.0662 | +1.9% |
+| 88.88° | 0.0767 | 0.0783 | 0.0765 | −2.0% |
 
-On this standard the three agree closely. The reflections are about 0.06° wide,
-as wide as the 0.06° by which the two components of the doublet are apart at
-25° 2θ, so the pair is nearly resolved even at low angle and a free profile
-finds the line's own width almost as well as a coupled one: it is 3% wider at
-25.6° and 2% at 35.1°.
+On this standard the three agree closely. The reflections are about 0.05° wide,
+a little narrower than the 0.06° by which the two components of the doublet are
+apart at 25° 2θ, so the pair is resolved even at low angle and a free profile
+finds the line's own width almost as well as a coupled one: it is 5% wider at
+25.6° and the same at 35.1°. The Kα₂-stripped widths are within 3% of the
+coupled ones at every reflection examined.
 
 That is the easy case. The inflation grows as the lines broaden compared with
 the separation — a nanocrystalline sample, a wide-slit pattern — because the
@@ -143,8 +150,8 @@ should.
 **The peaks also lean, and that is the instrument too.** The fitted profile
 has its own width on each side of the maximum, and on a laboratory pattern the
 low-angle side is usually the wider one below 90° 2θ, most at the lowest
-angles — on this corundum by 14% of the full width at 25.6°, 8% at 35.1° and
-4% by 57.5°; on the Al₂O₃/TiO₂/NaCl mixture of tutorial 1, 29% at 25.6°,
+angles — on this corundum by 23% of the full width at 25.6°, 15% at 35.1° and
+8% by 57.5°; on the Al₂O₃/TiO₂/NaCl mixture of tutorial 1, 29% at 25.6°,
 falling to 6% by 64°. That is axial divergence, with a share of
 specimen transparency — aberrations set by
 the slits and the specimen, not by the crystallites, whose broadening is
@@ -170,8 +177,8 @@ by direction if you expect anisotropic broadening; leave it Isotropic to start.
 
 ## Step 5 — Run the Williamson-Hall analysis
 
-Fit the strongest isolated reflections, spread over the scan — twelve here,
-from 25.6° to 90.7° 2θ — assign them all to Al₂O₃ and use **Analyse** in
+Fit the strongest isolated reflections, spread over the scan — fourteen
+here, from 25.6° to 116.6° 2θ — assign them all to Al₂O₃ and use **Analyse** in
 section 2. The plot is β·cosθ against 4·sinθ, one series per
 phase, with a weighted straight line through each:
 
@@ -213,22 +220,24 @@ can resolve, not that they are enormous. For a well-crystallised standard like
 this corundum, that is the expected outcome, and seeing it is how you know the
 instrument function is set correctly. With the function of Step 2 the result is
 
-> Al₂O₃: Size: N/A | Strain: 0.002 ± 0.003 % (χ²red = 10.8)
+> Al₂O₃: Size: N/A | Strain: 0.0018 ± 0.0006 % (χ²red = 3.7)
 
-Of the twelve fitted reflections only three are wider than the instrument at
-all, the others being no broader than the function fitted from them, so the
-intercept is not resolved from zero: the crystallites are too large for their
-size to broaden these peaks, at least about 1200 nm, and a strain of up to about
-0.009% would go unnoticed.
+Twelve of the fourteen fitted reflections are wider than the instrument, but by
+at most 0.007°, the others being no broader than the function fitted from them,
+so the intercept is not resolved from zero: the crystallites are too large for
+their size to broaden these peaks, at least about 15 700 nm, and what slope
+there is amounts to a strain of 0.002%.
 
 **Now set the defaults back** (0.001223, 0.002649, 0.000345), which belong to
-another instrument, and analyse the same twelve widths again:
+another instrument, and analyse the same fourteen widths again:
 
-> Al₂O₃: Size: 324 ± 24 nm | Strain: −0.011 ± 0.002 % (χ²red = 7.1)
+> Al₂O₃: Size: 6061 ± 5217 nm | Strain: 0.005 ± 0.001 % (χ²red = 10.4)
 
-Same pattern, same fits — and now it has 324 nm crystallites and a negative
-microstrain, which no physical strain can be. Both numbers are the difference
-between two instruments, nothing in the sample.
+Same pattern, same fits — and now the standard has a size of 6 µm, with an
+uncertainty almost as large, and about three times the strain, with a reduced
+chi-squared that has tripled. The two functions differ by only 0.005° at 35° 2θ,
+and that small difference is all that is left to read; both numbers belong to
+the difference between two instruments, nothing in the sample.
 
 The **Reading the fit** paragraph under the results makes these checks for
 you, phase by phase, in words: whether the slope and the intercept are
@@ -241,8 +250,8 @@ pivot about them, trading size for strain. A slope that is zero within its
 error then says little: on synthetic widths, four reflections between 28° and
 35° 2θ left a 0.10% strain at 0.10 ± 0.07%, unresolved, where seven reaching
 118° with the same uncertainties give 0.100 ± 0.006%. The panel flags it when
-the correlation exceeds 0.95. On this corundum it does: the three reflections
-wider than the instrument span only 35.1–61.3° 2θ (r = −0.98).
+the correlation exceeds 0.95. On this corundum it does not: the fourteen reflections reach 116.6° 2θ, and the
+panel raises no flag.
 
 ---
 
@@ -254,8 +263,9 @@ own.
 
 **Sizes are enormous or negative, or the strain comes out negative.** The
 instrument function is wider than your peaks. Same fix — on the corundum of this
-tutorial, the program's defaults alone turned a standard into 324 nm
-crystallites with a strain of −0.011%.
+tutorial, the program's defaults alone read the standard as 6 µm crystallites
+with a strain of 0.005%, where the function of its own instrument finds no size
+broadening and 0.002%.
 
 **A warning that the Caglioti parabola is negative over part of the range.**
 Those coefficients cannot describe an instrument there. Refit from a standard;

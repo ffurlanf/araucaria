@@ -8,7 +8,7 @@ compare against the same result.
 | Folder | Tutorials | Sample | Scan |
 |---|---|---|---|
 | [`mixture-al2o3-tio2-nacl/`](mixture-al2o3-tio2-nacl) | 1, 2 and 4 | α-Al₂O₃ + TiO₂ + NaCl, equal masses | Cu Kα₁, 24.000–131.535° 2θ, 0.015° step, 7170 points |
-| [`corundum-a13-b77/`](corundum-a13-b77) | 3 | Corundum reference sample A13-B77, single-phase α-Al₂O₃ | Cu Kα (unstripped), 20.000–99.999° 2θ, 0.0057° step, 14023 points |
+| [`corundum-a13-b77/`](corundum-a13-b77) | 3 | Corundum reference sample A13-B77, single-phase α-Al₂O₃ | Cu Kα (unstripped), 20.000–120.002° 2θ, 0.00998° step, 10017 points |
 | [`insitu-al2o3-nacl/`](insitu-al2o3-nacl) | 5 | α-Al₂O₃ + NaCl heated in situ | 16 scans, 200–500 °C in 20 °C steps, 24.000–80.685° 2θ, 0.015° step |
 
 ## File formats
@@ -28,16 +28,16 @@ and the program offers to load the whole series.
 
 ## Provenance
 
-`Al2O3_A13-B77_D8Focus.xy` is a measurement of the corundum reference sample
+`Al2O3_A13-B77_D8Focus_20-120.raw` (Bruker RAW1.01) is a measurement of the corundum reference sample
 A13-B77, a well-crystallised α-Al₂O₃ supplied by Bruker, made on the Bruker D8
 Focus of the Multi-User Experimental Central (CEM) of UFABC: Bragg–Brentano
 reflection geometry with a 200.5 mm goniometer radius; a copper tube with a
 nickel filter for the Cu Kβ line; a 0.6 mm divergence slit with a knife-edge
 close to the sample surface, an 8 mm anti-scatter slit and 2.5° primary and
-secondary Soller slits; a LynxEye detector; 20 to 100° 2θ in 0.0057° steps. The
+secondary Soller slits; a LynxEye detector; 20 to 120° 2θ in 0.01° steps, 187 s per step. The
 nickel filter leaves both Cu Kα components, which is why the pattern is
-unstripped Kα — choose **Cu Kα (1.54184 Å, weighted avg)** when the radiation is
-asked. Tutorial 3 uses it as a clean single-phase pattern to learn profile
+unstripped Kα — the header carries the wavelengths and the program selects
+**Cu Kα (1.54184 Å, weighted avg)** by itself. Tutorial 3 uses it as a clean single-phase pattern to learn profile
 fitting on, and as the line-width standard of this instrument.
 
 The three-phase mixture and the in-situ series are laboratory measurements from
