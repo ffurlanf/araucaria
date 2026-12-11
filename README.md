@@ -89,6 +89,14 @@ Laboratory of Crystallography and Structural Characterization of Materials (LCCE
 
 For anything reproducible, an [issue](../../issues) is better than an e-mail: it is public, searchable, and keeps the answer where the next person with the same problem will find it. The **About Araucaria** dialog in the program has a *Copy diagnostics* button that assembles the version, platform, Python and Qt builds and the databases loaded — paste that into the report along with what you did and what happened.
 
+## How to cite
+
+An article describing Araucaria is being prepared for the *Journal of Applied Crystallography*. Until it is published, please cite the software:
+
+> Praxedes, F. R. & Ferreira, F. F. *Araucaria X-ray Diffraction Analysis*, version 1.0.0. https://github.com/ffurlanf/araucaria
+
+Please also cite the Crystallography Open Database when you use data retrieved from it (see below). GitHub's *Cite this repository* button gives the same entry in BibTeX and APA form ([CITATION.cff](CITATION.cff)).
+
 ## Data sources & acknowledgments
 
 - **[Crystallography Open Database (COD)](https://www.crystallography.net/)** — the primary structural data source, including entries mirrored from the **American Mineralogist Crystal Structure Database (AMCSD)**. COD is an open-access project; please cite it in publications that used data retrieved through this tool (see the [COD citation guidelines](https://wiki.crystallography.net/howtocite/)).
