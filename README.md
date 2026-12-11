@@ -31,7 +31,7 @@ Several commercial search-match tools ship with a COD mirror that is only update
 
 1. Download the latest `Araucaria-macOS.zip` from [Releases](../../releases).
 2. Unzip and drag `Araucaria.app` to `/Applications`.
-3. On first launch, right-click the app and choose "Open" (it is not notarized by Apple, so Gatekeeper will otherwise block it).
+3. The app is not notarized by Apple, so Gatekeeper blocks it on first launch. Try to open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway** (on macOS 14 or earlier, right-click the app and choose "Open").
 
 ### Windows
 
