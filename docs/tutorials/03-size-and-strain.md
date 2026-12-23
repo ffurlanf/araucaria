@@ -26,7 +26,7 @@ weighted avg)** by itself, which is what this pattern needs because it still
 carries the Kα₂ of every reflection — and run the identification of [tutorial 1](01-phase-identification.md): SNIP,
 find peaks, extract, search, confirm.
 
-Al₂O₃ comes first at 45.7%, with the next candidate at 27.3%, and after
+Al₂O₃ comes first at 53.2%, with the next candidate at 29.9%, and after
 confirming it:
 
 > 32 out of 34 peaks explained.
@@ -34,7 +34,7 @@ confirming it:
 
 The status bar says the phase was confirmed as **Al₂O₃ [ID 1000032]**, a 1990
 refinement with displacement parameters, rather than the row you selected
-(ID 9009783): the same phase, better determined.
+(ID 2300448): the same phase, better determined.
 
 **Note the peak count.** Detection finds 34 maxima. The Kα₂ of each reflection
 is there in the pattern, but with the radiation set to the Kα weighted average

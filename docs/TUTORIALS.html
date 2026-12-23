@@ -64,9 +64,9 @@ each tutorial says what the common causes are.</p>
 </tr>
 <tr>
 <td>2</td>
-<td><a href="#t02">When a phase refuses to surface</a></td>
-<td>Iterative search, composition filters, why a real phase can rank seventh</td>
-<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/mixture-al2o3-tio2-nacl">Al₂O₃ / TiO₂ / NaCl, 1:1:1</a></td>
+<td><a href="#t02">When the wrong phase comes first</a></td>
+<td>Composition filters, the Cell column, what a wrong confirmation does</td>
+<td><a href="https://github.com/ffurlanf/araucaria/tree/main/docs/tutorials/data/insitu-al2o3-nacl">Al₂O₃ / NaCl at 500 °C</a></td>
 </tr>
 <tr>
 <td>3</td>
@@ -179,51 +179,47 @@ gives 77 peaks, three of them belonging to no phase. A reflection too weak for
 <tbody>
 <tr>
 <td>1</td>
-<td>Al₂O₃</td>
-<td>46.1%</td>
-<td>−0.03%</td>
-</tr>
-<tr>
-<td>2</td>
 <td>Rutile — TiO₂</td>
-<td>45.2%</td>
+<td>56.8%</td>
 <td>−0.02%</td>
 </tr>
 <tr>
+<td>2</td>
+<td>Al₂O₃</td>
+<td>55.0%</td>
+<td>—</td>
+</tr>
+<tr>
 <td>3</td>
-<td>Ba₂FeReO₆</td>
-<td>38.7%</td>
-<td>−0.73%</td>
+<td>Halite — NaCl</td>
+<td>50.6%</td>
+<td>—</td>
 </tr>
 <tr>
 <td>4</td>
-<td>EuNbO₃</td>
-<td>37.7%</td>
-<td>−0.80%</td>
+<td>Bromargyrite — AgBr</td>
+<td>45.4%</td>
+<td>+0.10%</td>
 </tr>
 <tr>
 <td>5</td>
-<td>SrSnO₃</td>
-<td>37.6%</td>
-<td>−1.00%</td>
+<td>Sr₈CaCu₄(ReO₈)₃</td>
+<td>43.0%</td>
+<td>+0.06%</td>
 </tr>
 <tr>
-<td>…</td>
-<td></td>
-<td></td>
-<td></td>
-</tr>
-<tr>
-<td>7</td>
-<td>NaCl</td>
-<td>36.4%</td>
-<td>−0.01%</td>
+<td>6</td>
+<td>BePd</td>
+<td>42.3%</td>
+<td>+0.25%</td>
 </tr>
 </tbody>
 </table>
-<p>Two of the three phases are first and second, and the third is seventh, behind
-four strangers. That is a normal result, not a failure, and the next two
-steps show why it does not matter.</p>
+<p>The three phases of the mixture take the first three places. The list does not
+say where they end, though: the entries below them are not in the sample, and
+nothing marks the boundary. The next two steps find it. It does not always go
+this smoothly either; <a href="#t02">tutorial 2</a> is about a pattern where
+a wrong phase comes first.</p>
 <p><strong>Where those two numbers come from.</strong> They are the second and third columns of
 the Possible Matches table, and neither is explained anywhere on screen, so:</p>
 <p>The <strong>score</strong> is one percentage combining five quantities: how closely the
@@ -237,19 +233,19 @@ lands inside some matching window by chance — 28% of them, for a 145-peak
 pattern at a 0.10° tolerance — which would otherwise flatter a high-symmetry
 phase with few lines.</p>
 <p>Two things follow from that, and both matter more than the number itself.
-<strong>It is a ranking device, not a probability</strong>: 46.1% does not mean 46% certain,
-and a correct identification routinely scores in the forties. And <strong>scores are
+<strong>It is a ranking device, not a probability</strong>: 55.0% does not mean 55% certain,
+and a correct identification in a mixture routinely scores between 40 and 60%. And <strong>scores are
 not comparable between runs</strong>: extract more peaks and every score falls, since
 each phase then accounts for a smaller share of the pattern. Here, widening the
-peak range from 46 peaks to 63 took corundum from 54.6% to 46.1% without
+peak range from 46 peaks to 63 took corundum from 56.4% to 55.0% without
 changing a thing about the identification. Compare candidates within one list;
 never across two.</p>
 <p><strong>Read the Cell column as well as the score.</strong> It is how much the entry&rsquo;s unit
 cell had to be stretched or squeezed to fit your data — the search refines one
 uniform scaling per candidate, and reports it as a percentage. The three real
-phases need almost nothing, −0.01% to −0.03%: their reference cells already
-fit. The three strangers after them need −0.73% to −1.00%, thirty times as
-much or more.
+phases need almost nothing, −0.02% at most (a dash means less than 0.005%):
+their reference cells already fit. The three strangers after them need +0.06%
+to +0.25%.
 A candidate that only fits after a large adjustment is weaker evidence than its
 score alone suggests.</p>
 <h2>Step 5 — Confirm, one phase at a time</h2>
@@ -261,11 +257,12 @@ pattern is now accounted for.</p>
 <p>29 of 63 peaks explained</p>
 </blockquote>
 <p>The status bar also says the phase was confirmed as <strong>Al₂O₃ [ID 1000032]</strong>
-rather than the row you selected, ID 1010951. That is deliberate. COD holds
+rather than the row you selected, ID 2300448. That is deliberate. COD holds
 corundum dozens of times over, and the search, ranking on peak positions,
-cannot tell those entries apart; the one it put first is a 1928 determination
-with no displacement parameters, while 1000032 is a 1990 refinement. The peaks
-do not care which you confirm, but what is computed later from the structure —
+cannot tell those entries apart, but they are not equally good: one is a 1928
+determination with no displacement parameters. Of those listed, 1000032, a 1990
+refinement with displacement parameters and a reported R factor, is the best
+determined. The peaks do not care which you confirm, but what is computed later from the structure —
 the I/Ic values in <a href="#t04">tutorial 4</a>, the weak reflections, the
 TOPAS export — does. The same happens to rutile and halite below. Untick
 <strong>Confirm the best-determined entry of that phase</strong>, under the buttons, to
@@ -279,8 +276,8 @@ whole pattern: only the 34 peaks Al₂O₃ does not explain are searched. This i
 what lets a mixture be taken apart one phase at a time, and it matters —
 searching all peaks at once favours chemically complex candidates that clip a
 few reflections from every phase over the simple phases actually present.
-Halite, seventh a moment ago, is now fourth, and its entry fits with no
-adjustment at all (the Cell column shows — for less than 0.005%):</p>
+The two phases that remain are now first and second, further ahead of the rest
+than before:</p>
 <table>
 <thead>
 <tr>
@@ -294,26 +291,26 @@ adjustment at all (the Cell column shows — for less than 0.005%):</p>
 <tr>
 <td>1</td>
 <td>Rutile — TiO₂</td>
-<td>44.7%</td>
+<td>57.5%</td>
 <td>−0.02%</td>
 </tr>
 <tr>
 <td>2</td>
-<td>Ba₂FeReO₆</td>
-<td>43.5%</td>
-<td>−0.73%</td>
+<td>Halite — NaCl</td>
+<td>51.3%</td>
+<td>—</td>
 </tr>
 <tr>
 <td>3</td>
-<td>LaFeO₃</td>
-<td>43.1%</td>
-<td>+1.00%</td>
+<td>Sr₈CaCu₄(ReO₈)₃</td>
+<td>45.9%</td>
+<td>+0.05%</td>
 </tr>
 <tr>
 <td>4</td>
-<td>Halite — NaCl</td>
-<td>43.0%</td>
-<td>—</td>
+<td>Bromargyrite — AgBr</td>
+<td>45.7%</td>
+<td>+0.10%</td>
 </tr>
 </tbody>
 </table>
@@ -326,12 +323,10 @@ adjustment at all (the Cell column shows — for less than 0.005%):</p>
 <blockquote>
 <p>Success! All 63 extracted peaks have been explained by the confirmed phases.</p>
 </blockquote>
-<p>Why not search a third time? Try it: with only halite&rsquo;s eleven peaks left,
-halite comes fourteenth, behind perovskites such as LaFeO₃ at +0.51% and
-LaMnO₃ at +1.02% — cell adjustments that say they were fitted to the peaks
-rather than found in them. Eleven peaks carry little information, and a list
-scored on them is mostly a list of cells that can be made to fit. Confirm from the list in which the phase first stood out,
-and use the Cell column to tell it from the strangers.</p>
+<p>A third search, with only halite&rsquo;s eleven peaks left, also puts halite first, at
+63.4%. It is not needed here, and searching again after every confirmation is
+not always a gain: the fewer peaks are left, the more unrelated cells can be
+made to fit them. <a href="#t02">Tutorial 2</a> shows that going wrong.</p>
 <p>That message is the finish line. Nothing is left over, so there is no evidence
 of a fourth phase.</p>
 <h2>Step 6 — Look at the plot</h2>
@@ -344,8 +339,8 @@ drawn only across the range you actually measured, so a reference pattern that
 extends past your scan does not trail marks over empty axis.</p>
 <hr>
 <h2>When it does not go like this</h2>
-<p><strong>A phase you know is present is not in the list.</strong> Go to
-<a href="#t02">tutorial 2</a>; it is about exactly this.</p>
+<p><strong>A phase you know is present is not in the list, or a wrong one is above it.</strong>
+Go to <a href="#t02">tutorial 2</a>; it is about exactly this.</p>
 <p><strong>Everything scores badly.</strong> Check the wavelength first, then the background.
 A background that cuts into the peaks lowers every intensity unevenly, and
 intensity is part of the score.</p>
@@ -360,19 +355,20 @@ threshold is a fixed number of counts instead, set by <strong>Sensitivity</stron
 which continues from here with the three phases confirmed.</p>
 </section>
 <section id="t02">
-<h1>2. When a phase refuses to surface</h1>
-<p><strong>Sample.</strong> The same laboratory powder as <a href="#t01">tutorial 1</a>:
-α-Al₂O₃, TiO₂ (rutile) and NaCl in equal masses, 1:1:1. Cu Kα₁, 24° to 131.5° 2θ.</p>
-<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/araucaria/blob/main/docs/tutorials/data/mixture-al2o3-tio2-nacl/X.xy"><code>data/mixture-al2o3-tio2-nacl/X.xy</code></a></p>
-<p><strong>The problem.</strong> Two of the three phases come out at the top immediately. The
-third does not, and no amount of re-running the same search will change that.</p>
-<p><strong>What you learn.</strong> Why a genuinely present phase can rank seventh, and the three
-things that fix it.</p>
+<h1>2. When the wrong phase comes first</h1>
+<p><strong>Sample.</strong> The laboratory mixture of α-Al₂O₃ and NaCl of the heating series in
+<a href="#t05">tutorial 5</a>, here the scan recorded at 500 °C. Cu Kα₁,
+24° to 80.7° 2θ.</p>
+<p><strong>Data.</strong> <a href="https://github.com/ffurlanf/araucaria/blob/main/docs/tutorials/data/insitu-al2o3-nacl/CS_t500C.xy"><code>data/insitu-al2o3-nacl/CS_t500C.xy</code></a></p>
+<p><strong>The problem.</strong> The mixture has two phases. Confirm the first, search what is
+left, and the top of the new list is a gold telluride.</p>
+<p><strong>What you learn.</strong> Why a phase that is not in the sample can score highest, how
+to notice it, and the things that settle the matter.</p>
 <hr>
 <h2>The starting point</h2>
-<p>Load, subtract the background (which also finds the peaks — <strong>63</strong> at the
-default 5σ), extract, and search, exactly as in tutorial 1. The search takes
-about two seconds and returns 100 candidates:</p>
+<p>Load, subtract the background (which also finds the peaks — <strong>18</strong> at the
+default 5σ), extract, and search, exactly as in
+<a href="#t01">tutorial 1</a>:</p>
 <table>
 <thead>
 <tr>
@@ -385,76 +381,42 @@ about two seconds and returns 100 candidates:</p>
 <tbody>
 <tr>
 <td>1</td>
-<td>Al₂O₃</td>
-<td>46.1%</td>
-<td>−0.03%</td>
+<td>Corundum — Al₂O₃</td>
+<td>58.5%</td>
+<td>+0.26%</td>
 </tr>
 <tr>
-<td>2</td>
-<td>Rutile — TiO₂</td>
-<td>45.2%</td>
-<td>−0.02%</td>
+<td><strong>2</strong></td>
+<td><strong>Halite — NaCl</strong></td>
+<td><strong>50.9%</strong></td>
+<td>−0.07%</td>
 </tr>
 <tr>
 <td>3</td>
-<td>Ba₂FeReO₆</td>
-<td>38.7%</td>
-<td>−0.73%</td>
+<td>AgSbSe₂</td>
+<td>48.9%</td>
+<td>—</td>
 </tr>
 <tr>
 <td>4</td>
-<td>EuNbO₃</td>
-<td>37.7%</td>
-<td>−0.80%</td>
+<td>NdSe</td>
+<td>48.0%</td>
+<td>−0.05%</td>
 </tr>
 <tr>
 <td>5</td>
-<td>SrSnO₃</td>
-<td>37.6%</td>
-<td>−1.00%</td>
-</tr>
-<tr>
-<td>6</td>
-<td>BaLaMnInO₆</td>
-<td>36.6%</td>
-<td>−0.91%</td>
-</tr>
-<tr>
-<td><strong>7</strong></td>
-<td><strong>Halite — NaCl</strong></td>
-<td><strong>36.4%</strong></td>
-<td>−0.01%</td>
+<td>DyAs</td>
+<td>46.8%</td>
+<td>+0.10%</td>
 </tr>
 </tbody>
 </table>
-<p>Halite is there. It is seventh, behind four phases that are not in the sample.</p>
-<p>Note what it is not: a trace. Halite is a third of this specimen by mass, as
-much as either of the two phases above it, and it still ranks below four
-perovskites. A phase can be plentiful and still be hard to identify — how much
-of it is present and how distinctive its pattern is are two different
-questions.</p>
-<h2>Why this happens</h2>
-<p>Look at the Cell column. The two phases at the top need almost nothing, −0.02%
-and −0.03%. The four strangers need −0.73% to −1.00%: each of them fits only
-after its cell has been squeezed by nearly a per cent.</p>
-<p>The search is allowed to scale each candidate&rsquo;s cell by up to 1.5% to absorb the
-difference between a reference measured at some other temperature or
-composition and your specimen. That freedom is what makes the search work at all
-on real samples, and it is also what lets an unrelated compound be stretched
-onto a handful of lines.</p>
-<p>Halite is a cubic phase with eleven reflections in this scan, and for a
-high-symmetry phase with few lines the cell parameter carries most of the
-identifying information. Eleven reflections and a free lattice parameter do not
-distinguish NaCl from a dozen other phases that can be made to fit. This is not
-a defect that can be tuned away. It is the information content of the
-measurement. What you can do is add information the pattern alone does not
-carry.</p>
-<h2>Fix 1 — Work the mixture iteratively</h2>
-<p>Confirm Al₂O₃, then search again. Only the peaks it does not explain are
-searched.</p>
-<blockquote>
-<p>29 of 63 peaks explained · halite now rank 4, score 43.0%</p>
-</blockquote>
+<p>Both phases are there, first and second. The Cell column already carries some
+physics. Corundum needs +0.26% because the specimen is at 500 °C and the
+reference is not. Halite expands several times more than corundum and yet needs
+almost nothing, because COD also holds halite structures refined at high
+temperature, and the search found one of those.</p>
+<p>Now confirm corundum, which explains 12 of the 18 peaks, and search again:</p>
 <table>
 <thead>
 <tr>
@@ -467,41 +429,66 @@ searched.</p>
 <tbody>
 <tr>
 <td>1</td>
-<td>Rutile — TiO₂</td>
-<td>44.7%</td>
-<td>−0.02%</td>
+<td>Calaverite — Te₂Au</td>
+<td>59.7%</td>
+<td>−0.20%</td>
 </tr>
 <tr>
-<td>2</td>
-<td>Ba₂FeReO₆</td>
-<td>43.5%</td>
-<td>−0.73%</td>
+<td><strong>2</strong></td>
+<td><strong>Halite — NaCl</strong></td>
+<td><strong>56.8%</strong></td>
+<td>−0.08%</td>
 </tr>
 <tr>
 <td>3</td>
-<td>LaFeO₃</td>
-<td>43.1%</td>
-<td>+1.00%</td>
+<td>BaLaInIrO₆</td>
+<td>56.2%</td>
+<td>−0.03%</td>
 </tr>
 <tr>
 <td>4</td>
-<td>Halite — NaCl</td>
-<td>43.0%</td>
-<td>—</td>
+<td>SrZrO₃</td>
+<td>55.1%</td>
+<td>−0.24%</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Sr₂TaInO₆</td>
+<td>54.8%</td>
+<td>+0.19%</td>
 </tr>
 </tbody>
 </table>
-<p>Better, and this costs nothing but two clicks. But halite is still fourth,
-behind two perovskites that fit the thirty-four remaining peaks about as well as
-it does — at −0.73% and +1.00% of cell adjustment, where halite needs none. The
-score alone does not settle it; the Cell column does.</p>
-<p><strong>A warning about iterating.</strong> Confirm only phases you actually believe. If you
-confirm whatever sits at the top each round, a wrong phase absorbs peaks that
-belonged to a real one, and the search never recovers. Nor is more iteration
-always better: once only halite&rsquo;s eleven peaks are left, a third search ranks it
-fourteenth, behind perovskites whose cell adjustments say they were fitted to
-the peaks rather than found in them. Confirm from the list in which the phase
-first stood out.</p>
+<p>There is no gold in this sample.</p>
+<h2>Why this happens</h2>
+<p>Only six peaks are left. Halite is a cubic phase with few reflections, and six
+lines do not distinguish NaCl from every other compound that has lines near the
+same six positions, least of all when each candidate may adjust its cell. The
+first five scores lie within five points of one another, which is the list
+saying that it cannot tell.</p>
+<p>This is not a defect that can be tuned away. It is the information content of
+the measurement. What you can do is add information the pattern alone does not
+carry.</p>
+<h2>What a wrong confirmation costs</h2>
+<p>Suppose you confirm calaverite because it is at the top:</p>
+<blockquote>
+<p>17 of 18 peaks explained</p>
+</blockquote>
+<p>It looks almost finished, and that is the trap. Search the one remaining peak
+and the list opens with SiO₂, LiBr and GaPO₄; halite is no longer in it at all,
+because its peaks have been given away. <strong>Confirm only phases you actually
+believe.</strong> A wrong phase absorbs the peaks of a real one, and the search does
+not recover by itself. If you have done it, <strong>Clear Confirmed Phases</strong> and start
+again.</p>
+<h2>Fix 1 — Confirm from the list in which the phase stood out</h2>
+<p>Halite was second in the <em>first</em> search, when all 18 peaks were judging it, and
+only corundum was above it. You do not need the second search. Confirm corundum
+and then halite from that first list:</p>
+<blockquote>
+<p>Success! All 18 extracted peaks have been explained by the confirmed phases.</p>
+</blockquote>
+<p>Searching again after each confirmation helps when the peaks of a strong phase
+hide a weak one. It stops helping when few peaks are left.</p>
 <h2>Fix 2 — Tell the search what the sample contains</h2>
 <p>This is the strongest lever, and it is one line of typing. In <strong>Include
 Elements</strong>, the syntax is:</p>
@@ -512,127 +499,91 @@ Elements</strong>, the syntax is:</p>
 </ul>
 <p>The words <code>and</code>, <code>or</code> and <code>not</code> work in place of the symbols. A hint line under
 the two boxes says so, and hovering either box spells it out.</p>
-<p>For a mixture whose phases share no element, the alternation is what you want.
-Type <code>Al|Ti|Na</code> and search again:</p>
+<p>If you are confident about the phase you are hunting, name its elements alone.
+With corundum confirmed, <code>Na, Cl</code> returns 21 candidates:</p>
 <table>
 <thead>
 <tr>
 <th>rank</th>
 <th>phase</th>
 <th>score</th>
+<th>cell</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>1</td>
-<td>Al₂O₃</td>
-<td>46.1%</td>
+<td><strong>1</strong></td>
+<td><strong>Halite — NaCl</strong></td>
+<td><strong>56.8%</strong></td>
+<td>−0.08%</td>
 </tr>
 <tr>
 <td>2</td>
-<td>Rutile — TiO₂</td>
-<td>45.2%</td>
+<td>Na₂VPCl₂O₅</td>
+<td>20.1%</td>
+<td>+0.57%</td>
 </tr>
 <tr>
 <td>3</td>
-<td>TiVO₄</td>
-<td>41.4%</td>
-</tr>
-<tr>
-<td><strong>4</strong></td>
-<td><strong>Halite — NaCl</strong></td>
-<td><strong>36.4%</strong></td>
+<td>NaScCl₄</td>
+<td>16.7%</td>
+<td>−1.04%</td>
 </tr>
 </tbody>
 </table>
-<p>Seventh to fourth, with the three real phases in the top four, from one line of
-input. The one intruder, TiVO₄, contains one of the three elements and needs
-+0.27%.</p>
-<p>If you are confident about the phase you are hunting, name its elements alone.
-<code>Na, Cl</code> returns 25 candidates with halite first; apart from Na₆MnCl₈ (31.7%),
-the leading ones are NaCl entries scoring 36.1% to 36.4%.</p>
+<p>The score of halite has not changed. What changed is the distance to the next
+candidate, from less than a point to more than thirty-six.</p>
+<p>For a mixture whose phases share no element, use the alternation: <code>Al|Na</code> on the
+first search gives corundum and halite, first and second, with the third
+candidate eleven points below. If you only know what is <em>not</em> there, say that:
+<code>-Te</code> is enough to put halite back at the top, though with BaLaInIrO₆ right
+behind it. Ticking <strong>No other elements than those included</strong> goes further and
+drops every phase that contains anything else.</p>
 <p>This filter does more than trim the list afterwards. It restricts which entries
 are retrieved from the search index in the first place, so the whole retrieval
 budget is spent on entries that can be accepted. Naming elements makes a minor
 phase <em>more</em> likely to be found, not less.</p>
-<h2>Fix 3 — Do not allow more cell scaling than you need</h2>
-<p><strong>Max cell scaling</strong> defaults to 1.5%. If your specimen was measured at room
-temperature against room-temperature references, it does not need that much.
-Set it to 0.3% and the candidates that only fit after a large adjustment
-disappear.</p>
-<p>Here that removes the four strangers above halite, Ba₂FeReO₆, EuNbO₃, SrSnO₃
-and BaLaMnInO₆, which all needed −0.73% or more. It is not enough on its own:
-halite moves only from seventh to sixth, because phases that fit within 0.3%
-take their places — TiVO₄ at +0.27%, MnV(Co₂Si)₂ at +0.18% and SrLaTa₂(NO)₃ at
-−0.14%. It pays off combined with Fix 1: confirm Al₂O₃, search again at 0.3%,
-and the two perovskites ahead of halite, at −0.73% and +1.00%, are gone with
-the rest.</p>
-<table>
-<thead>
-<tr>
-<th>rank</th>
-<th>phase</th>
-<th>score</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>1</td>
-<td>Rutile — TiO₂</td>
-<td>44.7%</td>
-</tr>
-<tr>
-<td><strong>2</strong></td>
-<td><strong>Halite — NaCl</strong></td>
-<td><strong>43.0%</strong></td>
-</tr>
-<tr>
-<td>3</td>
-<td>TiVO₄</td>
-<td>40.1%</td>
-</tr>
-</tbody>
-</table>
-<p>It is not free — if the sample really is far from the reference conditions,
-tightening this loses the phase entirely. Use it when you know the cells should
-agree.</p>
+<h2>Fix 3 — Use the cell scaling deliberately</h2>
+<p><strong>Max cell scaling</strong> defaults to 1.5%. Lowering it removes candidates that fit
+only after an adjustment. In the second search, 0.1% removes calaverite, which
+needs −0.20%, and halite comes first.</p>
+<p>It is not free. On the <em>first</em> search of this same pattern, setting it to 0
+loses corundum entirely, because at 500 °C its cell really is 0.26% larger than
+the reference, and halite falls to third. Tighten it when you know that the
+specimen and the references were measured under the same conditions; leave it
+alone, or raise it, when you know they were not.</p>
 <hr>
 <h2>What to take away</h2>
-<p>A phase ranking low is not the same as a phase being absent. Before concluding
-anything, check whether it is in the list at all and where.</p>
-<p>The three levers, and the combination worth knowing, by how much they gave on
-this sample:</p>
+<p>The top of the list is a proposal. Before confirming it, ask three things: could
+these elements be in the sample, how far below is the next candidate, and how
+many peaks were left to judge by.</p>
 <table>
 <thead>
 <tr>
-<th>lever</th>
+<th>what you do after confirming Al₂O₃</th>
 <th>halite&rsquo;s rank</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>nothing</td>
-<td>7</td>
-</tr>
-<tr>
-<td>tighter cell scaling alone</td>
-<td>6</td>
-</tr>
-<tr>
-<td>confirm Al₂O₃ first</td>
-<td>4</td>
-</tr>
-<tr>
-<td>element filter <code>Al\|Ti\|Na</code></td>
-<td>4</td>
-</tr>
-<tr>
-<td>confirm Al₂O₃ <em>and</em> tighter scaling</td>
+<td>search again</td>
 <td>2</td>
 </tr>
 <tr>
-<td>element filter <code>Na, Cl</code></td>
+<td>cell scaling limited to 0.1%</td>
 <td>1</td>
+</tr>
+<tr>
+<td>exclude tellurium, <code>-Te</code></td>
+<td>1</td>
+</tr>
+<tr>
+<td>name the elements, <code>Na, Cl</code></td>
+<td>1</td>
+</tr>
+<tr>
+<td>confirm calaverite first</td>
+<td>not in the list</td>
 </tr>
 </tbody>
 </table>
@@ -661,7 +612,7 @@ whose header records the wavelengths, so the program selects <strong>Cu Kα (1.5
 weighted avg)</strong> by itself, which is what this pattern needs because it still
 carries the Kα₂ of every reflection — and run the identification of <a href="#t01">tutorial 1</a>: SNIP,
 find peaks, extract, search, confirm.</p>
-<p>Al₂O₃ comes first at 45.7%, with the next candidate at 27.3%, and after
+<p>Al₂O₃ comes first at 53.2%, with the next candidate at 29.9%, and after
 confirming it:</p>
 <blockquote>
 <p>32 out of 34 peaks explained.
@@ -669,7 +620,7 @@ confirming it:</p>
 </blockquote>
 <p>The status bar says the phase was confirmed as <strong>Al₂O₃ [ID 1000032]</strong>, a 1990
 refinement with displacement parameters, rather than the row you selected
-(ID 9009783): the same phase, better determined.</p>
+(ID 2300448): the same phase, better determined.</p>
 <p><strong>Note the peak count.</strong> Detection finds 34 maxima. The Kα₂ of each reflection
 is there in the pattern, but with the radiation set to the Kα weighted average
 the program recognises each companion and does not report it; had you chosen

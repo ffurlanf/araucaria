@@ -94,7 +94,7 @@ For anything reproducible, an [issue](../../issues) is better than an e-mail: it
 
 An article describing Araucaria is being prepared for the *Journal of Applied Crystallography*. Until it is published, please cite the software:
 
-> Praxedes, F. R. & Ferreira, F. F. *Araucaria X-ray Diffraction Analysis*, version 1.0.2. https://github.com/ffurlanf/araucaria
+> Praxedes, F. R. & Ferreira, F. F. *Araucaria X-ray Diffraction Analysis*, version 1.0.3. https://github.com/ffurlanf/araucaria
 
 Please also cite the Crystallography Open Database when you use data retrieved from it (see below). GitHub's *Cite this repository* button gives the same entry in BibTeX and APA form ([CITATION.cff](CITATION.cff)).
 

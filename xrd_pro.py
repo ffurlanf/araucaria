@@ -294,7 +294,7 @@ from scipy.interpolate import CubicSpline, interp1d
 from scipy.optimize import curve_fit
 from scipy.signal import find_peaks, savgol_filter
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 # Where the in-app update check looks for new releases. The build workflow
 # attaches one zip per platform to every tagged release, named exactly as
@@ -2385,6 +2385,24 @@ def _is_doped_formula(name):
     return bool(re.search(r'\d*\.\d+', formula))
 
 
+def _without_doped_variants(results, comparable=0.5):
+    """The results without doped formulas, or all of them if no pure formula
+    matches about as well.
+
+    A pure entry and its doped variants normally score within a few points of
+    each other, and the pure one speaks for all. When the best pure entry
+    scores less than half of the best doped one it is a different structure,
+    not the same phase, and dropping the doped entries would hide the only
+    good matches: for cubic CsSnCl3 at 400 K only doped entries are within
+    reach of the cell scaling (31%), and one poor match to a pure monoclinic
+    entry (12%) would remove them all."""
+    pure = [r for r in results if not _is_doped_formula(r[0])]
+    if not pure:
+        return results
+    best = max(r[1] for r in results)
+    return pure if max(r[1] for r in pure) >= comparable * best else results
+
+
 # Column names accepted when reading a CIF (and its entry id) out of a
 # reference database. Only names on these lists are ever interpolated into a
 # query, so a database file from an untrusted source cannot inject SQL through
@@ -2682,7 +2700,11 @@ class SearchMatchWorker(QThread):
     # while still finding every phase when they are not, which is the case the
     # refinement exists for. 24 cleans up marginally more but pushes a genuinely
     # stretched phase much further down.
-    D_SCALE_PENALTY_RATE = 16.0
+    # Those figures predate the distinct-peak evidence and the attenuation
+    # trials (see _score_core and _score_attenuated). With both in place, 25
+    # patterns of known composition rank best from 24 upwards: at 16, ZnNi
+    # stretched by 1% still came ahead of silicon, which needs no stretching.
+    D_SCALE_PENALTY_RATE = 24.0
     D_SCALE_PENALTY_CAP = 0.35
 
     # Angular granularity of the scale-consistency tables below. Much coarser
@@ -3215,7 +3237,7 @@ class SearchMatchWorker(QThread):
         """
         if th2.size < 2 or norm_i.size < 2:
             return (None, 1.0) if return_scale else None
-        best_val, best_scale = self._score_core(th2, norm_i), 1.0
+        best_val, best_scale = self._score_attenuated(th2, norm_i), 1.0
         if self.max_d_scale > 0.0:
             for s in self._d_scale_candidates(th2, norm_i):
                 # sin(theta) scales as 1/s, and arcsin is applied to the
@@ -3224,7 +3246,7 @@ class SearchMatchWorker(QThread):
                 sin_s = np.clip(np.sin(np.radians(th2 / 2.0)) / s, -1.0, 1.0)
                 t2s = np.degrees(2.0 * np.arcsin(sin_s))
                 order = np.argsort(t2s)
-                val = self._score_core(t2s[order], norm_i[order])
+                val = self._score_attenuated(t2s[order], norm_i[order])
                 if val is None:
                     continue
                 # A candidate that fits at its own published cell is better
@@ -3247,6 +3269,37 @@ class SearchMatchWorker(QThread):
                 if best_val is None or val > best_val:
                     best_val, best_scale = val, s
         return (best_val, best_scale) if return_scale else best_val
+
+    # Fall-off of the measured intensities with angle, exp(-b sin^2(theta)),
+    # tried for every candidate, and the share of the score each unit of b
+    # costs. Chosen on 25 patterns of known composition; anything between 3
+    # and 10% ranks their phases almost identically.
+    ATTENUATION_TRIALS = (1.0, 2.0, 3.0)
+    ATTENUATION_PENALTY = 0.06
+
+    def _score_attenuated(self, th2, norm_i):
+        """Best score over a few fall-offs of intensity with angle, none
+        included.
+
+        Calculated intensities assume an ideal specimen. Absorption in a flat
+        sample and its holder measured in transmission, and thermal motion the
+        entry does not record, weaken the high-angle lines further, and the common
+        intensity scale then settles between the strong low-angle lines and
+        the weak high-angle ones, matching neither. Measured on SRM 640d
+        silicon in transmission, whose lines above 90 degrees are three to
+        twenty-five times weaker than calculated: silicon came 21st, behind
+        Cu2SnS3. As with the cell scaling, the score chooses, so no candidate
+        scores lower for it, and a larger correction costs more."""
+        best = self._score_core(th2, norm_i)
+        if best is None:
+            return None
+        s2 = np.sin(np.radians(th2 / 2.0)) ** 2
+        for b in self.ATTENUATION_TRIALS:
+            weakened = norm_i * np.exp(-b * s2)
+            val = self._score_core(th2, weakened / weakened.max() * 1000.0)
+            if val is not None:
+                best = max(best, val * (1.0 - self.ATTENUATION_PENALTY * b))
+        return best
 
     def _score_core(self, th2, norm_i):
         """Score this candidate against the experimental peaks as given,
@@ -3335,8 +3388,13 @@ class SearchMatchWorker(QThread):
         # above all three phases actually present, with corundum pushed to
         # 45th. Subtracting the chance expectation removes that advantage:
         # a line-rich candidate must beat a correspondingly higher bar.
-        expected_by_chance = th2.size * self.p_chance
-        excess_matched = max(0.0, matched_count - expected_by_chance)
+        #
+        # Observed peaks are counted, not candidate lines: the split lines of a
+        # superstructure fall several to one peak, and counting each of them
+        # credited Cu2SnS3 with some fifty matches on the nine peaks of silicon.
+        peaks_matched = np.unique(best_idx[matched_idx]).size
+        expected_by_chance = min(th2.size, self.exp_2th.size) * self.p_chance
+        excess_matched = max(0.0, peaks_matched - expected_by_chance)
         evidence = 1.0 - math.exp(-excess_matched / 8.0)
         top_cand_idx = int(np.argmax(norm_i))
         top_exp_idx = int(np.argmax(self.exp_int_norm))
@@ -3775,6 +3833,19 @@ class SearchMatchWorker(QThread):
         # score column would rise and fall down the list and read as an error.
         return best_of_each + remainder
 
+    def _limit_results(self, results, top_phases=10, extra=100):
+        """The first results_limit of the interleaved list, plus the further
+        records of its leading phases that the limit would cut off.
+
+        Those records are what "Confirm the best-determined entry of that
+        phase" chooses from, and it can only see what is listed. When many
+        distinct phases qualify, their first records alone fill the limit: on
+        the Al2O3/TiO2/NaCl mixture the only halite left was one without
+        displacement parameters."""
+        kept, rest = results[:self.results_limit], results[self.results_limit:]
+        leading = {self._phase_key(r[0]) for r in kept[:top_phases]}
+        return kept + [r for r in rest if self._phase_key(r[0]) in leading][:extra]
+
     def run(self):
         try:
             exp_peaks = list(zip(self.exp_2th, self.exp_int))
@@ -3850,13 +3921,10 @@ class SearchMatchWorker(QThread):
             # list is never surprising, but a pure composition is never
             # crowded out of view by an isostructural doped variant that
             # happens to score fractionally higher on peak position alone.
-            # Falls back to the unfiltered list if that would remove
-            # everything (nothing pure matched at all).
-            pure_results = [r for r in all_results if not _is_doped_formula(r[0])]
-            all_results = pure_results if pure_results else all_results
+            all_results = _without_doped_variants(all_results)
             all_results.sort(key=lambda x: x[1], reverse=True)
             all_results = self._interleave_by_phase(all_results)
-            final_results = all_results[:self.results_limit]
+            final_results = self._limit_results(all_results)
             summary = f"Scanned {db_count} DB(s). Found {len(final_results)} matching phases."
             self.finished_search.emit(final_results, summary)
         except Exception as e:
@@ -11618,6 +11686,11 @@ class XRDOriginPro(QMainWindow):
         # Clear overlay
         self.clear_peak_overlay()
 
+        # The rows removed and inserted below would hand the selection to
+        # whichever row takes the vacated place, and that candidate, which
+        # nobody selected, would be previewed on the plot.
+        signals_were_blocked = self.table_matches.blockSignals(True)
+
         # Remove the confirmed phase and similar phases from results
         self._remove_similar_phases_from_results(phase_name)
 
@@ -11645,6 +11718,9 @@ class XRDOriginPro(QMainWindow):
         item_cell = QTableWidgetItem("")
         item_cell.setBackground(QColor("#C8E6C9"))
         self.table_matches.setItem(0, 2, item_cell)
+        self.table_matches.setCurrentCell(-1, -1)
+        self.table_matches.clearSelection()
+        self.table_matches.blockSignals(signals_were_blocked)
 
         self._keep_zoom = False
         self.update_plot()
@@ -12011,6 +12087,11 @@ class XRDOriginPro(QMainWindow):
             return (False, False, 0.0, 0)
         return (q["adp"], q["r"] is not None, -(q["r"] or 0.0), q["year"] or 0)
 
+    # Share of the selected entry's score a better-determined one must reach.
+    # Sound entries of one phase score within a few per cent of each other
+    # when they need the same cell; the wrong silicon entry reached 60%.
+    BEST_ENTRY_MIN_SCORE_SHARE = 0.9
+
     def _best_determined_duplicate(self, phase_name):
         """Another entry of the same phase in the current results whose
         structure is better determined than the selected one, or None.
@@ -12033,10 +12114,24 @@ class XRDOriginPro(QMainWindow):
         another -- the 1928 corundum fails it against every modern one.
         Entries measured away from ambient conditions are not considered
         either: a high-pressure ruby is the same phase and the wrong
-        structure."""
+        structure. Nor are entries that match these peaks clearly worse than
+        the selected one: COD 4507226 lists silicon at the wrong origin of its
+        space group, which doubles the atoms in the cell and loses the (220)
+        line, yet it is recent and carries displacement parameters."""
         entry = self.search_results_memory.get(phase_name)
         if entry is None:
             return None
+
+        def score_in_row(row):
+            cell = self.table_matches.item(row, 1)
+            try:
+                return float(cell.text().rstrip("% "))
+            except (AttributeError, ValueError):
+                return None
+
+        selected_score = next((score_in_row(r) for r in range(self.table_matches.rowCount())
+                               if self.table_matches.item(r, 0) is not None
+                               and self.table_matches.item(r, 0).text() == phase_name), None)
         elements = set(re.findall(r'[A-Z][a-z]*', self._result_base_formula(phase_name)))
         if not elements:
             return None
@@ -12075,6 +12170,10 @@ class XRDOriginPro(QMainWindow):
                 continue
             other = self.search_results_memory.get(name)
             if other is None or abs(scales.get(name, 1.0) - 1.0) > allowed:
+                continue
+            score = score_in_row(r)
+            if (selected_score is not None and score is not None
+                    and score < self.BEST_ENTRY_MIN_SCORE_SHARE * selected_score):
                 continue
             checked += 1
             if checked > 60:
@@ -14717,6 +14816,88 @@ class XRDOriginPro(QMainWindow):
     # Mouse Event Handlers
     # ============================================================
 
+    @staticmethod
+    def _noise_level(y):
+        """Standard deviation of the point-to-point noise of a pattern slice.
+
+        From the departure of each point from the mean of its neighbours, with
+        the median so that the few points on a sharp peak do not count."""
+        y = np.asarray(y, dtype=float)
+        if y.size < 5:
+            return 0.0
+        dev = y[1:-1] - 0.5 * (y[:-2] + y[2:])
+        return float(1.4826 * np.median(np.abs(dev - np.median(dev))) / np.sqrt(1.5))
+
+    @staticmethod
+    def _reflections_to_fit(x, y, maxima, click_x, companions=(), clear=()):
+        """Which maxima of a window to fit together, and which one was clicked.
+
+        At most three: the clicked one and the two strongest others. The
+        clicked one is the nearest maximum within 0.25 degrees that stands
+        clear of the noise or, when none does, the highest point around it:
+        without that, clicking a weak line beside strong ones fitted a strong
+        one instead. A click on a Kalpha2 companion means its parent."""
+        maxima = [int(i) for i in maxima]
+        near = [int(i) for i in clear if abs(x[i] - click_x) <= 0.25]
+        if not near and any(abs(c - click_x) <= 0.25 for c in companions):
+            near = [i for i in maxima if x[i] < click_x]
+        if near:
+            target = min(near, key=lambda i: abs(x[i] - click_x))
+        else:
+            around = np.flatnonzero(np.abs(x - click_x) <= 0.15)
+            if around.size == 0:
+                around = np.array([int(np.argmin(np.abs(x - click_x)))])
+            target = int(around[np.argmax(y[around])])
+        return XRDOriginPro._with_target(y, maxima, target), target
+
+    @staticmethod
+    def _with_target(y, maxima, target):
+        """The clicked maximum and the two strongest of the others."""
+        others = sorted((int(i) for i in maxima if i != target), key=lambda i: y[i], reverse=True)[:2]
+        return sorted(others + [int(target)])
+
+    @staticmethod
+    def _misled_by_noise(full, clear):
+        """Whether a fit with every maximum disagrees with the one that counts
+        only those clear of the noise: a width more than 15% away, or an
+        asymmetry that ended on its bound. Below that the fuller model, which
+        may hold a weak but real neighbour, is kept."""
+        f, a = full[0][5 * full[2] + 2], full[0][5 * full[2] + 4]
+        c = clear[0][5 * clear[2] + 2]
+        return abs(f - c) > 0.15 * c or abs(a) >= 0.899
+
+    @staticmethod
+    def _fit_reflections(x, y, centres, doublet, target, maxfev=600):
+        """Least-squares fit of one to three reflections on a linear background.
+
+        Returns (parameters, covariance, index of the reflection at `target`),
+        or None when it does not converge or that reflection comes out narrower
+        than the step of the data, which is a noise spike and not a peak."""
+        n = len(centres)
+        if x.size <= 5 * n + 2:
+            return None
+        bg_guess, max_I = float(np.min(y)), float(np.max(y))
+        p0, lower, upper = [], [], []
+        for c in centres:
+            height = max(float(y[int(np.argmin(np.abs(x - c)))]) - bg_guess, 1e-5)
+            p0.extend([c, height, 0.15, 0.5, -0.1])
+            lower.extend([c - 0.25, 0, 0.01, 0.0, -0.9])
+            upper.extend([c + 0.25, max(max_I * 1.5, height * 1.5), 3.0, 1.0, 0.9])
+        p0.extend([0.0, bg_guess])
+        lower.extend([-np.inf, -np.inf])
+        upper.extend([np.inf, np.inf])
+        model = make_kalpha_doublet_model(n, *doublet) if doublet is not None else multi_pseudo_voigt
+        try:
+            popt, pcov = curve_fit(model, x, y, p0=p0, bounds=(lower, upper), maxfev=maxfev)
+        except (RuntimeError, ValueError):
+            return None
+        best = min(range(n), key=lambda k: abs(popt[5 * k] - target))
+        width, asym = popt[5 * best + 2], popt[5 * best + 4]
+        step = float(np.median(np.abs(np.diff(x))))
+        if popt[5 * best + 1] <= 0 or symmetric_fwhm(width, asym)[0] < max(step, 0.0101):
+            return None
+        return popt, pcov, best
+
     def on_click(self, event):
         """Handle mouse click events on the plot with improved pan support."""
         if event.inaxes != self.ax or (self.toolbar.mode != "" and event.button != 2):
@@ -14807,9 +14988,9 @@ class XRDOriginPro(QMainWindow):
                     mask = (x_raw > click_x_raw - half_win) & (x_raw < click_x_raw + half_win)
                     if np.any(mask):
                         x_slice, y_slice = x_raw[mask], y_raw[mask]
-                        local_peaks_idx, _ = find_peaks(y_slice, prominence=max(np.max(y_slice) * 0.02, 1e-5))
-                        if len(local_peaks_idx) == 0:
-                            local_peaks_idx = [np.argmin(np.abs(x_slice - click_x_raw))]
+                        local_peaks_idx, _ = find_peaks(
+                            y_slice, prominence=max(np.max(y_slice) * 0.02, 1e-5))
+                        companions = set()
                         # On an unstripped pattern each reflection brings its own
                         # Kalpha2 companion, modelled as part of it rather than
                         # as a separate reflection -- see
@@ -14823,35 +15004,55 @@ class XRDOriginPro(QMainWindow):
                                     if float(x_slice[i]) not in companions]
                             if kept:
                                 local_peaks_idx = kept
-                        if len(local_peaks_idx) > 3:
-                            sorted_idx = sorted(local_peaks_idx, key=lambda i: y_slice[i], reverse=True)[:3]
-                            local_peaks_idx = sorted(sorted_idx)
-                        p0 = []
-                        b_lower = []
-                        b_upper = []
-                        bg_guess = np.min(y_slice)
-                        max_I = np.max(y_slice)
+                        # The same, counting only the maxima that stand clear
+                        # of the noise.
+                        clear, _ = find_peaks(y_slice, prominence=6.0 * self._noise_level(y_slice))
+                        clear = [i for i in local_peaks_idx if i in set(clear.tolist())]
+                        local_peaks_idx, target_idx = self._reflections_to_fit(
+                            x_slice, y_slice, local_peaks_idx, click_x_raw, companions, clear)
+                        clear = self._with_target(y_slice, clear, target_idx)
                         # Five parameters per reflection either way; what the
                         # coupled model changes is that the companion is not one
                         # of them.
                         n_par = 5
-                        for idx in local_peaks_idx:
-                            x0_g = x_slice[idx]
-                            I0_g = max(y_slice[idx] - bg_guess, 1e-5)
-                            p0.extend([x0_g, I0_g, 0.15, 0.5, -0.1])
-                            b_lower.extend([x0_g - 0.25, 0, 0.01, 0.0, -0.9])
-                            b_upper.extend([x0_g + 0.25, max_I * 1.5, 3.0, 1.0, 0.9])
-                        p0.extend([0.0, bg_guess])
-                        b_lower.extend([-np.inf, -np.inf])
-                        b_upper.extend([np.inf, np.inf])
-                        if doublet is not None:
-                            lam1_d, lam2_d, ratio_d = doublet
-                            fit_model = make_kalpha_doublet_model(
-                                len(local_peaks_idx), lam1_d, lam2_d, ratio_d)
-                        else:
-                            fit_model = multi_pseudo_voigt
+                        # Three models, from the fullest to the simplest: with
+                        # every neighbouring maximum, with those clear of the
+                        # noise, and the reflection by itself in a window that
+                        # leaves the neighbours out.
+                        near = np.abs(x_slice - x_slice[target_idx]) <= half_win / 2.0
+                        attempts = [(x_slice, y_slice, [x_slice[i] for i in local_peaks_idx])]
+                        if clear != local_peaks_idx:
+                            attempts.append((x_slice, y_slice, [x_slice[i] for i in clear]))
+                        attempts.append((x_slice[near], y_slice[near], [x_slice[target_idx]]))
                         try:
-                            popt, pcov = curve_fit(fit_model, x_slice, y_slice, p0=p0, bounds=(b_lower, b_upper), maxfev=2500)
+                            fitted = None
+                            for k_try, (x_try, y_try, centres) in enumerate(attempts):
+                                result = self._fit_reflections(x_try, y_try, centres, doublet,
+                                                               x_slice[target_idx])
+                                if result is None:
+                                    continue
+                                if fitted is None:
+                                    fitted, x_fit, y_fit = result, x_try, y_try
+                                    # Only the fullest model can have been
+                                    # misled by noise; the others stand.
+                                    if k_try > 0 or len(attempts) < 3:
+                                        break
+                                    continue
+                                # Noise taken for neighbours can also converge,
+                                # with a width that is wrong: on CeO2 at 107
+                                # degrees it came out twice that of the lines
+                                # around it.
+                                if self._misled_by_noise(fitted, result):
+                                    fitted, x_fit, y_fit = result, x_try, y_try
+                                break
+                            if fitted is not None:
+                                x_slice, y_slice = x_fit, y_fit
+                            if fitted is None:
+                                self._show_status(
+                                    f"No peak could be fitted at {click_x_raw:.2f}°: it is too weak "
+                                    "or too overlapped. Zoom in and click on its top.", 8000)
+                                return
+                            popt, pcov, best_peak_idx = fitted
                             # Standard errors on the fitted parameters. A
                             # poorly conditioned fit returns inf or nan here,
                             # which must not propagate silently into an
@@ -14861,15 +15062,6 @@ class XRDOriginPro(QMainWindow):
                                 perr = np.sqrt(np.diag(pcov))
                             except (ValueError, np.linalg.LinAlgError):
                                 perr = np.full(len(popt), np.nan)
-                            n_fitted_peaks = (len(popt) - 2) // n_par
-                            best_peak_idx = -1
-                            min_dist = float('inf')
-                            for k in range(n_fitted_peaks):
-                                fit_x0 = popt[k * n_par]
-                                dist = abs(fit_x0 - click_x_raw)
-                                if dist < min_dist:
-                                    min_dist = dist
-                                    best_peak_idx = k
                             px0, pI0, pfwhm, peta, pA = popt[best_peak_idx * n_par:(best_peak_idx + 1) * n_par]
                             sx0, sfwhm = perr[best_peak_idx * n_par], perr[best_peak_idx * n_par + 2]
                             if not (np.isfinite(sx0) and np.isfinite(sfwhm)):
@@ -14950,8 +15142,11 @@ class XRDOriginPro(QMainWindow):
                             if ds_idx >= 0:
                                 self.combo_micro_ds.setCurrentIndex(ds_idx)
                             self.update_plot_keep_zoom()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            # Never silently: a click that does nothing reads
+                            # as a click that was not registered.
+                            self._show_status(
+                                f"The peak at {click_x_raw:.2f}° could not be fitted: {exc}", 8000)
         elif event.button == 3:
             if event.xdata is None or event.ydata is None:
                 return

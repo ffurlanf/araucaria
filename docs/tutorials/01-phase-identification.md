@@ -78,17 +78,18 @@ The top of the list reads:
 
 | rank | phase | score | cell |
 |---|---|---|---|
-| 1 | Al₂O₃ | 46.1% | −0.03% |
-| 2 | Rutile — TiO₂ | 45.2% | −0.02% |
-| 3 | Ba₂FeReO₆ | 38.7% | −0.73% |
-| 4 | EuNbO₃ | 37.7% | −0.80% |
-| 5 | SrSnO₃ | 37.6% | −1.00% |
-| … | | | |
-| 7 | NaCl | 36.4% | −0.01% |
+| 1 | Rutile — TiO₂ | 56.8% | −0.02% |
+| 2 | Al₂O₃ | 55.0% | — |
+| 3 | Halite — NaCl | 50.6% | — |
+| 4 | Bromargyrite — AgBr | 45.4% | +0.10% |
+| 5 | Sr₈CaCu₄(ReO₈)₃ | 43.0% | +0.06% |
+| 6 | BePd | 42.3% | +0.25% |
 
-Two of the three phases are first and second, and the third is seventh, behind
-four strangers. That is a normal result, not a failure, and the next two
-steps show why it does not matter.
+The three phases of the mixture take the first three places. The list does not
+say where they end, though: the entries below them are not in the sample, and
+nothing marks the boundary. The next two steps find it. It does not always go
+this smoothly either; [tutorial 2](02-minor-phase.md) is about a pattern where
+a wrong phase comes first.
 
 **Where those two numbers come from.** They are the second and third columns of
 the Possible Matches table, and neither is explained anywhere on screen, so:
@@ -105,20 +106,20 @@ pattern at a 0.10° tolerance — which would otherwise flatter a high-symmetry
 phase with few lines.
 
 Two things follow from that, and both matter more than the number itself.
-**It is a ranking device, not a probability**: 46.1% does not mean 46% certain,
-and a correct identification routinely scores in the forties. And **scores are
+**It is a ranking device, not a probability**: 55.0% does not mean 55% certain,
+and a correct identification in a mixture routinely scores between 40 and 60%. And **scores are
 not comparable between runs**: extract more peaks and every score falls, since
 each phase then accounts for a smaller share of the pattern. Here, widening the
-peak range from 46 peaks to 63 took corundum from 54.6% to 46.1% without
+peak range from 46 peaks to 63 took corundum from 56.4% to 55.0% without
 changing a thing about the identification. Compare candidates within one list;
 never across two.
 
 **Read the Cell column as well as the score.** It is how much the entry's unit
 cell had to be stretched or squeezed to fit your data — the search refines one
 uniform scaling per candidate, and reports it as a percentage. The three real
-phases need almost nothing, −0.01% to −0.03%: their reference cells already
-fit. The three strangers after them need −0.73% to −1.00%, thirty times as
-much or more.
+phases need almost nothing, −0.02% at most (a dash means less than 0.005%):
+their reference cells already fit. The three strangers after them need +0.06%
+to +0.25%.
 A candidate that only fits after a large adjustment is weaker evidence than its
 score alone suggests.
 
@@ -132,11 +133,12 @@ pattern is now accounted for.
 > 29 of 63 peaks explained
 
 The status bar also says the phase was confirmed as **Al₂O₃ [ID 1000032]**
-rather than the row you selected, ID 1010951. That is deliberate. COD holds
+rather than the row you selected, ID 2300448. That is deliberate. COD holds
 corundum dozens of times over, and the search, ranking on peak positions,
-cannot tell those entries apart; the one it put first is a 1928 determination
-with no displacement parameters, while 1000032 is a 1990 refinement. The peaks
-do not care which you confirm, but what is computed later from the structure —
+cannot tell those entries apart, but they are not equally good: one is a 1928
+determination with no displacement parameters. Of those listed, 1000032, a 1990
+refinement with displacement parameters and a reported R factor, is the best
+determined. The peaks do not care which you confirm, but what is computed later from the structure —
 the I/Ic values in [tutorial 4](04-rir-and-topas.md), the weak reflections, the
 TOPAS export — does. The same happens to rutile and halite below. Untick
 **Confirm the best-determined entry of that phase**, under the buttons, to
@@ -152,15 +154,15 @@ whole pattern: only the 34 peaks Al₂O₃ does not explain are searched. This i
 what lets a mixture be taken apart one phase at a time, and it matters —
 searching all peaks at once favours chemically complex candidates that clip a
 few reflections from every phase over the simple phases actually present.
-Halite, seventh a moment ago, is now fourth, and its entry fits with no
-adjustment at all (the Cell column shows — for less than 0.005%):
+The two phases that remain are now first and second, further ahead of the rest
+than before:
 
 | rank | phase | score | cell |
 |---|---|---|---|
-| 1 | Rutile — TiO₂ | 44.7% | −0.02% |
-| 2 | Ba₂FeReO₆ | 43.5% | −0.73% |
-| 3 | LaFeO₃ | 43.1% | +1.00% |
-| 4 | Halite — NaCl | 43.0% | — |
+| 1 | Rutile — TiO₂ | 57.5% | −0.02% |
+| 2 | Halite — NaCl | 51.3% | — |
+| 3 | Sr₈CaCu₄(ReO₈)₃ | 45.9% | +0.05% |
+| 4 | Bromargyrite — AgBr | 45.7% | +0.10% |
 
 Select rutile and watch the strip under the pattern: its row reads *explains
 20 of 34 unexplained*. Confirm it:
@@ -171,12 +173,10 @@ Then confirm **halite** from the same list — no need to search again:
 
 > Success! All 63 extracted peaks have been explained by the confirmed phases.
 
-Why not search a third time? Try it: with only halite's eleven peaks left,
-halite comes fourteenth, behind perovskites such as LaFeO₃ at +0.51% and
-LaMnO₃ at +1.02% — cell adjustments that say they were fitted to the peaks
-rather than found in them. Eleven peaks carry little information, and a list
-scored on them is mostly a list of cells that can be made to fit. Confirm from the list in which the phase first stood out,
-and use the Cell column to tell it from the strangers.
+A third search, with only halite's eleven peaks left, also puts halite first, at
+63.4%. It is not needed here, and searching again after every confirmation is
+not always a gain: the fewer peaks are left, the more unrelated cells can be
+made to fit them. [Tutorial 2](02-minor-phase.md) shows that going wrong.
 
 That message is the finish line. Nothing is left over, so there is no evidence
 of a fourth phase.
@@ -196,8 +196,8 @@ extends past your scan does not trail marks over empty axis.
 
 ## When it does not go like this
 
-**A phase you know is present is not in the list.** Go to
-[tutorial 2](02-minor-phase.md); it is about exactly this.
+**A phase you know is present is not in the list, or a wrong one is above it.**
+Go to [tutorial 2](02-minor-phase.md); it is about exactly this.
 
 **Everything scores badly.** Check the wavelength first, then the background.
 A background that cuts into the peaks lowers every intensity unevenly, and

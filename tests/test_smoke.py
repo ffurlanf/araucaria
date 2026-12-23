@@ -60,8 +60,42 @@ def check_readers():
     del app
 
 
+def check_doped_filter():
+    """Doped entries leave the list only when a pure one matches about as well."""
+    doped, pure = ("COD - Cs1Mn0.0998Sn0.9Cl3", 32.9), ("CsSnCl3", 14.0)
+    assert xp._without_doped_variants([doped, pure]) == [doped, pure]
+    assert xp._without_doped_variants([doped]) == [doped]
+    assert xp._without_doped_variants([doped, ("CsSnCl3", 31.0)]) == [("CsSnCl3", 31.0)]
+    assert xp._without_doped_variants([]) == []
+
+
+def check_peak_fit_in_noise():
+    """A click on a weak line over a noisy background fits that line."""
+    import types
+    app = xp.QApplication.instance() or xp.QApplication([])
+    np = xp.np
+    x = np.arange(60.0, 80.0, 0.02)
+    clean = xp.pseudo_voigt(x, 69.4, 400.0, 0.09, 0.5, 0.0) + 900.0
+    for seed in range(4):
+        w = xp.XRDOriginPro()
+        y = clean + np.random.default_rng(seed).normal(0.0, 30.0, x.size)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "weak.xy")
+            np.savetxt(path, np.column_stack([x, y]))
+            xp.RadiationDialog.exec = lambda self: xp.QDialog.DialogCode.Accepted
+            w.process_loaded_files([path])
+        w.btn_fit_mode.click()
+        for click in (69.4, 69.52):
+            w.on_click(types.SimpleNamespace(inaxes=w.ax, button=1, x=0, y=0, xdata=click, ydata=1000.0))
+        fits = w.datasets[0].get("fits", [])
+        assert len(fits) == 2, f"seed {seed}: {len(fits)} of 2 clicks fitted"
+        for fit in fits:
+            assert abs(fit["x0"] - 69.4) < 0.03 and 0.05 < fit["fwhm"] < 0.16, f"seed {seed}: {fit['x0']:.3f}, {fit['fwhm']:.3f}"
+    del app
+
+
 if __name__ == "__main__":
-    for check in (check_methods_exist, check_readers):
+    for check in (check_methods_exist, check_readers, check_doped_filter, check_peak_fit_in_noise):
         try:
             check()
         except Exception as exc:
