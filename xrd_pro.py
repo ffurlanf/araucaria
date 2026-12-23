@@ -82,6 +82,75 @@ def setup_error_logging():
 setup_error_logging()
 
 
+def _keep_matplotlib_cache():
+    """Give the packaged program a permanent matplotlib configuration folder.
+
+    PyInstaller points matplotlib at a temporary one that is deleted on exit,
+    so its list of system fonts -- tens of seconds to build on a machine with
+    many fonts -- was rebuilt at every single launch. That precaution is meant
+    for one-file builds, whose own fonts move each time; this is a one-folder
+    build, and matplotlib rebuilds the list by itself if a font has gone.
+    Returns True when the list still has to be built."""
+    if not getattr(sys, 'frozen', False):
+        return False
+    if sys.platform == 'win32':
+        root = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    elif sys.platform == 'darwin':
+        root = os.path.join(os.path.expanduser('~'), 'Library', 'Caches')
+    else:
+        root = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
+    path = os.path.join(root, 'Araucaria', 'matplotlib')
+    try:
+        os.makedirs(path, exist_ok=True)
+        os.environ['MPLCONFIGDIR'] = path
+        return not any(n.startswith('fontlist') for n in os.listdir(path))
+    except OSError:
+        return True
+
+
+def _show_splash(first_launch):
+    """A small window while the scientific libraries load, or None.
+
+    Without it nothing at all happens on screen for several seconds after the
+    icon is clicked, and much longer the first time."""
+    from PyQt6.QtCore import Qt as _Qt
+    from PyQt6.QtGui import QColor as _QColor, QPixmap as _QPixmap
+    from PyQt6.QtWidgets import QApplication as _QApplication, QSplashScreen
+    app = _QApplication.instance() or _QApplication(sys.argv)
+    pix = _QPixmap(460, 130)
+    pix.fill(_QColor("#006430"))
+    splash = QSplashScreen(pix)
+    font = splash.font()
+    font.setPointSize(13)
+    splash.setFont(font)
+    text = "Araucaria X-ray Diffraction Analysis\n\nStarting..."
+    if first_launch:
+        text += "\nThe first launch prepares the fonts and can take a minute."
+    splash.showMessage(text, _Qt.AlignmentFlag.AlignCenter, _QColor("white"))
+    splash.show()
+    app.processEvents()
+    # The application object must outlive this function.
+    splash._app = app
+    return splash
+
+
+_splash = None
+_first_launch = _keep_matplotlib_cache()
+if (__name__ == '__main__' and multiprocessing.current_process().name == 'MainProcess'
+        and not any(a.startswith('--multiprocessing') for a in sys.argv)):
+    if sys.platform == 'win32':
+        # Without an identity of its own Windows may file the window under the
+        # host process and show that icon in the taskbar.
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LCCEM.Araucaria")
+        except Exception:
+            pass
+    try:
+        _splash = _show_splash(_first_launch)
+    except Exception:
+        _splash = None
+
 import heapq
 import math
 import re
@@ -99,6 +168,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import matplotlib.pyplot as plt
 import matplotlib.transforms as transforms
+from matplotlib.artist import Artist
 import numpy as np
 import requests
 import sqlite3
@@ -200,7 +270,7 @@ from scipy.interpolate import CubicSpline, interp1d
 from scipy.optimize import curve_fit
 from scipy.signal import find_peaks, savgol_filter
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 # Where the in-app update check looks for new releases. The build workflow
 # attaches one zip per platform to every tagged release, named exactly as
@@ -1647,15 +1717,86 @@ def _structure_from_repaired_cif(cif_txt):
     return None, "no reading agrees with the declared formula"
 
 
+_SYMOP_TAG = re.compile(r"_(?:symmetry_equiv_pos_as_xyz|space_group_symop(?:\.|_)operation_xyz)\b", re.I)
+
+
+def _with_rhombohedral_operators(cif_txt):
+    """The CIF with its symmetry operators written out, for a trigonal R group
+    that names the group and lists no operators; None for any other CIF.
+
+    An R group has two settings, hexagonal and rhombohedral axes, with
+    different operators. pymatgen's reader misses the ":H" or ":R" that tells
+    them apart, and assumes hexagonal axes for a bare symbol even when the
+    cell plainly is not (alpha = beta = gamma, not 90), so MgCO3 was read as
+    MgCO. The setting stated by the symbol is used, otherwise the one the
+    cell angles imply."""
+    if _SYMOP_TAG.search(cif_txt):
+        return None
+    m = re.search(r"^_(?:symmetry_space_group_name_H-M|space_group_name_H-M_alt)\s+"
+                  r"(?:'([^'\n]+)'|\"([^\"\n]+)\"|(\S+))", cif_txt, re.M | re.I)
+    if not m:
+        return None
+    symbol = (m.group(1) or m.group(2) or m.group(3)).strip()
+    if not symbol.upper().startswith("R"):
+        return None
+    base, _, setting = symbol.partition(":")
+    setting = setting.strip().upper()
+    if setting not in ("H", "R"):
+        g = re.search(r"^_cell_angle_gamma\s+([\d.]+)", cif_txt, re.M | re.I)
+        if not g:
+            return None
+        setting = "H" if abs(float(g.group(1)) - 120.0) < 0.5 else "R"
+    import gemmi
+    group = gemmi.find_spacegroup_by_name(f"{base.strip()}:{setting}")
+    if group is None:
+        return None
+    operators = "\n".join(f"'{op.triplet()}'" for op in group.operations())
+    return f"{cif_txt.rstrip()}\nloop_\n_symmetry_equiv_pos_as_xyz\n{operators}\n"
+
+
+def _formula_contradicts(structure, cif_txt):
+    """Whether a structure built without listed operators has proportions the
+    CIF's own formula denies (hydrogen aside). Then the symmetry, or an atom
+    of the deposition, is wrong, and so is any pattern computed from it."""
+    from pymatgen.core import Composition
+    m = re.search(r"^_chemical_formula_sum\s+(?:'([^'\n]+)'|(\S+))", cif_txt, re.M)
+    if not m:
+        return False
+    try:
+        declared = Composition((m.group(1) or m.group(2)).strip()).get_el_amt_dict()
+    except Exception:
+        return False
+    found = structure.composition.get_el_amt_dict()
+    a = {el: n for el, n in declared.items() if el not in ("H", "D")}
+    b = {el: n for el, n in found.items() if el not in ("H", "D")}
+    if not a or not b:
+        return False
+    if set(a) != set(b):
+        return True
+    ta, tb = sum(a.values()), sum(b.values())
+    return any(abs(a[el] / ta - b[el] / tb) > 0.03 for el in a)
+
+
 def structure_from_cif(cif_txt, occupancy_tolerance=1.1):
     """(Structure, how) for a COD CIF: the ordinary reader first, the repair
     of _structure_from_repaired_cif after it. (None, why) if neither works."""
     from pymatgen.core import Structure
+    how = "as read"
+    try:
+        explicit = _with_rhombohedral_operators(cif_txt)
+    except Exception:
+        explicit = None
+    if explicit is not None:
+        cif_txt, how = explicit, "rhombohedral setting applied"
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            return Structure.from_str(cif_txt, fmt="cif",
-                                      occupancy_tolerance=occupancy_tolerance), "as read"
+            structure = Structure.from_str(cif_txt, fmt="cif",
+                                           occupancy_tolerance=occupancy_tolerance)
+        if ((explicit is not None or not _SYMOP_TAG.search(cif_txt))
+                and _formula_contradicts(structure, cif_txt)):
+            raise ValueError("the atoms do not add up to the declared formula")
+        return structure, how
     except Exception as exc:
         first_error = str(exc)[:120]
     try:
@@ -1921,10 +2062,89 @@ def _rachinger_vectorized(x_arr, y_arr, lam1, lam2, ratio):
     return y_pure
 
 def downsample(x, y, max_points=4000):
-    if len(x) <= max_points:
+    """Thin a curve for drawing, keeping the lowest and highest point of each
+    interval. Taking every n-th point instead cut the tops off sharp
+    reflections, so on a synchrotron pattern the line on screen passed below
+    the crosses marking its own peaks."""
+    n = len(x)
+    if n <= max_points:
         return x, y
-    idx = np.linspace(0, len(x) - 1, max_points).astype(int)
+    y = np.asarray(y)
+    starts = np.linspace(0, n, max_points // 2 + 1).astype(int)[:-1]
+    size = np.diff(np.append(starts, n))
+    width = int(size.max())
+    pos = starts[:, None] + np.minimum(np.arange(width)[None, :], size[:, None] - 1)
+    block = np.where(np.isfinite(y[pos]), y[pos], 0.0)
+    rows = np.arange(len(starts))
+    idx = np.unique(np.concatenate(
+        ([0, n - 1], pos[rows, block.argmin(axis=1)], pos[rows, block.argmax(axis=1)])))
     return x[idx], y[idx]
+
+class PeakLabels(Artist):
+    """The 2theta values written above the peaks.
+
+    Laying out rotated text costs far more than drawing the curves: 30
+    synchrotron patterns with 40 peaks each spent 0.65 s of every 0.76 s
+    redraw on labels lying on top of one another. Up to MAX_ALL labels in view
+    are all written, as ever; past that, where labels would collide only the
+    one of the highest peak is, and zooming in brings back the others."""
+
+    MAX_ALL = 250
+    CELL = (11.0, 34.0)      # points: room one rotated label needs
+
+    def __init__(self, x, y):
+        super().__init__()
+        self._xy = np.column_stack((np.asarray(x, float), np.asarray(y, float)))
+        self.set_zorder(3)
+
+    def shown(self):
+        """Indices of the labels that are written at the present zoom."""
+        ax = self.axes
+        pix = ax.transData.transform(self._xy)
+        box = ax.bbox
+        inside = ((pix[:, 0] >= box.x0 - 0.5) & (pix[:, 0] <= box.x1 + 0.5)
+                  & (pix[:, 1] >= box.y0 - 0.5) & (pix[:, 1] <= box.y1 + 0.5))
+        idx = np.flatnonzero(inside)
+        if len(idx) <= self.MAX_ALL:
+            return idx
+        px = self.get_figure(root=True).dpi / 72.0
+        w, h = self.CELL[0] * px, self.CELL[1] * px
+        kept, cells = [], {}
+        for k in idx[np.argsort(-self._xy[idx, 1], kind="stable")]:
+            x, y = pix[k]
+            cx, cy = int(x // w), int(y // h)
+            if any(abs(x - qx) < w and abs(y - qy) < h
+                   for i in (cx - 1, cx, cx + 1) for j in (cy - 1, cy, cy + 1)
+                   for qx, qy in cells.get((i, j), ())):
+                continue
+            cells.setdefault((cx, cy), []).append((x, y))
+            kept.append(k)
+            if len(kept) >= self.MAX_ALL:
+                break
+        return np.array(kept, dtype=int)
+
+    def _texts(self):
+        from matplotlib.text import Annotation
+        for k in self.shown():
+            x, y = self._xy[k]
+            t = Annotation(f"{x:.2f}", xy=(x, y), xytext=(0, 5), textcoords="offset points",
+                           ha='center', va='bottom', fontsize=8, rotation=90)
+            t.set_figure(self.get_figure(root=False))
+            t.axes = self.axes
+            t.set_transform(self.axes.transData)
+            yield t
+
+    def draw(self, renderer):
+        if self.get_visible():
+            for t in self._texts():
+                t.draw(renderer)
+        self.stale = False
+
+    def get_tightbbox(self, renderer=None):
+        boxes = [t.get_tightbbox(renderer) for t in self._texts()]
+        boxes = [b for b in boxes if b is not None]
+        return transforms.Bbox.union(boxes) if boxes else None
+
 
 # Threshold and tolerance for candidate-vs-candidate pattern similarity,
 # used by _remove_similar_phases_from_results to clean up pattern-near-
@@ -2288,7 +2508,7 @@ class SearchMatchWorker(QThread):
     error = pyqtSignal(str)
 
     def __init__(self, exp_2th, exp_int, db_paths, tol_2th, lam, include_elements=None, exclude_elements=None,
-                 shortlist_limit=200, results_limit=100, max_d_scale=0.0):
+                 shortlist_limit=200, results_limit=100, max_d_scale=0.0, only_elements=None):
         super().__init__()
         self.exp_2th = np.asarray(exp_2th, dtype=float)
         self.exp_int = np.asarray(exp_int, dtype=float)
@@ -2317,6 +2537,8 @@ class SearchMatchWorker(QThread):
                 alts = [str(item).strip()] if str(item).strip() else []
             if alts:
                 self.include_groups.append(alts)
+        # When given, a phase may contain nothing outside this set.
+        self.only_elements = {str(el).strip() for el in (only_elements or []) if str(el).strip()}
         # Kept for anything still reading it, and for the SQL clause below.
         self.include_elements = [a for grp in self.include_groups for a in grp]
         self.include_re = [
@@ -2573,9 +2795,12 @@ class SearchMatchWorker(QThread):
         return clause
 
     def _formula_allowed(self, formula):
+        formula = formula or ""
+        if self.only_elements and not self.only_elements.issuperset(
+                re.findall(r"[A-Z][a-z]?", formula)):
+            return False
         if not (self.include_re or self.exclude_re):
             return True
-        formula = formula or ""
         for group in self.include_re:
             # Any one alternative satisfies its group; every group must be met.
             if not any(regex.search(formula) for regex in group):
@@ -3111,6 +3336,16 @@ class SearchMatchWorker(QThread):
             # matching what _formula_allowed then checks exactly.
             parts.append("(" + " OR ".join(f"{formula_expr} LIKE ?" for _ in group) + ")")
             params.extend(f"%{el}%" for el in group)
+        # "Nothing else" is worth stating here too: otherwise the entries that
+        # are thrown out later have already taken the places in the shortlist.
+        # An upper-case letter that starts none of the allowed symbols can only
+        # belong to another element, so this drops nothing it should keep.
+        if self.only_elements:
+            starts = {el[0] for el in self.only_elements}
+            others = "".join(c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if c not in starts)
+            if others:
+                parts.append(f"{formula_expr} NOT GLOB ?")
+                params.append(f"*[{others}]*")
         return " AND ".join(parts), params
 
     def _indexed_candidate_ids(self, conn, limit=6000, formula_expr=None):
@@ -5753,6 +5988,149 @@ class CheckpointFetchWorker(QThread):
         self.result_ready.emit(checkpoint_id, checkpoint_date)
 
 
+class QuickSearchWorker(QThread):
+    """Reads the entries matching a database lookup.
+
+    A lookup is a scan of the whole table: up to a minute on the full COD
+    database from a slow disk. On the window's own thread that was a frozen
+    program with no way out."""
+
+    def __init__(self, db_paths, query, parsed, n_els_wanted):
+        super().__init__()
+        self.db_paths, self.query, self.parsed = list(db_paths), query, parsed
+        self.n_els_wanted = n_els_wanted
+        self.rows, self.scanned = [], 0
+        self._is_running, self._conn = True, None
+
+    def stop(self):
+        self._is_running = False
+        conn = self._conn
+        if conn is not None:
+            try:
+                conn.interrupt()
+            except sqlite3.Error:
+                pass
+
+    def _open(self, db):
+        self._conn = sqlite3.connect(db, check_same_thread=False)
+        return self._conn
+
+    def run(self):
+        query, parsed, n_els_wanted = self.query, self.parsed, self.n_els_wanted
+        required = parsed[0] if parsed else None
+        excluded = parsed[1] if parsed else []
+        added_count = 0
+        scanned = 0
+        for db in self.db_paths:
+            if added_count >= 100 or not self._is_running:
+                break
+            db_prefix = os.path.basename(db).split('.')[0][:3].upper()
+            conn = self._open(db)
+            try:
+                try:
+                    conn.execute("PRAGMA query_only = ON")
+                    conn.execute("PRAGMA temp_store = MEMORY")
+                    conn.execute("PRAGMA busy_timeout = 1500")
+                except Exception:
+                    pass
+                c = conn.cursor()
+                formula_col = None
+                name_col = None
+                has_blob = False
+                c.execute("PRAGMA table_info(id)")
+                for col in c.fetchall():
+                    col_name = col[1]
+                    col_lower = col_name.lower()
+                    if col_lower in ('chemical_formula', 'formula', 'chem_formula', 'sum_formula', 'formula_sum'):
+                        formula_col = col_name
+                    if col_lower in ('mineralname', 'mineral_name', 'name', 'phase_name', 'commonname', 'common_name'):
+                        name_col = col_name
+                    if col_lower == 'peaks_blob':
+                        has_blob = True
+                search_terms = []
+                sql_parts = []
+                if parsed:
+                    if not formula_col:
+                        continue
+                    # Coarse, deliberately over-inclusive prefilter: LIKE is
+                    # case-insensitive, so '%Cs%' also matches the "CS" in
+                    # HgCSNCl. That is the safe direction -- it must never
+                    # drop an entry the exact test would keep -- and
+                    # formula_elements() applies the exact test below.
+                    # Each required group becomes an OR of LIKEs, and the
+                    # groups are ANDed together. Exclusions are deliberately
+                    # NOT expressed here: the coarse LIKE over-matches, so a
+                    # NOT LIKE would drop entries the exact test would keep.
+                    clauses = []
+                    for alts in required:
+                        clauses.append("(" + " OR ".join(f"{formula_col} LIKE ?" for _ in alts) + ")")
+                        search_terms.extend(f"%{el}%" for el in alts)
+                    sql_parts.append(" AND ".join(clauses))
+                else:
+                    if formula_col:
+                        sql_parts.append(f"{formula_col} LIKE ? COLLATE NOCASE")
+                        search_terms.append(f"%{query}%")
+                    if name_col:
+                        sql_parts.append(f"{name_col} LIKE ? COLLATE NOCASE")
+                        search_terms.append(f"%{query}%")
+                if not sql_parts:
+                    continue
+                # A compositional search rejects most of what the coarse
+                # prefilter returns, so it has to read more rows than it
+                # keeps; the literal search keeps almost everything it reads.
+                remaining = (100 - added_count) * (40 if parsed else 1)
+                blob_expr = "peaks_blob" if has_blob else "NULL"
+                has_cif = False
+                c.execute("PRAGMA table_info(id)")
+                has_cif = any(col[1].lower() == "cif" for col in c.fetchall())
+                cif_expr = "cif" if has_cif else "NULL"
+                pattern_clause = "((dvalue IS NOT NULL AND TRIM(dvalue) != '') OR peaks_blob IS NOT NULL)" if has_blob else "(dvalue IS NOT NULL AND TRIM(dvalue) != '')"
+                c.execute(
+                    f"SELECT rowid, {formula_col or 'NULL'}, {name_col or 'NULL'}, dvalue, intensita, {blob_expr}, {cif_expr} "
+                    f"FROM id WHERE ({' OR '.join(sql_parts)}) "
+                    f"AND {pattern_clause} "
+                    "LIMIT ?",
+                    tuple(search_terms + [remaining])
+                )
+                for row in c:
+                    cod_id = row[0]
+                    formula = row[1] if row[1] else "Unknown"
+                    mineral = row[2] if row[2] else ""
+                    scanned += 1
+                    els = None
+                    if parsed or n_els_wanted:
+                        els = XRDOriginPro.formula_elements(formula)
+                    # Exact composition test, on real element symbols.
+                    if required and not all(any(a in els for a in alts) for alts in required):
+                        continue
+                    if excluded and any(el in els for el in excluded):
+                        continue
+                    # "# Elements" restricts to entries with exactly that many
+                    # distinct elements -- the difference between "contains Cs,
+                    # Sn and Cl" and "is a caesium tin chloride and nothing
+                    # else". The spinner has existed since the search was
+                    # written but was never connected to it.
+                    if n_els_wanted and len(els) != n_els_wanted:
+                        continue
+                    # The row travels as read; the window builds the table.
+                    self.rows.append((cod_id, formula, mineral, db_prefix, row[3], row[4], row[5],
+                                      XRDOriginPro.cif_summary(row[6]) if len(row) > 6 else None))
+                    added_count += 1
+                    if added_count >= 100:
+                        break
+            except Exception as e:
+                # Per-database, not around the whole loop: one malformed/
+                # unexpected-schema database used to abort the search across
+                # every OTHER loaded database too, not just the failing one.
+                if self._is_running:
+                    print(f"quick_search_db: skipping {db}: {e}")
+                continue
+            finally:
+                self._conn = None
+                conn.close()
+        self.scanned = scanned
+
+
 class XRDOriginPro(QMainWindow):
     """
     Main application window for Araucaria X-ray Diffraction Analysis.
@@ -5792,6 +6170,8 @@ class XRDOriginPro(QMainWindow):
         self._last_kinetics_data = None
         self._peak_crosshair_v = None
         self._peak_crosshair_h = None
+        self._plot_background = None
+        self._insitu_stale = False
         self._phase_preview_cache = {}
         self._phase_preview_workers = []
         self._current_preview_cod_id = None
@@ -5812,6 +6192,10 @@ class XRDOriginPro(QMainWindow):
         self._checkpoint_fetch_worker = None
         self.search_match_worker = None
         self._topas_worker = None
+        self._quick_worker = None
+        self._search_stopped = False
+        self._closing = False
+        self._zoom_before_edit = False
 
         # Load default database if available. When frozen (PyInstaller),
         # starter_db.sqlite is expected next to the app as seen in Finder/Explorer,
@@ -6142,11 +6526,18 @@ class XRDOriginPro(QMainWindow):
         self.btn_load = QPushButton("Add Files (or Drag && Drop)")
         self.btn_load.clicked.connect(self.load_data)
         self.btn_remove = QPushButton("Remove Selected")
+        self.btn_remove.setToolTip("Remove every row selected in the list (Shift or Ctrl/Cmd click selects several).")
         self.btn_remove.clicked.connect(self.remove_data)
+        self.btn_remove_all = QPushButton("Remove All")
+        self.btn_remove_all.setToolTip("Empty the workspace: every dataset, its peaks, fits and confirmed phases.")
+        self.btn_remove_all.clicked.connect(self.remove_all_data)
 
         v1.addWidget(self.btn_load)
         v1.addWidget(self.table)
-        v1.addWidget(self.btn_remove)
+        hl_remove = QHBoxLayout()
+        hl_remove.addWidget(self.btn_remove)
+        hl_remove.addWidget(self.btn_remove_all)
+        v1.addLayout(hl_remove)
         g1.setLayout(v1)
 
         # Physical Parameters group
@@ -6287,7 +6678,14 @@ class XRDOriginPro(QMainWindow):
         hl_snip.addWidget(QLabel("SNIP Window:"))
         hl_snip.addWidget(self.spin_snip_iter)
 
+        self.check_snip_peaks = QCheckBox("Also find peaks (replaces the list)")
+        self.check_snip_peaks.setChecked(True)
+        self.check_snip_peaks.setToolTip(
+            "Run Auto Find Peaks as soon as the background is subtracted, replacing\n"
+            "the current peak list. Untick to change the background alone and keep\n"
+            "the peaks as they are.")
         bf.addRow("Auto SNIP:", hl_snip)
+        bf.addRow("", self.check_snip_peaks)
         bf.addRow("", self.btn_snip_bg)
 
         self.combo_bg_method = QComboBox()
@@ -6349,7 +6747,15 @@ class XRDOriginPro(QMainWindow):
         self.slider_peak_prom = QSlider(Qt.Orientation.Horizontal)
         self.slider_peak_prom.setRange(0, 1000)
         self.slider_peak_prom.setValue(self._prom_to_slider(100.0))
-        self.slider_peak_prom.setToolTip("Drag to scan sensitivity live (log scale)")
+        self.slider_peak_prom.setToolTip("Drag to scan sensitivity live (log scale).\n"
+                                         "Used when the noise-based threshold is off.")
+        # The Fusion style draws a disabled slider almost exactly like an
+        # enabled one.
+        self.slider_peak_prom.setStyleSheet(
+            "QSlider::groove:horizontal:disabled { height: 4px; background: #e4e4e4; }"
+            "QSlider::sub-page:horizontal:disabled { background: #e4e4e4; }"
+            "QSlider::handle:horizontal:disabled { width: 10px; margin: -5px 0; background: #cfcfcf;"
+            " border: 1px solid #c4c4c4; border-radius: 3px; }")
         self.slider_peak_prom.valueChanged.connect(self._sync_prom_spin_from_slider)
 
         hl_prom = QHBoxLayout()
@@ -6588,7 +6994,17 @@ class XRDOriginPro(QMainWindow):
 
         qf.addRow("Search Phase:", hl_quick_search)
         qf.addRow("", self.lbl_quick_search_hint)
-        qf.addRow("", self.btn_quick_search)
+        self.btn_quick_search.setToolTip(
+            "Reads the whole database: a few seconds to a minute with the full COD,\n"
+            "depending on the disk.")
+        self.btn_quick_stop = QPushButton("Stop")
+        self.btn_quick_stop.setToolTip("Stop the lookup and keep what it has found.")
+        self.btn_quick_stop.setEnabled(False)
+        self.btn_quick_stop.clicked.connect(self.stop_quick_search)
+        hl_quick_run = QHBoxLayout()
+        hl_quick_run.addWidget(self.btn_quick_search, 1)
+        hl_quick_run.addWidget(self.btn_quick_stop)
+        qf.addRow("", hl_quick_run)
         qf.addRow(self.table_quick_results)
         qf.addRow(self.lbl_quick_detail)
         qf.addRow("", self.btn_add_quick_phase)
@@ -6601,7 +7017,14 @@ class XRDOriginPro(QMainWindow):
         self.btn_run_search = QPushButton("Run Search (All Peaks)")
         self.btn_run_search.clicked.connect(self.run_search_match)
         self.btn_run_search.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; height: 40px;")
-        smf.addRow(self.btn_run_search)
+        self.btn_stop_search = QPushButton("Stop")
+        self.btn_stop_search.setToolTip("Stop the search that is running.")
+        self.btn_stop_search.setEnabled(False)
+        self.btn_stop_search.clicked.connect(self.stop_search_match)
+        hl_run = QHBoxLayout()
+        hl_run.addWidget(self.btn_run_search, 1)
+        hl_run.addWidget(self.btn_stop_search)
+        smf.addRow(hl_run)
 
         self.combo_search_ds = QComboBox()
         self.combo_search_ds.currentIndexChanged.connect(
@@ -6673,11 +7096,18 @@ class XRDOriginPro(QMainWindow):
         smf.addRow("2θ Tolerance (°):", self.spin_2th_tol)
         smf.addRow("Max cell scaling:", self.spin_cell_scale)
         smf.addRow("Include Elements:", self.input_include_els)
+        self.check_only_els = QCheckBox("No other elements than those included")
+        self.check_only_els.setToolTip(
+            "Keep only phases made up entirely of the elements named in Include\n"
+            "Elements. This is the filter for a mixture of known chemistry:\n"
+            "Ca|F|Al|O|Zn on its own means \"contains at least one of these\", which\n"
+            "UO2 and AlP also do; ticked, it leaves CaF2, ZnO, Al2O3, CaO, ZnAl2O4...")
+        smf.addRow("", self.check_only_els)
         smf.addRow("Exclude Elements:", self.input_exclude_els)
         smf.addRow("", lbl_element_hint)
 
         # Database controls
-        self.btn_load_db = QPushButton("Add Database (.sq, .db)")
+        self.btn_load_db = QPushButton("Add Database (.sqlite, .db, .sq)")
         self.btn_load_db.clicked.connect(self.load_sqlite_database)
 
         self.btn_clear_dbs = QPushButton("Clear DBs")
@@ -6764,7 +7194,7 @@ class XRDOriginPro(QMainWindow):
 
         # Add widgets to layout
         sl3.addWidget(self.btn_extract_peaks)
-        sl3.addWidget(QLabel("<b>1. Extracted Peaks:</b>"))
+        sl3.addWidget(QLabel("1. Extracted Peaks"))
         sl3.addWidget(self.table_extracted_peaks)
         sl3.addWidget(self.lbl_peak_confirmation)
         sl3.addWidget(self.btn_confirm_extracted_peaks)
@@ -6924,7 +7354,7 @@ class XRDOriginPro(QMainWindow):
         h3.addLayout(v3, 2)
         h3.addLayout(cv, 1)
 
-        sl3.addWidget(QLabel("<b>4. Search-Match Results and Confirmed Phases:</b>"))
+        sl3.addWidget(QLabel("4. Search-Match Results and Confirmed Phases"))
         sl3.addLayout(h3)
 
         # RIR Analysis
@@ -7336,6 +7766,44 @@ class XRDOriginPro(QMainWindow):
         self.btn_calc_micro.setStyleSheet("background-color: #E91E63; color: white; font-weight: bold;")
         self.btn_calc_micro.clicked.connect(self.calculate_microstructure)
 
+        for widget, tip in (
+            (self.btn_fit_mode,
+             "Turn on, then left-click a peak on the main plot to fit it with a\n"
+             "pseudo-Voigt profile. Overlapping neighbours are fitted together.\n"
+             "Right-click a fitted peak to discard its fit."),
+            (self.btn_recalc_scherrer,
+             "Work out the Size column again with the present K, U, V, W and\n"
+             "subtraction model. Use it after changing any of them."),
+            (self.btn_clear_fits, "Discard every fitted peak."),
+            (self.table_fits,
+             "One row per fitted peak: position and full width at half maximum (degrees),\n"
+             "integrated area, Lorentzian fraction (0 = Gaussian, 1 = Lorentzian) and the\n"
+             "Scherrer size of that peak alone. Choose the phase each peak belongs to, and\n"
+             "the direction if the crystallites are not isotropic, before the W-H analysis."),
+            (self.combo_micro_ds, "The dataset whose fitted peaks are analysed."),
+            (self.spin_k_factor,
+             "Scherrer constant K in size = K \u03bb / (\u03b2 cos \u03b8). It depends on the crystallite\n"
+             "shape and on how the width is defined; 0.9 is the usual value for widths\n"
+             "at half maximum."),
+            (self.spin_u,
+             "Instrumental width: FWHM\u00b2 = U tan\u00b2\u03b8 + V tan\u03b8 + W, in degrees squared.\n"
+             "U governs how fast it grows at high angle."),
+            (self.spin_v,
+             "Instrumental width: FWHM\u00b2 = U tan\u00b2\u03b8 + V tan\u03b8 + W, in degrees squared.\n"
+             "V is usually negative and places the minimum of the curve."),
+            (self.spin_w,
+             "Instrumental width: FWHM\u00b2 = U tan\u00b2\u03b8 + V tan\u03b8 + W, in degrees squared.\n"
+             "W is the squared width extrapolated to zero angle."),
+            (self.combo_profile_shape,
+             "How the instrumental width is taken off the observed one. Widths subtract\n"
+             "directly for Lorentzian profiles and in squares for Gaussian ones; real\n"
+             "profiles lie in between, so the two results bracket the size."),
+            (self.btn_calc_micro,
+             "Williamson-Hall analysis: \u03b2 cos \u03b8 against 4 sin \u03b8 for each phase. The\n"
+             "intercept gives the size and the slope the microstrain. Needs peaks fitted\n"
+             "over a wide range of angle and assigned to a phase."),
+        ):
+            widget.setToolTip(tip)
         mic_f.addRow("Dataset (Fit peaks first):", self.combo_micro_ds)
         mic_f.addRow("Shape Factor (K):", self.spin_k_factor)
         mic_f.addRow("Inst. IRF (U,V,W):", hl_uvw)
@@ -7400,7 +7868,9 @@ class XRDOriginPro(QMainWindow):
         self.table_micro.setItemDelegateForColumn(0, FormulaDelegate(self.table_micro))
         self.table_micro.horizontalHeader().setStretchLastSection(True)
 
+        self.table_micro.setToolTip("The peaks used in the Williamson-Hall analysis, one row each.")
         self.btn_export_wh = QPushButton("Export Microstructure Data (.csv)")
+        self.btn_export_wh.setToolTip("Save the fitted peaks and the Williamson-Hall results as a table.")
         self.btn_export_wh.setStyleSheet("background-color: #607D8B; color: white; font-weight: bold;")
         self.btn_export_wh.clicked.connect(self.export_wh_csv)
 
@@ -7589,12 +8059,16 @@ class XRDOriginPro(QMainWindow):
             # signal itself so it calls our full-replot home() instead.
             home_action.triggered.disconnect()
             home_action.triggered.connect(self.home)
+        self.canvas.mpl_connect('draw_event', self._on_canvas_drawn)
         self.canvas.mpl_connect('button_press_event', self.on_click)
         self.canvas.mpl_connect('button_release_event', self.on_release)
         self.canvas.mpl_connect('scroll_event', self.on_scroll)
         self.canvas.mpl_connect('motion_notify_event', self.on_mouse_move)
         self.canvas.mpl_connect('figure_enter_event', lambda event: self.canvas.setFocus())
         lp1.addWidget(self.toolbar)
+        # Zooming is what a pattern on screen is there for, so the tool starts
+        # active; the middle button pans at any time.
+        self.toolbar.zoom()
         lp1.addWidget(self.canvas)
         self.plot_tabs.addTab(tp1, "Main XRD Pattern")
 
@@ -7633,6 +8107,7 @@ class XRDOriginPro(QMainWindow):
         lp4.addWidget(self.toolbar_kin)
         lp4.addWidget(self.canvas_kin)
         self.plot_tabs.addTab(tp4, "Kinetic Evolution")
+        self.plot_tabs.currentChanged.connect(self._on_plot_tab_changed)
 
     # ============================================================
     # Database Update Methods
@@ -8226,20 +8701,31 @@ class XRDOriginPro(QMainWindow):
         if not self._fetch_cloud_files(files):
             return
 
+        # One spelling per file. Qt hands over "C:/data/scan.raw" on Windows
+        # while os.path.join() below builds "C:/data\\scan.raw"; compared as
+        # text they are two files, so a dropped scan was loaded twice.
+        unique = {}
+        for f in files:
+            path = os.path.normpath(f)
+            unique.setdefault(os.path.normcase(path), path)
+        files = list(unique.values())
+
         # Detect whether the selected file(s) belong to a numbered series
         # (e.g. sample_001.xy, sample_002.xy, ... -- typical of an in-situ /
         # temperature-series run) by finding sibling files in the same folder
         # matching the same prefix/extension pattern.
-        expanded_files = set(files)
+        expanded = dict(unique)
         for f in files:
             dir_name, base_name = os.path.dirname(f), os.path.basename(f)
             match = re.search(r'^(.*?)_?(\d+)([a-zA-Z]*)\.([a-zA-Z0-9]+)$', base_name)
             if match:
                 prefix, _, suffix, ext = match.groups()
                 pattern = re.compile(rf'^{re.escape(prefix)}_?(\d+){re.escape(suffix)}\.{re.escape(ext)}$', re.IGNORECASE)
-                for fname in os.listdir(dir_name):
+                for fname in os.listdir(dir_name or "."):
                     if pattern.match(fname):
-                        expanded_files.add(os.path.join(dir_name, fname))
+                        path = os.path.normpath(os.path.join(dir_name, fname))
+                        expanded.setdefault(os.path.normcase(path), path)
+        expanded_files = list(expanded.values())
 
         def natural_sort_key(s):
             return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', s)]
@@ -8251,16 +8737,21 @@ class XRDOriginPro(QMainWindow):
         # single reference scan named like a series member).
         if len(expanded_files) > len(files):
             n_extra = len(expanded_files) - len(files)
+            extra = sorted((os.path.basename(p) for k, p in expanded.items() if k not in unique),
+                           key=natural_sort_key)
+            shown = ", ".join(extra[:4]) + (", ..." if n_extra > 4 else "")
             box = QMessageBox(self)
             box.setWindowTitle("Numbered File Series Detected")
             box.setText(
-                f"The file(s) you selected appear to be part of a numbered series "
-                f"({n_extra} additional matching file{'s' if n_extra != 1 else ''} found in the same folder, "
-                f"e.g. an in-situ/temperature series)."
+                f"{n_extra} other file{'s' if n_extra != 1 else ''} in the same folder "
+                f"{'have' if n_extra != 1 else 'has'} the same name with a different number:\n\n{shown}\n\n"
+                "If they are the scans of one series (in situ, temperature...), they can all be loaded together."
             )
             btn_series = box.addButton(f"Load Entire Series ({len(expanded_files)} files)", QMessageBox.ButtonRole.AcceptRole)
-            box.addButton(f"Load Only Selected ({len(files)} file{'s' if len(files) != 1 else ''})", QMessageBox.ButtonRole.RejectRole)
-            box.setDefaultButton(btn_series)
+            btn_only = box.addButton(f"Load Only Selected ({len(files)} file{'s' if len(files) != 1 else ''})", QMessageBox.ButtonRole.RejectRole)
+            # What was asked for is the default: instruments also number
+            # unrelated measurements in sequence.
+            box.setDefaultButton(btn_only)
             box.exec()
             files_to_load = sorted(list(expanded_files), key=natural_sort_key) if box.clickedButton() is btn_series else sorted(files, key=natural_sort_key)
         else:
@@ -8343,6 +8834,8 @@ class XRDOriginPro(QMainWindow):
             self.spin_ka2_ratio.setValue(0.0)
         elif any(m.startswith(self.BRUKER_RAW4_MAGIC) or m.startswith(self.BRUKER_RAW2_MAGIC)
                  or m.startswith(self.BRUKER_RAW1_MAGIC) for m in magics):
+            if auto_index is not None and lam_kind == "ka1":
+                raw1_ratio = 0.0    # the header describes a Kalpha1-only beam
             self.spin_ka2_ratio.setValue(raw1_ratio if raw1_ratio is not None else 0.5)
 
         # Whether anything was already loaded decides whether the
@@ -8354,7 +8847,14 @@ class XRDOriginPro(QMainWindow):
         for f in sorted_files:
             name = os.path.basename(f)
             try:
-                data = self.robust_text_parser(f)
+                scans = self._read_scans(f)
+            except Exception as e:
+                QMessageBox.warning(self, "Error", f"Failed to load file {name}:\n{e}")
+                continue
+            for data, meta in scans:
+                name = os.path.basename(f)
+                if meta.get("n_ranges", 1) > 1:
+                    name = f"{name} [{meta['range_index']}]"
                 color = standard_colors[len(self.datasets) % len(standard_colors)]
                 self.datasets.append({
                     "x": data[:, 0], "y": data[:, 1], "y_orig": np.copy(data[:, 1]), "label": name, "color": color,
@@ -8366,7 +8866,6 @@ class XRDOriginPro(QMainWindow):
                 # names are only sequence numbers. Where that was read, the
                 # value is kept on the dataset and shown in the label, so the
                 # series axis is right without the user renaming 13 files.
-                meta = getattr(self, "_last_file_meta", None) or {}
                 if meta.get("series_value") is not None:
                     ds_new = self.datasets[-1]
                     ds_new["series_value"] = float(meta["series_value"])
@@ -8388,8 +8887,6 @@ class XRDOriginPro(QMainWindow):
                 btn_color.setStyleSheet(f"background-color: {color}; color: white;")
                 btn_color.clicked.connect(self.pick_color_clicked)
                 self.table.setCellWidget(row, 3, btn_color)
-            except Exception as e:
-                QMessageBox.warning(self, "Error", f"Failed to load file {name}:\n{e}")
 
         try:
             self.table.cellChanged.disconnect()
@@ -8623,7 +9120,12 @@ class XRDOriginPro(QMainWindow):
         try:
             if getattr(self, "figure_insitu", None) is not None and self.figure_insitu.axes:
                 try:
-                    self.update_insitu_plot()
+                    # A map of long scans takes a second or more to draw. Not
+                    # on screen, it waits until it is (_on_plot_tab_changed).
+                    if self.plot_tabs.currentIndex() == 2:
+                        self.update_insitu_plot()
+                    else:
+                        self._insitu_stale = True
                 except Exception:
                     pass
             if getattr(self, "_last_kinetics_data", None):
@@ -8635,14 +9137,41 @@ class XRDOriginPro(QMainWindow):
             self._suppress_plot_tab_switch = False
             self._refreshing_derived = False
 
+    def _on_plot_tab_changed(self, index):
+        if index == 2 and self._insitu_stale:
+            self._redraw_stale_insitu()
+
+    def _redraw_stale_insitu(self):
+        """Bring the in-situ map up to date if datasets changed behind it."""
+        if self._insitu_stale:
+            before = getattr(self, "_suppress_plot_tab_switch", False)
+            self._suppress_plot_tab_switch = True
+            try:
+                self.update_insitu_plot()
+            finally:
+                self._suppress_plot_tab_switch = before
+
     def _set_plot_tab(self, index):
         """Switch the plot panel, unless a background refresh is running."""
         if getattr(self, "_suppress_plot_tab_switch", False):
             return
         self.plot_tabs.setCurrentIndex(index)
 
+    def remove_all_data(self):
+        """Empty the workspace, after asking."""
+        n = len(self.datasets)
+        if not n:
+            return
+        reply = QMessageBox.question(
+            self, "Remove All",
+            f"Remove {'the dataset' if n == 1 else f'all {n} datasets'} with the peaks, fits and "
+            "confirmed phases? The files themselves are not touched.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if reply == QMessageBox.StandardButton.Yes:
+            self.clear_all_workspace()
+
     def remove_data(self):
-        """Remove the selected dataset and what belongs to it alone.
+        """Remove the selected datasets and what belongs to them alone.
 
         Confirmed phases, their RIR rows and fitted peaks each belong to one
         dataset. This used to go through clear_confirmed(), which with nothing
@@ -8652,8 +9181,12 @@ class XRDOriginPro(QMainWindow):
         emptied whatever was removed, while the removed dataset's own fits
         stayed in the fit table.
         """
-        current_row = self.table.currentRow()
-        if current_row < 0:
+        rows = sorted({i.row() for i in self.table.selectedIndexes()} or {self.table.currentRow()})
+        rows = [r for r in rows if 0 <= r < len(self.datasets)]
+        if not rows:
+            return
+        if len(rows) == len(self.datasets):
+            self.clear_all_workspace()
             return
 
         def selected(combo):
@@ -8661,14 +9194,18 @@ class XRDOriginPro(QMainWindow):
             return self.datasets[idx] if 0 <= idx < len(self.datasets) else None
 
         searched, micro = selected(self.combo_search_ds), selected(self.combo_micro_ds)
-        ds = self.datasets.pop(current_row)
-        self.table.removeRow(current_row)
-        if len(self.datasets) == 0:
-            self.clear_all_workspace()
-            return
+        removed = [self.datasets[r] for r in rows]
+        # Signals off meanwhile: each removed row moves the selection and
+        # reports changed cells, and every one of those redrew the plots.
+        self.table.blockSignals(True)
+        for r in reversed(rows):
+            del self.datasets[r]
+            self.table.removeRow(r)
+        self.table.blockSignals(False)
         # Matched on the id() of the dataset object; dropped here so that a
         # later dataset reusing that id cannot inherit them.
-        gone = {p["name"] for p in self.confirmed_phases if p.get("dataset_id") == id(ds)}
+        ids = {id(ds) for ds in removed}
+        gone = {p["name"] for p in self.confirmed_phases if p.get("dataset_id") in ids}
         if gone:
             self.confirmed_phases = [p for p in self.confirmed_phases if p["name"] not in gone]
             for r in range(self.list_confirmed.count() - 1, -1, -1):
@@ -8680,18 +9217,19 @@ class XRDOriginPro(QMainWindow):
                 if it is not None and it.data(Qt.ItemDataRole.UserRole) in gone:
                     self.table_rir.removeRow(r)
             self.calculate_rir()
+        labels = {ds.get("label") for ds in removed}
         for r in range(self.table_fits.rowCount() - 1, -1, -1):
             it = self.table_fits.item(r, 7)
-            if it is not None and it.text() == ds.get("label"):
+            if it is not None and it.text() in labels:
                 self.table_fits.removeRow(r)
         # The extracted peaks and search results belong to the dataset being
         # searched: gone with it, kept (and it kept selected) otherwise.
-        if searched is ds:
+        if any(searched is ds for ds in removed):
             self.table_extracted_peaks.setRowCount(0)
             self.table_matches.setRowCount(0)
             self.clear_peak_overlay()
         # Likewise the Williamson-Hall analysis, of the dataset chosen for it.
-        if micro is ds:
+        if any(micro is ds for ds in removed):
             self.table_micro.setRowCount(0)
             self._wh_report = None
             self.ax_wh.clear()
@@ -8810,7 +9348,7 @@ class XRDOriginPro(QMainWindow):
         for path in files or []:
             try:
                 with open(path, 'rb') as fh:
-                    head = fh.read(4096)
+                    head = fh.read(65536)
             except OSError:
                 continue
             val = kind = None
@@ -8820,16 +9358,15 @@ class XRDOriginPro(QMainWindow):
                     kind = "ka1"
                 except struct.error:
                     val = None
-            elif head.startswith(cls.BRUKER_RAW4_MAGIC) and len(head) > cls.RAW4_OFF_LAMBDA_AVG + 8:
-                try:
-                    val = struct.unpack_from('<d', head, cls.RAW4_OFF_LAMBDA_AVG)[0]
-                    kind = "weighted"
-                except struct.error:
-                    val = None
+            elif head.startswith(cls.BRUKER_RAW4_MAGIC):
+                source = cls._raw4_source(head)
+                val = source.get("lambda_avg")
+                kind = cls._bruker_radiation_kind(val, source.get("lambda1"))
             elif head.startswith(cls.BRUKER_RAW1_MAGIC) and len(head) > cls.RAW1_OFF_LAMBDA_AVG + 8:
                 try:
                     val = struct.unpack_from('<d', head, cls.RAW1_OFF_LAMBDA_AVG)[0]
-                    kind = "weighted"
+                    kind = cls._bruker_radiation_kind(
+                        val, struct.unpack_from('<d', head, cls.RAW1_OFF_LAMBDA1)[0])
                 except struct.error:
                     val = None
             elif head.startswith(cls.BRUKER_RAW2_MAGIC) and len(head) > cls.RAW2_OFF_LAMBDA2 + 4:
@@ -8961,308 +9498,273 @@ class XRDOriginPro(QMainWindow):
     RAW2_OFF_RANGE = 0x0100      # uint16 header length, uint16 point count
     RAW2_OFF_STEP = 0x010C       # float32
     RAW2_OFF_START = 0x0110      # float32, 2theta (0x0114 holds theta, half of it)
-    # RAW4: a variable-length chunked header, so the data block is located
-    # rather than assumed; the axis fields sit at fixed offsets BEFORE it.
-    RAW4_OFF_LAMBDA_AVG = 0x0184  # float64, Kalpha weighted average
-    RAW4_OFF_LAMBDA1 = 0x018C     # float64
-    RAW4_OFF_LAMBDA2 = 0x0194     # float64
-    RAW4_REL_START = -368         # float64, relative to the data block
-    RAW4_REL_STEP = -360          # float64, relative to the data block
+    # RAW4: a 61-byte file header, then a chain of records, each opening with
+    # its type and its own length (uint32 both). Type 30 describes the X-ray
+    # source; types 0 and 160 open a measured range: a 160-byte range header,
+    # its supplementary records, then the data, after which the chain goes on
+    # with the next range. Checked on 45 instrument files written by five
+    # different Bruker programs between 2005 and 2023: following the chain
+    # accounts for every one of them to the last byte.
+    RAW4_FILE_HEADER = 61
+    RAW4_SOURCE_RECORD = 30
+    RAW4_RANGE_RECORDS = (0, 160)
+    RAW4_SRC_LAMBDA_AVG = 72     # float64, within the source record
+    RAW4_SRC_LAMBDA1 = 80        # float64
+    RAW4_SRC_LAMBDA2 = 88        # float64
+    RAW4_RANGE_HEADER = 160
+    RAW4_REL_START = 72          # float64, within the range header
+    RAW4_REL_STEP = 80           # float64
+    RAW4_REL_COUNT = 88          # uint32, points measured
+    RAW4_REL_DATUM = 136         # uint32, bytes per point
+    RAW4_REL_SUPP = 140          # uint32, length of the supplementary records
+    # RAW1.01 range header, beyond the fields above.
+    RAW1_REL_TEMPERATURE = 212   # float32, K
+    RAW1_REL_SUPP = 256          # uint32, length of the supplementary headers
 
     @classmethod
-    def _find_raw4_data_block(cls, b):
-        """Offset of the float32 counts in a RAW4 file, or None.
+    def _raw4_source(cls, b):
+        """{lambda_avg, lambda1, lambda2} from a RAW4 source record.
 
-        The header is a chain of variable-length records, so its size differs
-        from file to file -- measured at 1062, 1066 and 1072 bytes across six
-        files from the same laboratory. Rather than parse the chain, the data
-        block is found by the constraints it must satisfy simultaneously: it
-        runs to the end of the file, every value in it is a finite
-        non-negative count, and the two float64 immediately before it are a
-        plausible start angle and step. Three files of identical size agree
-        on the answer, which a looser test did not.
-        """
-        n_bytes = len(b)
-        for off in range(400, min(n_bytes - 800, 8192)):
-            if (n_bytes - off) % 4:
-                continue
-            if off + cls.RAW4_REL_START < 0:
-                continue
-            try:
-                start = struct.unpack_from('<d', b, off + cls.RAW4_REL_START)[0]
-                step = struct.unpack_from('<d', b, off + cls.RAW4_REL_STEP)[0]
-            except struct.error:
-                continue
-            if not (math.isfinite(start) and math.isfinite(step)):
-                continue
-            if not (0.0 < start < 170.0 and 1e-5 < step < 1.0):
-                continue
-            count = (n_bytes - off) // 4
-            if count < 100:
-                continue
-            if start + (count - 1) * step > 180.0:
-                continue
-            vals = np.frombuffer(b, dtype='<f4', count=count, offset=off)
-            if not np.all(np.isfinite(vals)):
-                continue
-            if np.any(vals < 0) or float(np.max(vals)) > 1e8:
-                continue
-            return off, float(start), float(step), count
-        return None
+        The record sits wherever the variable-length ones before it leave it,
+        so it has to be reached through the chain."""
+        pos, out = cls.RAW4_FILE_HEADER, {}
+        while pos + 8 <= len(b):
+            rec_type, rec_len = struct.unpack_from('<II', b, pos)
+            if rec_type in cls.RAW4_RANGE_RECORDS or rec_len < 8:
+                break
+            if rec_type == cls.RAW4_SOURCE_RECORD:
+                for key, o in (("lambda_avg", cls.RAW4_SRC_LAMBDA_AVG),
+                               ("lambda1", cls.RAW4_SRC_LAMBDA1),
+                               ("lambda2", cls.RAW4_SRC_LAMBDA2)):
+                    if pos + o + 8 <= len(b):
+                        v = struct.unpack_from('<d', b, pos + o)[0]
+                        if math.isfinite(v) and 0.3 < v < 3.0:
+                            out[key] = float(v)
+                break
+            pos += rec_len
+        return out
 
     @classmethod
-    def read_bruker_raw(cls, filepath):
-        """Read a Bruker DIFFRAC .raw file (RAW1.01, RAW2 or RAW4.00)."""
+    def _bruker_ranges_raw1(cls, b):
+        """[(start, step, counts, temperature or None), ...] of a RAW1.01 file."""
+        n_ranges = struct.unpack_from('<I', b, cls.RAW1_OFF_RANGE_COUNT)[0]
+        pos, out = cls.RAW1_FILE_HEADER, []
+        while pos + 260 <= len(b) and len(out) < max(n_ranges, 1):
+            hdr_len, count = struct.unpack_from('<II', b, pos)
+            start = struct.unpack_from('<d', b, pos + cls.RAW1_REL_START_2TH)[0]
+            step = struct.unpack_from('<d', b, pos + cls.RAW1_REL_STEP)[0]
+            supp = struct.unpack_from('<I', b, pos + cls.RAW1_REL_SUPP)[0]
+            off = pos + hdr_len + supp
+            if (not 0 < count <= 10_000_000 or not (-180.0 <= start < 180.0)
+                    or not (1e-5 < step < 10.0) or off + 4 * count > len(b)):
+                break
+            temp = struct.unpack_from('<f', b, pos + cls.RAW1_REL_TEMPERATURE)[0]
+            temp = float(temp) if math.isfinite(temp) and 1.0 < temp < 4000.0 else None
+            out.append((float(start), float(step),
+                        np.frombuffer(b, dtype='<f4', count=count, offset=off).astype(float), temp))
+            pos = off + 4 * count
+        return out
+
+    @classmethod
+    def _bruker_ranges_raw2(cls, b):
+        """The same for a RAW2 file."""
+        n_ranges = struct.unpack_from('<H', b, 4)[0]
+        pos, out = cls.RAW2_OFF_RANGE, []
+        while pos + 48 <= len(b) and len(out) < max(n_ranges, 1):
+            hdr_len, count = struct.unpack_from('<HH', b, pos)
+            step = struct.unpack_from('<f', b, pos + cls.RAW2_OFF_STEP - cls.RAW2_OFF_RANGE)[0]
+            start = struct.unpack_from('<f', b, pos + cls.RAW2_OFF_START - cls.RAW2_OFF_RANGE)[0]
+            off = pos + hdr_len
+            if count <= 0 or not (0 < step < 10) or off + 4 * count > len(b):
+                break
+            out.append((float(start), float(step),
+                        np.frombuffer(b, dtype='<f4', count=count, offset=off).astype(float), None))
+            pos = off + 4 * count
+        return out
+
+    @classmethod
+    def _bruker_ranges_raw4(cls, b):
+        """The same for a RAW4 file, by following its chain of records.
+
+        The data used to be found by trying every offset up to 8192 bytes,
+        which failed on files whose supplementary records alone are longer
+        than that (10769 bytes in those written by the current converter), and
+        read a file storing two values per point -- the counts and an
+        auxiliary one -- as twice as many points, every other one zero."""
+        pos, out = cls.RAW4_FILE_HEADER, []
+        while pos + 8 <= len(b):
+            rec_type, rec_len = struct.unpack_from('<II', b, pos)
+            if rec_type not in cls.RAW4_RANGE_RECORDS:
+                if rec_len < 8:
+                    break
+                pos += rec_len
+                continue
+            if pos + cls.RAW4_RANGE_HEADER > len(b):
+                break
+            start = struct.unpack_from('<d', b, pos + cls.RAW4_REL_START)[0]
+            step = struct.unpack_from('<d', b, pos + cls.RAW4_REL_STEP)[0]
+            count = struct.unpack_from('<I', b, pos + cls.RAW4_REL_COUNT)[0]
+            datum, supp = struct.unpack_from('<II', b, pos + cls.RAW4_REL_DATUM)
+            off = pos + cls.RAW4_RANGE_HEADER + supp
+            if datum < 4 or datum % 4 or datum > 1024 or not (math.isfinite(start) and math.isfinite(step)):
+                break
+            # A scan stopped early may hold fewer points than it announces.
+            count = min(count, max(0, (len(b) - off) // datum))
+            if count > 0 and 1e-5 < step < 10.0 and -180.0 <= start < 180.0:
+                values = np.frombuffer(b, dtype='<f4', count=count * (datum // 4), offset=off)
+                out.append((float(start), float(step),
+                            values.reshape(count, datum // 4)[:, 0].astype(float), None))
+            pos = off + count * datum
+        return out
+
+    @classmethod
+    def read_bruker_ranges(cls, filepath):
+        """Every range of a Bruker DIFFRAC .raw file (RAW1.01, RAW2 or
+        RAW4.00), as a list of (two-column array, meta)."""
         with open(filepath, 'rb') as fh:
             b = fh.read()
-        meta = {"series_value": None, "series_unit": None}
+        common = {"series_value": None, "series_unit": None}
 
         if b.startswith(cls.BRUKER_RAW1_MAGIC):
-            base = cls.RAW1_FILE_HEADER
-            if len(b) < base + 32:
+            label = "Bruker RAW1.01"
+            if len(b) < cls.RAW1_FILE_HEADER + 32:
                 raise ValueError("Bruker RAW1.01 file: truncated header.")
-            hdr_len = struct.unpack_from('<I', b, base)[0]
-            count = struct.unpack_from('<I', b, base + cls.RAW1_REL_STEPS)[0]
-            start = struct.unpack_from('<d', b, base + cls.RAW1_REL_START_2TH)[0]
-            step = struct.unpack_from('<d', b, base + cls.RAW1_REL_STEP)[0]
-            off = base + hdr_len
-            if (not 0 < count <= 10_000_000 or not (0.0 <= start < 180.0)
-                    or not (1e-5 < step < 10.0) or off + 4 * count > len(b)):
-                raise ValueError("Bruker RAW1.01 file: header values are not usable.")
-            # A single-range file ends with its counts. Some instrument
-            # programs (position-sensitive detector scans, for instance) write
-            # extra bytes after the range header that its length field does
-            # not include; the data then start at the end of the file minus
-            # count x 4, not right after the stated header. Only taken when
-            # the file holds one range, so a multi-range file is unaffected.
-            n_ranges_hdr = struct.unpack_from('<I', b, cls.RAW1_OFF_RANGE_COUNT)[0]
-            if n_ranges_hdr == 1 and off + 4 * count < len(b):
-                off = len(b) - 4 * count
-            counts = np.frombuffer(b, dtype='<f4', count=count, offset=off).astype(float)
-            two_theta = start + np.arange(count, dtype=float) * step
+            ranges = cls._bruker_ranges_raw1(b)
             for key, o in (("lambda_avg", cls.RAW1_OFF_LAMBDA_AVG),
                            ("lambda1", cls.RAW1_OFF_LAMBDA1),
                            ("lambda2", cls.RAW1_OFF_LAMBDA2)):
-                if o + 8 <= len(b):
-                    v = struct.unpack_from('<d', b, o)[0]
-                    if math.isfinite(v) and 0.3 < v < 3.0:
-                        meta[key] = float(v)
-            if cls.RAW1_OFF_KA2_RATIO + 8 <= len(b):
-                r = struct.unpack_from('<d', b, cls.RAW1_OFF_KA2_RATIO)[0]
-                if math.isfinite(r) and 0.0 <= r <= 1.0:
-                    meta["ka2_ratio"] = float(r)
-            date = b[0x10:0x1A].split(b'\x00')[0].decode('latin-1', 'replace').strip()
-            n_ranges = struct.unpack_from('<I', b, cls.RAW1_OFF_RANGE_COUNT)[0]
-            meta.update({"format": "Bruker RAW1.01", "start": float(start),
-                         "end": float(two_theta[-1]), "step": float(step),
-                         "n_points": int(count), "date": date,
-                         "continuous_scan": False})
-            if n_ranges > 1:
-                meta["note"] = f"{n_ranges} ranges in the file; the first was read."
+                v = struct.unpack_from('<d', b, o)[0]
+                if math.isfinite(v) and 0.3 < v < 3.0:
+                    common[key] = float(v)
+            r = struct.unpack_from('<d', b, cls.RAW1_OFF_KA2_RATIO)[0]
+            if math.isfinite(r) and 0.0 <= r <= 1.0:
+                common["ka2_ratio"] = float(r)
+            common["date"] = b[0x10:0x1A].split(b'\x00')[0].decode('latin-1', 'replace').strip()
         elif b.startswith(cls.BRUKER_RAW4_MAGIC):
-            block = cls._find_raw4_data_block(b)
-            if block is None:
-                raise ValueError("Bruker RAW4 file: could not locate the data block.")
-            off, start, step, count = block
-            counts = np.frombuffer(b, dtype='<f4', count=count, offset=off).astype(float)
-            two_theta = start + np.arange(count, dtype=float) * step
-            for key, o in (("lambda_avg", cls.RAW4_OFF_LAMBDA_AVG),
-                           ("lambda1", cls.RAW4_OFF_LAMBDA1),
-                           ("lambda2", cls.RAW4_OFF_LAMBDA2)):
-                if o + 8 <= len(b):
-                    v = struct.unpack_from('<d', b, o)[0]
-                    if math.isfinite(v) and 0.3 < v < 3.0:
-                        meta[key] = float(v)
-            date = b[0x0C:0x16].split(b'\x00')[0].decode('latin-1', 'replace').strip()
-            meta.update({"format": "Bruker RAW4.00", "start": start, "end": float(two_theta[-1]),
-                         "step": step, "n_points": count, "date": date,
-                         "continuous_scan": True})
+            label = "Bruker RAW4.00"
+            ranges = cls._bruker_ranges_raw4(b)
+            common.update(cls._raw4_source(b))
+            common["date"] = b[0x0C:0x16].split(b'\x00')[0].decode('latin-1', 'replace').strip()
         elif b.startswith(cls.BRUKER_RAW2_MAGIC):
-            hdr_len = struct.unpack_from('<H', b, cls.RAW2_OFF_RANGE)[0]
-            count = struct.unpack_from('<H', b, cls.RAW2_OFF_RANGE + 2)[0]
-            step = struct.unpack_from('<f', b, cls.RAW2_OFF_STEP)[0]
-            start = struct.unpack_from('<f', b, cls.RAW2_OFF_START)[0]
-            off = cls.RAW2_OFF_RANGE + hdr_len
-            if count <= 0 or not (0 < step < 10) or off + 4 * count > len(b):
-                raise ValueError("Bruker RAW2 file: header values are not usable.")
-            counts = np.frombuffer(b, dtype='<f4', count=count, offset=off).astype(float)
-            two_theta = start + np.arange(count, dtype=float) * float(step)
+            label = "Bruker RAW2"
+            ranges = cls._bruker_ranges_raw2(b)
             for key, o in (("lambda1", cls.RAW2_OFF_LAMBDA1),
                            ("lambda2", cls.RAW2_OFF_LAMBDA2)):
                 v = struct.unpack_from('<f', b, o)[0]
                 if math.isfinite(v) and 0.3 < v < 3.0:
-                    meta[key] = float(v)
-            meta.update({"format": "Bruker RAW2", "start": float(start),
-                         "end": float(two_theta[-1]), "step": float(step),
-                         "n_points": int(count), "continuous_scan": False})
+                    common[key] = float(v)
         else:
             raise ValueError("Not a recognised Bruker .raw file.")
+        if not ranges:
+            raise ValueError(f"{label} file: no readable scan was found in it.")
 
         # A Bruker laboratory diffractometer is normally run without a
         # monochromator, so both Kalpha1 and Kalpha2 reach the detector and
         # the header records the weighted average alongside them. The
         # radiation to select is therefore the weighted average, not Kalpha1
         # -- the opposite of a STOE file, whose Kalpha2 field is a template
-        # value and whose beam is usually monochromated.
-        meta["radiation_kind"] = "weighted"
-        if meta.get("lambda_avg"):
-            meta["lambda_hint"] = meta["lambda_avg"]
-        elif meta.get("lambda1") and meta.get("lambda2"):
-            meta["lambda_hint"] = (2.0 * meta["lambda1"] + meta["lambda2"]) / 3.0
+        # value and whose beam is usually monochromated. An "average" equal to
+        # Kalpha1 is how the header of a monochromated instrument reads.
+        common["radiation_kind"] = cls._bruker_radiation_kind(
+            common.get("lambda_avg"), common.get("lambda1"))
+        if common.get("lambda_avg"):
+            common["lambda_hint"] = common["lambda_avg"]
+        elif common.get("lambda1") and common.get("lambda2"):
+            common["lambda_hint"] = (2.0 * common["lambda1"] + common["lambda2"]) / 3.0
         else:
-            meta["lambda_hint"] = meta.get("lambda1")
-        return np.column_stack((two_theta, counts)), meta
+            common["lambda_hint"] = common.get("lambda1")
 
-    @staticmethod
-    def read_stoe_natc_program(natc_path):
-        """Read the temperature programme STOE's NATC controller writes.
-
-        A STOE non-ambient run stores its scans as sequentially numbered
-        files (`name.001`, `name.002`, ...) that carry no temperature of
-        their own; the programme lives beside them in `name.natc`, an XML
-        file against STOE's published natc.xsd schema. Each <step> is either
-        a ramp or a hold and records whether a pattern was collected there
-        (<btMeasure>) and the temperature it ran at (<fFinalTemp>), so the
-        n-th measured step is the temperature of the n-th numbered file.
-
-        Returns (values, unit), values ordered by measurement, or (None, None).
-        """
-        try:
-            root = ET.parse(natc_path).getroot()
-        except Exception:
-            return None, None
-        program = root.find("program")
-        if program is None:
-            return None, None
-        unit = (program.get("unit") or "").strip().lower()
-        unit = {"kelvin": "K", "celsius": "C"}.get(unit, unit.upper()[:1] or None)
-        values = []
-        for step in program.findall("step"):
-            if (step.findtext("btMeasure") or "0").strip() != "1":
-                continue
-            try:
-                values.append(float(step.findtext("fFinalTemp")))
-            except (TypeError, ValueError):
-                return None, None
-        return (values, unit) if values else (None, None)
-
-    @classmethod
-    def stoe_series_temperature(cls, filepath):
-        """Temperature for one scan of a STOE non-ambient series, read from
-        the sibling .natc programme. Returns (value, unit) or (None, None)."""
-        base, ext = os.path.splitext(filepath)
-        digits = ext.lstrip('.')
-        if not digits.isdigit():
-            return None, None
-        natc = base + ".natc"
-        if not os.path.exists(natc):
-            return None, None
-        values, unit = cls.read_stoe_natc_program(natc)
-        if not values:
-            return None, None
-        idx = int(digits) - 1          # .001 is the first measured step
-        if 0 <= idx < len(values):
-            return values[idx], unit
-        return None, None
-
-    @classmethod
-    def read_stoe_raw(cls, filepath):
-        """Read a STOE/WinXPOW .raw file.
-
-        Returns (data, meta) with data an (N, 2) array of 2theta and counts,
-        or raises ValueError if the file is not in this format.
-        """
-        with open(filepath, 'rb') as fh:
-            b = fh.read()
-        if not b.startswith(cls.STOE_MAGIC):
-            raise ValueError("not a STOE RAW file")
-        if len(b) < cls.STOE_OFF_DATA + 4:
-            raise ValueError("STOE RAW file is truncated")
-
-        n_points = struct.unpack_from('<I', b, cls.STOE_OFF_NPOINTS)[0]
-        start = struct.unpack_from('<f', b, cls.STOE_OFF_START)[0]
-        step = struct.unpack_from('<f', b, cls.STOE_OFF_STEP)[0]
-        end = struct.unpack_from('<f', b, cls.STOE_OFF_END)[0]
-
-        if not (0 < n_points <= 2_000_000):
-            raise ValueError(f"implausible point count in STOE RAW file ({n_points})")
-        if not (math.isfinite(start) and math.isfinite(step)) or step <= 0:
-            raise ValueError("missing or invalid angular step in STOE RAW file")
-        available = (len(b) - cls.STOE_OFF_DATA) // 4
-        if available < n_points:
-            raise ValueError(
-                f"STOE RAW file declares {n_points} points but holds only {available}"
-            )
-
-        counts = np.frombuffer(b, dtype='<u4', count=n_points,
-                               offset=cls.STOE_OFF_DATA).astype(float)
-        two_theta = start + np.arange(n_points, dtype=float) * step
-
-        def _text(offset, limit=64):
-            raw = b[offset:offset + limit]
-            cut = raw.find(b'\x00')
-            if cut >= 0:
-                raw = raw[:cut]
-            return raw.decode('latin-1', errors='replace').strip()
-
-        series_value, series_unit = cls.stoe_series_temperature(filepath)
-        meta = {
-            "series_value": series_value,
-            "series_unit": series_unit,
-            "title": _text(cls.STOE_OFF_TITLE),
-            "date": _text(cls.STOE_OFF_DATE, 24),
-            "start": float(start),
-            "end": float(end),
-            "step": float(step),
-            "n_points": int(n_points),
-        }
-        for key, off in (("lambda1", cls.STOE_OFF_LAMBDA1), ("lambda2", cls.STOE_OFF_LAMBDA2)):
-            val = struct.unpack_from('<f', b, off)[0]
-            if math.isfinite(val) and 0.3 < val < 3.0:
-                meta[key] = float(val)
-        return np.column_stack((two_theta, counts)), meta
-
-    @staticmethod
-    def _split_data_line(line):
-        """Split one data line into numeric fields, whatever the locale.
-
-        Whitespace alone is not enough: comma- and semicolon-separated
-        exports are common, and in locales that write 10,5 for 10.5 -- which
-        is most of continental Europe and South America -- a file straight
-        out of the instrument or Excel was rejected outright as "format not
-        recognized".
-
-        The comma is ambiguous, so it is resolved per line: a line carrying
-        both '.' and ',' uses the comma as a separator (10.0,100), and a line
-        whose fields already separate on whitespace or semicolons treats the
-        comma as a decimal mark (10,0 100).
-        """
-        s = line.strip()
-        if not s or s[0] in "#;!'\"" and not re.match(r'^[;\s]*[-+0-9]', s):
-            return []
-        if ';' in s:
-            fields = s.split(';')
-            decimal_comma = '.' not in s
-        elif ',' in s:
-            if '.' in s or len(s.split()) < 2:
-                fields, decimal_comma = s.split(','), False
-            else:
-                fields, decimal_comma = s.split(), True
-        else:
-            fields, decimal_comma = s.split(), False
-
+        # The sample temperature is only worth carrying as the series variable
+        # when it varies: a fixed value says nothing about the axis.
+        temps = [t for _, _, _, t in ranges]
+        varying = (len(ranges) > 1 and all(t is not None for t in temps)
+                   and max(temps) - min(temps) > 0.5)
         out = []
-        for f in fields:
-            f = f.strip()
-            if not f:
-                continue
-            if decimal_comma:
-                f = f.replace(',', '.')
-            try:
-                out.append(float(f))
-            except ValueError:
-                return []
+        for k, (start, step, counts, temp) in enumerate(ranges):
+            two_theta = start + np.arange(counts.size, dtype=float) * step
+            meta = dict(common)
+            meta.update({"format": label, "start": start, "end": float(two_theta[-1]),
+                         "step": step, "n_points": int(counts.size),
+                         "range_index": k + 1, "n_ranges": len(ranges)})
+            if varying:
+                meta["series_value"], meta["series_unit"] = temp, "K"
+            out.append((np.column_stack((two_theta, counts)), meta))
         return out
+
+    @staticmethod
+    def _bruker_radiation_kind(lam_avg, lam1):
+        """"ka1" when a Bruker header describes a Kalpha1-only beam."""
+        return "ka1" if lam_avg and lam1 and abs(lam_avg - lam1) < 1e-4 else "weighted"
+
+    @classmethod
+    def read_bruker_raw(cls, filepath):
+        """The first range of a Bruker .raw file, as (array, meta)."""
+        return cls.read_bruker_ranges(filepath)[0]
+
+    @staticmethod
+    def parse_range_selection(text, n):
+        """"1-20, 25, 1-871:10" -> sorted 0-based indices, or None if the text
+        is not such a list or names nothing between 1 and n."""
+        picked = set()
+        for part in re.split(r"[,;\s]+", str(text or "").strip()):
+            if not part:
+                continue
+            if part.lower() == "all":
+                picked.update(range(n))
+                continue
+            m = re.fullmatch(r"(\d+)(?:-(\d+))?(?::(\d+))?", part)
+            if not m:
+                return None
+            lo = int(m.group(1))
+            hi = int(m.group(2)) if m.group(2) else lo
+            picked.update(k - 1 for k in range(lo, min(hi, n) + 1, max(1, int(m.group(3) or 1))))
+        picked = sorted(k for k in picked if 0 <= k < n)
+        return picked or None
+
+    # Ranges offered by default. A long parametric run can hold hundreds, and
+    # that many curves are neither legible nor quick to draw.
+    MAX_DEFAULT_RANGES = 50
+
+    def _choose_ranges(self, name, ranges):
+        """Which ranges of a multi-range file to load; None if cancelled."""
+        n = len(ranges)
+        first, last = ranges[0][1], ranges[-1][1]
+        default = "all" if n <= self.MAX_DEFAULT_RANGES else f"1-{n}:{math.ceil(n / self.MAX_DEFAULT_RANGES)}"
+        detail = (f"range 1: {first['start']:.2f}–{first['end']:.2f}° 2θ, {first['n_points']} points; "
+                  f"range {n}: {last['start']:.2f}–{last['end']:.2f}° 2θ, {last['n_points']} points")
+        if first.get("series_value") is not None:
+            detail += f"; {first['series_value']:g} K to {last['series_value']:g} K"
+        text = default
+        while True:
+            text, ok = QInputDialog.getText(
+                self, "File With Several Ranges",
+                f"{name} holds {n} scan ranges.\n({detail})\n\n"
+                "Which ones should be loaded, each as its own dataset?\n"
+                "Examples:  all      1      1-20      1-20, 35      1-100:5 (every fifth)",
+                text=text)
+            if not ok:
+                return None
+            picked = self.parse_range_selection(text, n)
+            if picked is not None:
+                return picked
+            QMessageBox.information(self, "Ranges", f"\"{text}\" does not name any range between 1 and {n}.")
+
+    def _read_scans(self, filepath):
+        """[(array, meta), ...] for one file: one scan for every format but a
+        Bruker .raw holding several ranges, where the user says which."""
+        try:
+            with open(filepath, 'rb') as fh:
+                magic = fh.read(8)
+        except OSError:
+            magic = b""
+        if magic.startswith((self.BRUKER_RAW1_MAGIC, self.BRUKER_RAW2_MAGIC, self.BRUKER_RAW4_MAGIC)):
+            ranges = self.read_bruker_ranges(filepath)
+            if len(ranges) > 1:
+                picked = self._choose_ranges(os.path.basename(filepath), ranges)
+                ranges = [ranges[k] for k in picked] if picked else []
+            return ranges
+        data = self.robust_text_parser(filepath)
+        return [(data, getattr(self, "_last_file_meta", None) or {})]
 
     def robust_text_parser(self, filepath):
         """Load one diffraction file, whatever format it is in."""
@@ -9602,7 +10104,11 @@ class XRDOriginPro(QMainWindow):
         # the same default is sensible for any pattern, so there is no reason
         # to make it a separate step. update_plot has already produced the
         # background line the detection subtracts.
-        self.auto_find_peaks()
+        if self.check_snip_peaks.isChecked():
+            self.auto_find_peaks()
+            n = sum(len(ds["peak_x_vals"]) for i, ds in enumerate(self.datasets) if self.is_visible(i))
+            self._show_status(f"Background subtracted and {n} peaks found (untick \"Also find peaks\" "
+                              "to subtract only).", 6000)
         self.toolbar.update()
 
     def calculate_crystallinity(self):
@@ -10160,8 +10666,17 @@ class XRDOriginPro(QMainWindow):
                     item.setToolTip("Already accounted for by a confirmed phase -- excluded from the next Run Search.")
                 self.table_extracted_peaks.setItem(row, col, item)
 
+    def stop_search_match(self):
+        """Ask the running search to stop; it ends through its usual signal."""
+        worker = getattr(self, "search_match_worker", None)
+        if worker is not None and worker.isRunning():
+            self._search_stopped = True
+            self.btn_stop_search.setEnabled(False)
+            worker.stop()
+
     def _reset_search_match_button(self):
         """Reset the Search-Match button to default state."""
+        self.btn_stop_search.setEnabled(False)
         self.btn_run_search.setText("Run Search (All Peaks)")
         self.btn_run_search.setEnabled(True)
         self.btn_run_search.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; height: 35px;")
@@ -10219,8 +10734,17 @@ class XRDOriginPro(QMainWindow):
         self._reset_search_match_button()
         self.statusBar().showMessage(summary, 5000)
 
-        if not results:
-            QMessageBox.information(self, "No Match", "No phases matched the extracted peaks.")
+        if self._search_stopped:
+            self._show_status("Search stopped before the end: any candidates listed are incomplete.", 8000)
+        elif not results:
+            text = "No phases matched the extracted peaks."
+            groups = self._parse_search_element_filters()[0]
+            if len(groups) > 1:
+                names = ", ".join("|".join(g) for g in groups)
+                text += (f"\n\nInclude Elements asks for phases that each contain all of {names}. For a "
+                         f"mixture, separate the elements with | instead ({'|'.join(e for g in groups for e in g)}) "
+                         "and tick \"No other elements than those included\".")
+            QMessageBox.information(self, "No Match", text)
 
     def on_search_match_error(self, err_msg):
         """Handle Search-Match errors."""
@@ -10690,6 +11214,8 @@ class XRDOriginPro(QMainWindow):
         lam = self._ds_lambda(ds)
         inc_els, exc_els = self._parse_search_element_filters()
 
+        self._search_stopped = False
+        self.btn_stop_search.setEnabled(True)
         self.btn_run_search.setText("Searching...")
         self.btn_run_search.setEnabled(False)
         self.btn_run_search.setStyleSheet(
@@ -10704,7 +11230,8 @@ class XRDOriginPro(QMainWindow):
             lam,
             include_elements=inc_els,
             exclude_elements=exc_els,
-            max_d_scale=self.spin_cell_scale.value() / 100.0
+            max_d_scale=self.spin_cell_scale.value() / 100.0,
+            only_elements=([el for grp in inc_els for el in grp] if self.check_only_els.isChecked() else None)
         )
         self.search_match_worker.progress.connect(self.on_search_match_progress)
         self.search_match_worker.finished_search.connect(self.on_search_match_finished)
@@ -13277,6 +13804,7 @@ class XRDOriginPro(QMainWindow):
 
     def update_insitu_plot(self):
         """Update the in-situ plot (2D map, 3D waterfall, or 3D surface)."""
+        self._insitu_stale = False
         self.figure_insitu.clf()
         if not self.datasets:
             self.canvas_insitu.draw_idle()
@@ -13416,9 +13944,18 @@ class XRDOriginPro(QMainWindow):
     def deactivate_mpl_tools(self):
         """Deactivate matplotlib toolbar tools."""
         if self.toolbar.mode == 'zoom rect':
+            self._zoom_before_edit = True
             self.toolbar.zoom()
         elif self.toolbar.mode == 'pan/zoom':
             self.toolbar.pan()
+
+    def _restore_zoom_tool(self):
+        """Give the zoom tool back once the last editing mode is switched off."""
+        editing = any(b.isChecked() for b in (self.btn_edit_bg, self.btn_edit_peaks, self.btn_fit_mode))
+        if self._zoom_before_edit and not editing:
+            self._zoom_before_edit = False
+            if self.toolbar.mode == '':
+                self.toolbar.zoom()
 
     def update_plot_keep_zoom(self, *args):
         """Update plot while preserving zoom state."""
@@ -13489,6 +14026,7 @@ class XRDOriginPro(QMainWindow):
             self.btn_edit_peaks.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
             self.lbl_instr.setVisible(False)
             self._clear_peak_crosshair()
+            self._restore_zoom_tool()
         self.update_plot_keep_zoom()
 
     def _clear_peak_crosshair(self):
@@ -13508,7 +14046,32 @@ class XRDOriginPro(QMainWindow):
                     pass
                 setattr(self, attr, None)
         if redraw:
+            self._blit_crosshair()
+
+    def _on_canvas_drawn(self, _event=None):
+        """Keep a copy of the plot as just drawn, for _blit_crosshair."""
+        self._plot_background = None
+        if self.btn_edit_peaks.isChecked():
+            self._plot_background = self.canvas.copy_from_bbox(self.ax.bbox)
+            self._draw_crosshair_lines()
+
+    def _draw_crosshair_lines(self):
+        for line in (self._peak_crosshair_v, self._peak_crosshair_h):
+            if line is not None and line.axes is self.ax:
+                self.ax.draw_artist(line)
+
+    def _blit_crosshair(self):
+        """Move the guide lines over a stored image of the plot.
+
+        Redrawing the whole plot for each movement of the mouse took longer
+        than the movement with many long patterns loaded, and the clicks that
+        add or remove a peak waited behind the queue of redraws."""
+        if self._plot_background is None:
             self.canvas.draw_idle()
+            return
+        self.canvas.restore_region(self._plot_background)
+        self._draw_crosshair_lines()
+        self.canvas.blit(self.ax.bbox)
 
     def _find_peak_snap_point(self, event):
         """Returns the (plot_x, plot_y) of the actual data point a click at
@@ -13562,6 +14125,7 @@ class XRDOriginPro(QMainWindow):
             self.btn_edit_bg.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
             self.lbl_instr.setVisible(False)
             self.check_apply_bg.setEnabled(True)
+            self._restore_zoom_tool()
         self.update_plot_keep_zoom()
 
     def toggle_fit_mode(self):
@@ -13583,6 +14147,7 @@ class XRDOriginPro(QMainWindow):
             self.btn_fit_mode.setText("Interactive Peak Fitting: OFF")
             self.btn_fit_mode.setStyleSheet("background-color: #f1f1f1; font-weight: bold;")
             self.lbl_instr.setVisible(False)
+            self._restore_zoom_tool()
         self.update_plot_keep_zoom()
 
     # ============================================================
@@ -13928,7 +14493,7 @@ class XRDOriginPro(QMainWindow):
 
     def on_click(self, event):
         """Handle mouse click events on the plot with improved pan support."""
-        if event.inaxes != self.ax or self.toolbar.mode != "":
+        if event.inaxes != self.ax or (self.toolbar.mode != "" and event.button != 2):
             return
 
         is_bg_mode = self.btn_edit_bg.isChecked()
@@ -13940,6 +14505,7 @@ class XRDOriginPro(QMainWindow):
             self._pan_start = (event.x, event.y)
             self._pan_start_xlim = self.ax.get_xlim()
             self._pan_start_ylim = self.ax.get_ylim()
+            self._pan_transform = self.ax.transData.inverted().frozen()
             # Set cursor to hand for pan indication
             self._set_canvas_cursor(Qt.CursorShape.ClosedHandCursor)
             return
@@ -13976,7 +14542,7 @@ class XRDOriginPro(QMainWindow):
                 if "current_x_plot" not in ds:
                     continue
                 x_p, y_p = ds["current_x_plot"], ds["current_y_plot"]
-                if not (min(x_p) <= event.xdata <= max(x_p)):
+                if not (np.min(x_p) <= event.xdata <= np.max(x_p)):
                     continue
                 sort_idx = np.argsort(x_p)
                 interp_y = np.interp(event.xdata, x_p[sort_idx], y_p[sort_idx])
@@ -14239,8 +14805,12 @@ class XRDOriginPro(QMainWindow):
         """Handle mouse move events for dragging and cursor updates."""
         # Update cursor for pan mode
         if hasattr(self, '_pan_start') and self._pan_start is not None:
-            if event.inaxes == self.ax:
-                self._set_canvas_cursor(Qt.CursorShape.ClosedHandCursor)
+            x0, y0 = self._pan_start
+            to_data = self._pan_transform.transform
+            (xa, ya), (xb, yb) = to_data((x0, y0)), to_data((event.x, event.y))
+            self.ax.set_xlim(*(v + xa - xb for v in self._pan_start_xlim))
+            self.ax.set_ylim(*(v + ya - yb for v in self._pan_start_ylim))
+            self.canvas.draw_idle()
             return
 
         # Handle background point dragging - FIX: check if _drag_bg_pt is not None
@@ -14322,13 +14892,13 @@ class XRDOriginPro(QMainWindow):
                 h_line = self._peak_crosshair_h
                 if v_line is None or v_line.axes is not self.ax:
                     self._peak_crosshair_v = self.ax.axvline(
-                        snap_x, color='0.4', linestyle=':', linewidth=0.8, zorder=10)
+                        snap_x, color='0.4', linestyle=':', linewidth=0.8, zorder=10, animated=True)
                     self._peak_crosshair_h = self.ax.axhline(
-                        snap_y, color='0.4', linestyle=':', linewidth=0.8, zorder=10)
+                        snap_y, color='0.4', linestyle=':', linewidth=0.8, zorder=10, animated=True)
                 else:
                     v_line.set_xdata([snap_x, snap_x])
                     h_line.set_ydata([snap_y, snap_y])
-                self.canvas.draw_idle()
+                self._blit_crosshair()
             else:
                 self._clear_peak_crosshair()
         else:
@@ -14736,6 +15306,7 @@ class XRDOriginPro(QMainWindow):
                 xlabel = "1/Q (Å)"
 
             global_max_y = 0
+            label_x, label_y = [], []
             global_min_x, global_max_x = float('inf'), float('-inf')
             visible_count = 0
             lowest_tick = 0
@@ -14816,8 +15387,8 @@ class XRDOriginPro(QMainWindow):
                 # which -- since self.ax.clear() already ran but
                 # canvas.draw_idle() hasn't -- previously left a stale plot
                 # frozen on screen with only a console print, no visible error.
-                if len(base_y) > 0 and max(base_y) > global_max_y:
-                    global_max_y = max(base_y)
+                if len(base_y) > 0:
+                    global_max_y = max(global_max_y, float(np.max(base_y)))
 
                 x_vis, y_vis = downsample(x_plot, base_y, max_points=4000)
                 self.ax.plot(x_vis, y_vis, label=label_text, color=data["color"], linewidth=self.spin_line_w.value())
@@ -14841,10 +15412,8 @@ class XRDOriginPro(QMainWindow):
                     if show_crosses:
                         self.ax.plot(x_plot[peak_indices], base_y[peak_indices], "x", color="red", markersize=6)
                     if show_labels:
-                        for p in peak_indices:
-                            self.ax.annotate(f"{x_plot[p]:.2f}", xy=(x_plot[p], base_y[p]), xytext=(0, 5),
-                                             textcoords="offset points", ha='center', va='bottom', fontsize=8,
-                                             rotation=90)
+                        label_x.extend(x_plot[peak_indices])
+                        label_y.extend(base_y[peak_indices])
 
                 if "fits" in data:
                     for fit in data["fits"]:
@@ -14868,6 +15437,9 @@ class XRDOriginPro(QMainWindow):
                             base_raw = self._y_to_display(f_bg(fx_raw), norm)
                             fill_base = base_raw + (i * offset)
                         self.ax.fill_between(fx_plot, fill_base, fy_plot, color='#E91E63', alpha=0.3)
+
+            if label_x:
+                self.ax.add_artist(PeakLabels(label_x, label_y))
 
             if global_min_x == float('inf'):
                 global_min_x, global_max_x = 0, 180
@@ -15326,6 +15898,7 @@ class XRDOriginPro(QMainWindow):
         from matplotlib.backends.backend_pdf import PdfPages
         try:
             with PdfPages(f) as pdf:
+                self._redraw_stale_insitu()
                 for fig, s_w, s_h in [(self.figure, 11.69, 8.27), (self.fig_wh, 8.27, 6.0), (self.figure_insitu, 11.69, 8.27), (self.fig_kin, 8.27, 6.0)]:
                     if getattr(self, 'fig_kin', None) == fig and not (len(fig.axes) > 0 and len(fig.axes[0].lines) > 0):
                         continue
@@ -15514,6 +16087,10 @@ class XRDOriginPro(QMainWindow):
         norm = re.sub(r"\s+(?:and|AND|e|E)\s+", ",", raw)
         norm = re.sub(r"\s+(?:not|NOT|sem|SEM)\s+", ",-", norm)
         norm = re.sub(r"\s+(?:or|OR|ou|OU)\s+", "|", norm)
+        # Element symbols separated by nothing but spaces ("Ca F Zn O Al") are
+        # a composition too: no formula or mineral name reads like that.
+        if re.fullmatch(r"-?[A-Z][a-z]?(?:\s+-?[A-Z][a-z]?)+", norm):
+            norm = re.sub(r"\s+", ",", norm)
         tokens = [t.strip() for t in re.split(r"[,;]+", norm) if t.strip()]
         if not tokens:
             return None
@@ -15550,7 +16127,7 @@ class XRDOriginPro(QMainWindow):
             return QMessageBox.warning(self, "Missing Database", "Please load at least one DB first.")
         query = self.input_quick_search.text().strip()
         n_els_wanted = self.spin_quick_n_els.value()
-        if not query:
+        if not query or self._quick_worker is not None:
             return
         # Two modes. A comma-separated list of element symbols ("Cs, Sn, Cl")
         # searches by COMPOSITION: every named element must be present.
@@ -15569,133 +16146,69 @@ class XRDOriginPro(QMainWindow):
         self._quick_keys = []
         self._quick_detail_cache = {}
         self.lbl_quick_detail.setText("Select an entry to see its full crystallographic details.")
-        added_count = 0
-        scanned = 0
-        for db in self.db_paths:
-            if added_count >= 100:
-                break
-            db_prefix = os.path.basename(db).split('.')[0][:3].upper()
-            conn = sqlite3.connect(db)
-            try:
-                try:
-                    conn.execute("PRAGMA query_only = ON")
-                    conn.execute("PRAGMA temp_store = MEMORY")
-                    conn.execute("PRAGMA busy_timeout = 1500")
-                except Exception:
-                    pass
-                c = conn.cursor()
-                formula_col = None
-                name_col = None
-                has_blob = False
-                c.execute("PRAGMA table_info(id)")
-                for col in c.fetchall():
-                    col_name = col[1]
-                    col_lower = col_name.lower()
-                    if col_lower in ('chemical_formula', 'formula', 'chem_formula', 'sum_formula', 'formula_sum'):
-                        formula_col = col_name
-                    if col_lower in ('mineralname', 'mineral_name', 'name', 'phase_name', 'commonname', 'common_name'):
-                        name_col = col_name
-                    if col_lower == 'peaks_blob':
-                        has_blob = True
-                search_terms = []
-                sql_parts = []
-                if parsed:
-                    if not formula_col:
-                        continue
-                    # Coarse, deliberately over-inclusive prefilter: LIKE is
-                    # case-insensitive, so '%Cs%' also matches the "CS" in
-                    # HgCSNCl. That is the safe direction -- it must never
-                    # drop an entry the exact test would keep -- and
-                    # formula_elements() applies the exact test below.
-                    # Each required group becomes an OR of LIKEs, and the
-                    # groups are ANDed together. Exclusions are deliberately
-                    # NOT expressed here: the coarse LIKE over-matches, so a
-                    # NOT LIKE would drop entries the exact test would keep.
-                    clauses = []
-                    for alts in required:
-                        clauses.append("(" + " OR ".join(f"{formula_col} LIKE ?" for _ in alts) + ")")
-                        search_terms.extend(f"%{el}%" for el in alts)
-                    sql_parts.append(" AND ".join(clauses))
-                else:
-                    if formula_col:
-                        sql_parts.append(f"{formula_col} LIKE ? COLLATE NOCASE")
-                        search_terms.append(f"%{query}%")
-                    if name_col:
-                        sql_parts.append(f"{name_col} LIKE ? COLLATE NOCASE")
-                        search_terms.append(f"%{query}%")
-                if not sql_parts:
-                    continue
-                # A compositional search rejects most of what the coarse
-                # prefilter returns, so it has to read more rows than it
-                # keeps; the literal search keeps almost everything it reads.
-                remaining = (100 - added_count) * (40 if parsed else 1)
-                blob_expr = "peaks_blob" if has_blob else "NULL"
-                has_cif = False
-                c.execute("PRAGMA table_info(id)")
-                has_cif = any(col[1].lower() == "cif" for col in c.fetchall())
-                cif_expr = "cif" if has_cif else "NULL"
-                pattern_clause = "((dvalue IS NOT NULL AND TRIM(dvalue) != '') OR peaks_blob IS NOT NULL)" if has_blob else "(dvalue IS NOT NULL AND TRIM(dvalue) != '')"
-                c.execute(
-                    f"SELECT rowid, {formula_col or 'NULL'}, {name_col or 'NULL'}, dvalue, intensita, {blob_expr}, {cif_expr} "
-                    f"FROM id WHERE ({' OR '.join(sql_parts)}) "
-                    f"AND {pattern_clause} "
-                    "LIMIT ?",
-                    tuple(search_terms + [remaining])
-                )
-                for row in c:
-                    cod_id = row[0]
-                    formula = row[1] if row[1] else "Unknown"
-                    mineral = row[2] if row[2] else ""
-                    scanned += 1
-                    els = None
-                    if parsed or n_els_wanted:
-                        els = self.formula_elements(formula)
-                    # Exact composition test, on real element symbols.
-                    if required and not all(any(a in els for a in alts) for alts in required):
-                        continue
-                    if excluded and any(el in els for el in excluded):
-                        continue
-                    # "# Elements" restricts to entries with exactly that many
-                    # distinct elements -- the difference between "contains Cs,
-                    # Sn and Cl" and "is a caesium tin chloride and nothing
-                    # else". The spinner has existed since the search was
-                    # written but was never connected to it.
-                    if n_els_wanted and len(els) != n_els_wanted:
-                        continue
-                    name_key = f"{mineral} - {formula}" if mineral else formula
-                    if name_key in self.search_results_memory:
-                        name_key = f"{name_key} [ID {cod_id}]"
-                    info = self.cif_summary(row[6]) if len(row) > 6 else None
-                    r = self.table_quick_results.rowCount()
-                    self.table_quick_results.insertRow(r)
-                    item_formula = QTableWidgetItem(formula)
-                    item_formula.setData(Qt.ItemDataRole.UserRole, name_key)
-                    self.table_quick_results.setItem(r, 0, item_formula)
-                    self.table_quick_results.setItem(r, 1, QTableWidgetItem(mineral))
-                    self.table_quick_results.setItem(r, 2, QTableWidgetItem(
-                        (info or {}).get("space_group") or ""))
-                    self.table_quick_results.setItem(r, 3, QTableWidgetItem(self.format_cell(info)))
-                    self.table_quick_results.setItem(r, 4, QTableWidgetItem(f"{db_prefix}-{cod_id}"))
-                    self._quick_detail_cache[name_key] = (info, formula, mineral, cod_id, db_prefix)
-                    parsed_blob = _blob_to_peak_arrays(row[5])
-                    if parsed_blob is None:
-                        d_arr = _parse_peak_string(row[3])
-                        i_arr = _parse_peak_string(row[4])
-                    else:
-                        d_arr, i_arr, _ = parsed_blob
-                    self.search_results_memory[name_key] = (d_arr, i_arr, cod_id)
-                    self._quick_keys.append(name_key)
-                    added_count += 1
-                    if added_count >= 100:
-                        break
-            except Exception as e:
-                # Per-database, not around the whole loop: one malformed/
-                # unexpected-schema database used to abort the search across
-                # every OTHER loaded database too, not just the failing one.
-                print(f"quick_search_db: skipping {db}: {e}")
-                continue
-            finally:
-                conn.close()
+        worker = QuickSearchWorker(self.db_paths, query, parsed, n_els_wanted)
+        self._quick_worker = worker
+        self.btn_quick_search.setEnabled(False)
+        self.btn_quick_stop.setEnabled(True)
+        started = time.monotonic()
+
+        def tick():
+            self.btn_quick_search.setText(f"Searching... {time.monotonic() - started:.0f} s")
+        timer = QTimer(self)
+        timer.timeout.connect(tick)
+        timer.start(1000)
+        tick()
+
+        def done():
+            timer.stop()
+            timer.deleteLater()
+            self.btn_quick_search.setText("Search Database")
+            self.btn_quick_search.setEnabled(True)
+            self.btn_quick_stop.setEnabled(False)
+            self._quick_worker = None
+            worker.deleteLater()
+            if self._closing:
+                return
+            self._show_quick_results(worker)
+        worker.finished.connect(done)
+        worker.start()
+
+    def stop_quick_search(self):
+        """Stop the database lookup that is running."""
+        if self._quick_worker is not None:
+            self.btn_quick_stop.setEnabled(False)
+            self._quick_worker.stop()
+
+    def _show_quick_results(self, worker):
+        """Fill the lookup table with what a finished QuickSearchWorker read."""
+        query, parsed, n_els_wanted = worker.query, worker.parsed, worker.n_els_wanted
+        required = parsed[0] if parsed else None
+        excluded = parsed[1] if parsed else []
+        added_count, scanned = len(worker.rows), worker.scanned
+        for cod_id, formula, mineral, db_prefix, dvalue, intensita, blob, info in worker.rows:
+            name_key = f"{mineral} - {formula}" if mineral else formula
+            if name_key in self.search_results_memory:
+                name_key = f"{name_key} [ID {cod_id}]"
+            r = self.table_quick_results.rowCount()
+            self.table_quick_results.insertRow(r)
+            item_formula = QTableWidgetItem(formula)
+            item_formula.setData(Qt.ItemDataRole.UserRole, name_key)
+            self.table_quick_results.setItem(r, 0, item_formula)
+            self.table_quick_results.setItem(r, 1, QTableWidgetItem(mineral))
+            self.table_quick_results.setItem(r, 2, QTableWidgetItem((info or {}).get("space_group") or ""))
+            self.table_quick_results.setItem(r, 3, QTableWidgetItem(self.format_cell(info)))
+            self.table_quick_results.setItem(r, 4, QTableWidgetItem(f"{db_prefix}-{cod_id}"))
+            self._quick_detail_cache[name_key] = (info, formula, mineral, cod_id, db_prefix)
+            parsed_blob = _blob_to_peak_arrays(blob)
+            if parsed_blob is None:
+                d_arr, i_arr = _parse_peak_string(dvalue), _parse_peak_string(intensita)
+            else:
+                d_arr, i_arr, _ = parsed_blob
+            self.search_results_memory[name_key] = (d_arr, i_arr, cod_id)
+            self._quick_keys.append(name_key)
+        if not worker._is_running:
+            self._show_status(f"Lookup stopped: {added_count} entries found before that.", 8000)
+            return
         if parsed:
             bits = [" or ".join(alts) if len(alts) > 1 else alts[0] for alts in (required or [])]
             detail = ("containing " + " and ".join(bits)) if bits else "matching any composition"
@@ -15930,7 +16443,7 @@ class XRDOriginPro(QMainWindow):
         if not cif_folder:
             return
         db_path, _ = QFileDialog.getSaveFileName(self, "Save New Database As", "My_Local_Database.sq",
-                                                 "SQLite Database (*.sq *.db)")
+                                                 "SQLite Database (*.sqlite *.db *.sq)")
         if not db_path:
             return
 
@@ -16382,6 +16895,7 @@ class XRDOriginPro(QMainWindow):
 
     def closeEvent(self, event):
         """Handle window close event - ensure all threads are stopped."""
+        self._closing = True
         # Stop all worker threads
         workers = [
             self.cif_worker,
@@ -16391,6 +16905,7 @@ class XRDOriginPro(QMainWindow):
             self._topas_worker,
             self._startup_stats_worker,
             self._checkpoint_fetch_worker,
+            self._quick_worker,
         ]
 
         for worker in workers:
@@ -16464,7 +16979,7 @@ if __name__ == "__main__":
         except AttributeError:
             pass
 
-        app = QApplication(sys.argv)
+        app = QApplication.instance() or QApplication(sys.argv)
         app.setStyle("Fusion")
 
         # Computed here (before installing the excepthook below, which
@@ -16529,12 +17044,15 @@ if __name__ == "__main__":
         # (base_dir was already computed above, before the excepthook install.)
 
         # Try multiple icon formats for better compatibility
-        icon_paths = [
-            os.path.join(base_dir, "xrd_icon.icns"),  # macOS prefers .icns
-            os.path.join(base_dir, "xrd_icon.png"),  # Fallback to .png
-            os.path.join(base_dir, "xrd_icon.ico"),  # Windows
-            os.path.join(base_dir, "xrd_icon.iconset/icon_256x256.png"),  # From iconset folder
-        ]
+        # PyInstaller 6 keeps data files in _internal, which sys._MEIPASS names,
+        # and not beside the executable: looked for there alone, the icon was
+        # never found on Windows and Qt's generic one appeared in the taskbar.
+        names = ["xrd_icon.icns", "xrd_icon.png", "xrd_icon.ico", "xrd_icon.iconset/icon_256x256.png"]
+        if sys.platform == 'win32':
+            names.insert(0, "xrd_icon.ico")
+        icon_paths = [os.path.join(root, name)
+                      for root in (getattr(sys, "_MEIPASS", None), base_dir) if root
+                      for name in names]
 
         icon_loaded = False
         for icon_path in icon_paths:
@@ -16554,6 +17072,8 @@ if __name__ == "__main__":
 
         win = XRDOriginPro()
         win.show()
+        if _splash is not None:
+            _splash.finish(win)
 
         if len(sys.argv) > 1:
             win.process_loaded_files(sys.argv[1:])
