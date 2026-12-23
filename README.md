@@ -30,14 +30,15 @@ Several commercial search-match tools ship with a COD mirror that is only update
 ### macOS
 
 1. Download the latest `Araucaria-macOS.zip` from [Releases](../../releases).
-2. Unzip and drag `Araucaria.app` to `/Applications`.
+2. Unzip and drag `Araucaria.app` to `/Applications` (to update, quit the program and choose **Replace**).
 3. The app is not notarized by Apple, so Gatekeeper blocks it on first launch. Try to open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway** (on macOS 14 or earlier, right-click the app and choose "Open").
 
 ### Windows
 
 1. Download the latest `Araucaria-Windows-Setup.exe` from [Releases](../../releases) and run it (installs for the current user, no administrator rights needed), **or** download `Araucaria-Windows.zip`, unzip it anywhere and run `Araucaria.exe`. If you unzip, use a folder you can write to — the program keeps its log files next to the executable, so `C:\Program Files` is a poor choice.
-2. The installer script is `installer/xrd_pro.iss` (Inno Setup); the release workflow builds it on tag pushes.
-3. Windows SmartScreen may warn about an unrecognized publisher the first time — choose "More info" → "Run anyway".
+2. **To update, run the new installer over the old version; do not uninstall first.** Close Araucaria before. If you used the zip, replace the old folder with the new one.
+3. The installer script is `installer/xrd_pro.iss` (Inno Setup); the release workflow builds it on tag pushes.
+4. Windows SmartScreen may warn about an unrecognized publisher the first time — choose "More info" → "Run anyway".
 
 > **Testing inside a Parallels Desktop VM:** a Qt window-geometry warning (`QWindowsWindow::setGeometry: Unable to set geometry ...`) and an unresponsive "Update Options" dialog have been observed specifically inside a Parallels Windows 11 VM, tied to how its virtualized display reports DPI scaling. The same build ran without issue on physical Windows hardware. If you only have a Parallels VM to test with and hit this, try it on a real machine before assuming it's a bug in the app.
 
@@ -93,7 +94,7 @@ For anything reproducible, an [issue](../../issues) is better than an e-mail: it
 
 An article describing Araucaria is being prepared for the *Journal of Applied Crystallography*. Until it is published, please cite the software:
 
-> Praxedes, F. R. & Ferreira, F. F. *Araucaria X-ray Diffraction Analysis*, version 1.0.1. https://github.com/ffurlanf/araucaria
+> Praxedes, F. R. & Ferreira, F. F. *Araucaria X-ray Diffraction Analysis*, version 1.0.2. https://github.com/ffurlanf/araucaria
 
 Please also cite the Crystallography Open Database when you use data retrieved from it (see below). GitHub's *Cite this repository* button gives the same entry in BibTeX and APA form ([CITATION.cff](CITATION.cff)).
 

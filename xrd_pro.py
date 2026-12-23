@@ -113,20 +113,44 @@ def _show_splash(first_launch):
 
     Without it nothing at all happens on screen for several seconds after the
     icon is clicked, and much longer the first time."""
-    from PyQt6.QtCore import Qt as _Qt
-    from PyQt6.QtGui import QColor as _QColor, QPixmap as _QPixmap
+    from PyQt6.QtCore import QRect, Qt as _Qt
+    from PyQt6.QtGui import QColor as _QColor, QIcon as _QIcon, QPainter, QPixmap as _QPixmap
     from PyQt6.QtWidgets import QApplication as _QApplication, QSplashScreen
     app = _QApplication.instance() or _QApplication(sys.argv)
-    pix = _QPixmap(460, 130)
+    width, height, icon_size, margin = 600, 190, 128, 30
+    ratio = app.primaryScreen().devicePixelRatio() if app.primaryScreen() else 1.0
+    pix = _QPixmap(round(width * ratio), round(height * ratio))
+    pix.setDevicePixelRatio(ratio)
     pix.fill(_QColor("#006430"))
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    left = margin
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("araucaria_icon.png", "xrd_icon.ico", "xrd_icon.icns"):
+        path = os.path.join(getattr(sys, "_MEIPASS", here), name)
+        icon = _QIcon(path) if os.path.exists(path) else _QIcon()
+        if not icon.isNull():
+            icon.paint(painter, margin, (height - icon_size) // 2, icon_size, icon_size)
+            left = margin + icon_size + 26
+            break
+    # Sizes in pixels: a point is a third larger on Windows than on macOS, and
+    # text sized in points filled the window there from edge to edge.
+    painter.setPen(_QColor("white"))
+    font = painter.font()
+    room = width - left - margin
+    flags = _Qt.AlignmentFlag.AlignLeft | _Qt.AlignmentFlag.AlignVCenter | _Qt.TextFlag.TextWordWrap
+    for top, tall, size, bold, text in (
+            (34, 44, 34, True, "Araucaria"),
+            (76, 26, 17, False, "X-ray Diffraction Analysis"),
+            (112, 46, 14, False, "Starting..." + (
+                "\nThe first launch can take up to a minute."
+                if first_launch else ""))):
+        font.setPixelSize(size)
+        font.setBold(bold)
+        painter.setFont(font)
+        painter.drawText(QRect(left, top, room, tall), flags, text)
+    painter.end()
     splash = QSplashScreen(pix)
-    font = splash.font()
-    font.setPointSize(13)
-    splash.setFont(font)
-    text = "Araucaria X-ray Diffraction Analysis\n\nStarting..."
-    if first_launch:
-        text += "\nThe first launch prepares the fonts and can take a minute."
-    splash.showMessage(text, _Qt.AlignmentFlag.AlignCenter, _QColor("white"))
     splash.show()
     app.processEvents()
     # The application object must outlive this function.
@@ -270,7 +294,7 @@ from scipy.interpolate import CubicSpline, interp1d
 from scipy.optimize import curve_fit
 from scipy.signal import find_peaks, savgol_filter
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 # Where the in-app update check looks for new releases. The build workflow
 # attaches one zip per platform to every tagged release, named exactly as
@@ -285,6 +309,22 @@ UPDATE_ASSET_BY_PLATFORM = {
     "win32": "Araucaria-Windows.zip",
     "linux": "Araucaria-Linux.zip",
 }
+WINDOWS_INSTALLER_ASSET = "Araucaria-Windows-Setup.exe"
+
+
+def installed_by_setup():
+    """Whether this copy was put in place by the Windows installer, which
+    leaves its uninstaller beside the program."""
+    return (sys.platform == "win32" and getattr(sys, "frozen", False)
+            and os.path.exists(os.path.join(os.path.dirname(sys.executable), "unins000.exe")))
+
+
+def update_asset_name():
+    """The release file that updates this copy: the installer for a copy that
+    came from it, the archive for the platform otherwise."""
+    if installed_by_setup():
+        return WINDOWS_INSTALLER_ASSET
+    return UPDATE_ASSET_BY_PLATFORM.get(sys.platform, "")
 
 
 def parse_version(text):
@@ -3844,6 +3884,23 @@ class UpdateCheckWorker(QThread):
     def stop(self):
         self._is_running = False
 
+    def _from_release_page(self):
+        """What run() needs, from the public release page instead of the API.
+
+        The page has no such hourly limit: its address redirects to the latest
+        tag, and the files of a release have predictable addresses. Only the
+        release notes are missing."""
+        r = requests.head(GITHUB_RELEASES_PAGE, timeout=self.timeout, allow_redirects=False)
+        m = re.search(r"/releases/tag/([^/?#]+)", r.headers.get("location", ""))
+        if not m:
+            raise IOError("the release page did not name a version. Please try again later.")
+        tag = m.group(1)
+        name = update_asset_name()
+        url = f"https://github.com/{GITHUB_OWNER_REPO}/releases/download/{tag}/{name}"
+        found = name and requests.head(url, timeout=self.timeout, allow_redirects=True).ok
+        return {"tag_name": tag, "body": "See the release page for what changed.",
+                "assets": [{"name": name, "browser_download_url": url}] if found else []}
+
     def run(self):
         try:
             r = requests.get(
@@ -3862,10 +3919,15 @@ class UpdateCheckWorker(QThread):
                     "start working once a release is published there."
                 )
                 return
-            if not r.ok:
+            if r.status_code in (403, 429):
+                # GitHub answers 60 such questions an hour for each internet
+                # address, which everyone behind one router shares.
+                data = self._from_release_page()
+            elif not r.ok:
                 self.failed.emit(f"GitHub returned HTTP {r.status_code}.")
                 return
-            data = r.json()
+            else:
+                data = r.json()
         except Exception as e:
             self.failed.emit(f"Could not reach GitHub: {e}")
             return
@@ -3879,7 +3941,7 @@ class UpdateCheckWorker(QThread):
             return
 
         notes = str(data.get("body") or "").strip()
-        wanted = UPDATE_ASSET_BY_PLATFORM.get(sys.platform, "")
+        wanted = update_asset_name()
         asset_url = ""
         for asset in data.get("assets") or []:
             if str(asset.get("name", "")) == wanted:
@@ -8634,15 +8696,23 @@ class XRDOriginPro(QMainWindow):
     def load_data(self):
         """Load XRD data files via file dialog."""
         last_dir = self.settings.value("last_dir", "")
-        files, _ = QFileDialog.getOpenFileNames(self, "Open XRD Data", last_dir,
-                                                # The numbered pattern matches a STOE non-ambient
-                                                # series (name.001, name.002, ...), whose scans
-                                                # would otherwise be invisible here and force the
-                                                # user over to "All Files" to load a temperature run.
-                                                "XRD Data (*.xyd *.xy *.xye *.txt *.csv *.dat *.raw *.[0-9][0-9][0-9]);;"
-                                                "STOE series scans (*.[0-9][0-9][0-9]);;"
-                                                "All Files (*)",
-                                                options=QFileDialog.Option.DontUseNativeDialog)
+        # The numbered pattern matches a STOE non-ambient series (name.001,
+        # name.002, ...), whose scans would otherwise be invisible here and
+        # force the user over to "All Files" to load a temperature run.
+        numbered = "*.[0-9][0-9][0-9]"
+        options = QFileDialog.Option.DontUseNativeDialog
+        if sys.platform == "win32":
+            # Qt's own dialog has no Network entry, so shared folders
+            # (\\server\share) could not be browsed. The Windows one has it,
+            # but knows only * and ? as wildcards.
+            numbered = " ".join(f"*.{d}??" for d in range(10))
+            options = QFileDialog.Option(0)
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Open XRD Data", last_dir,
+            f"XRD Data (*.xyd *.xy *.xye *.txt *.csv *.dat *.raw {numbered});;"
+            f"STOE series scans ({numbered});;"
+            "All Files (*)",
+            options=options)
         if files:
             self.settings.setValue("last_dir", os.path.dirname(files[0]))
             if len(self.datasets) > 0:
@@ -9748,6 +9818,157 @@ class XRDOriginPro(QMainWindow):
             if picked is not None:
                 return picked
             QMessageBox.information(self, "Ranges", f"\"{text}\" does not name any range between 1 and {n}.")
+
+    @staticmethod
+    def read_stoe_natc_program(natc_path):
+        """Read the temperature programme STOE's NATC controller writes.
+
+        A STOE non-ambient run stores its scans as sequentially numbered
+        files (`name.001`, `name.002`, ...) that carry no temperature of
+        their own; the programme lives beside them in `name.natc`, an XML
+        file against STOE's published natc.xsd schema. Each <step> is either
+        a ramp or a hold and records whether a pattern was collected there
+        (<btMeasure>) and the temperature it ran at (<fFinalTemp>), so the
+        n-th measured step is the temperature of the n-th numbered file.
+
+        Returns (values, unit), values ordered by measurement, or (None, None).
+        """
+        try:
+            root = ET.parse(natc_path).getroot()
+        except Exception:
+            return None, None
+        program = root.find("program")
+        if program is None:
+            return None, None
+        unit = (program.get("unit") or "").strip().lower()
+        unit = {"kelvin": "K", "celsius": "C"}.get(unit, unit.upper()[:1] or None)
+        values = []
+        for step in program.findall("step"):
+            if (step.findtext("btMeasure") or "0").strip() != "1":
+                continue
+            try:
+                values.append(float(step.findtext("fFinalTemp")))
+            except (TypeError, ValueError):
+                return None, None
+        return (values, unit) if values else (None, None)
+
+    @classmethod
+    def stoe_series_temperature(cls, filepath):
+        """Temperature for one scan of a STOE non-ambient series, read from
+        the sibling .natc programme. Returns (value, unit) or (None, None)."""
+        base, ext = os.path.splitext(filepath)
+        digits = ext.lstrip('.')
+        if not digits.isdigit():
+            return None, None
+        natc = base + ".natc"
+        if not os.path.exists(natc):
+            return None, None
+        values, unit = cls.read_stoe_natc_program(natc)
+        if not values:
+            return None, None
+        idx = int(digits) - 1          # .001 is the first measured step
+        if 0 <= idx < len(values):
+            return values[idx], unit
+        return None, None
+
+    @classmethod
+    def read_stoe_raw(cls, filepath):
+        """Read a STOE/WinXPOW .raw file.
+
+        Returns (data, meta) with data an (N, 2) array of 2theta and counts,
+        or raises ValueError if the file is not in this format.
+        """
+        with open(filepath, 'rb') as fh:
+            b = fh.read()
+        if not b.startswith(cls.STOE_MAGIC):
+            raise ValueError("not a STOE RAW file")
+        if len(b) < cls.STOE_OFF_DATA + 4:
+            raise ValueError("STOE RAW file is truncated")
+
+        n_points = struct.unpack_from('<I', b, cls.STOE_OFF_NPOINTS)[0]
+        start = struct.unpack_from('<f', b, cls.STOE_OFF_START)[0]
+        step = struct.unpack_from('<f', b, cls.STOE_OFF_STEP)[0]
+        end = struct.unpack_from('<f', b, cls.STOE_OFF_END)[0]
+
+        if not (0 < n_points <= 2_000_000):
+            raise ValueError(f"implausible point count in STOE RAW file ({n_points})")
+        if not (math.isfinite(start) and math.isfinite(step)) or step <= 0:
+            raise ValueError("missing or invalid angular step in STOE RAW file")
+        available = (len(b) - cls.STOE_OFF_DATA) // 4
+        if available < n_points:
+            raise ValueError(
+                f"STOE RAW file declares {n_points} points but holds only {available}"
+            )
+
+        counts = np.frombuffer(b, dtype='<u4', count=n_points,
+                               offset=cls.STOE_OFF_DATA).astype(float)
+        two_theta = start + np.arange(n_points, dtype=float) * step
+
+        def _text(offset, limit=64):
+            raw = b[offset:offset + limit]
+            cut = raw.find(b'\x00')
+            if cut >= 0:
+                raw = raw[:cut]
+            return raw.decode('latin-1', errors='replace').strip()
+
+        series_value, series_unit = cls.stoe_series_temperature(filepath)
+        meta = {
+            "series_value": series_value,
+            "series_unit": series_unit,
+            "title": _text(cls.STOE_OFF_TITLE),
+            "date": _text(cls.STOE_OFF_DATE, 24),
+            "start": float(start),
+            "end": float(end),
+            "step": float(step),
+            "n_points": int(n_points),
+        }
+        for key, off in (("lambda1", cls.STOE_OFF_LAMBDA1), ("lambda2", cls.STOE_OFF_LAMBDA2)):
+            val = struct.unpack_from('<f', b, off)[0]
+            if math.isfinite(val) and 0.3 < val < 3.0:
+                meta[key] = float(val)
+        return np.column_stack((two_theta, counts)), meta
+
+    @staticmethod
+    def _split_data_line(line):
+        """Split one data line into numeric fields, whatever the locale.
+
+        Whitespace alone is not enough: comma- and semicolon-separated
+        exports are common, and in locales that write 10,5 for 10.5 -- which
+        is most of continental Europe and South America -- a file straight
+        out of the instrument or Excel was rejected outright as "format not
+        recognized".
+
+        The comma is ambiguous, so it is resolved per line: a line carrying
+        both '.' and ',' uses the comma as a separator (10.0,100), and a line
+        whose fields already separate on whitespace or semicolons treats the
+        comma as a decimal mark (10,0 100).
+        """
+        s = line.strip()
+        if not s or s[0] in "#;!'\"" and not re.match(r'^[;\s]*[-+0-9]', s):
+            return []
+        if ';' in s:
+            fields = s.split(';')
+            decimal_comma = '.' not in s
+        elif ',' in s:
+            if '.' in s or len(s.split()) < 2:
+                fields, decimal_comma = s.split(','), False
+            else:
+                fields, decimal_comma = s.split(), True
+        else:
+            fields, decimal_comma = s.split(), False
+
+        out = []
+        for f in fields:
+            f = f.strip()
+            if not f:
+                continue
+            if decimal_comma:
+                f = f.replace(',', '.')
+            try:
+                out.append(float(f))
+            except ValueError:
+                return []
+        return out
 
     def _read_scans(self, filepath):
         """[(array, meta), ...] for one file: one scan for every format but a
@@ -11034,9 +11255,11 @@ class XRDOriginPro(QMainWindow):
         running application is not something to do behind their back."""
         suggested = os.path.join(
             os.path.expanduser("~/Downloads"),
-            UPDATE_ASSET_BY_PLATFORM.get(sys.platform, f"Araucaria-{version}.zip"),
+            os.path.basename(asset_url) or f"Araucaria-{version}.zip",
         )
-        target, _ = QFileDialog.getSaveFileName(self, "Save Update Archive", suggested, "Zip archives (*.zip)")
+        installer = suggested.lower().endswith(".exe")
+        target, _ = QFileDialog.getSaveFileName(self, "Save Update", suggested,
+                                                "Installer (*.exe)" if installer else "Zip archives (*.zip)")
         if not target:
             return
 
@@ -11080,8 +11303,11 @@ class XRDOriginPro(QMainWindow):
         QMessageBox.information(
             self, "Download Complete",
             f"Araucaria {version} was saved to:\n\n{target}\n\n"
-            "Quit Araucaria, unzip the archive and replace your current "
-            "installation with the new one."
+            + ("Quit Araucaria and run this installer. It updates the present "
+               "installation: there is no need to uninstall it first."
+               if installer else
+               "Quit Araucaria, unzip the archive and replace your current "
+               "installation with the new one.")
         )
         QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(target)))
 
